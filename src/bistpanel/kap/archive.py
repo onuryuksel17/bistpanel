@@ -1,0 +1,84 @@
+"""Walk folders of KAP bulk-download zips and parse every statement inside.
+
+KAP's "Finansal Tablolar" bulk download gives one zip per period. Older zips contain legacy
+``MT_<CODE>.xls`` workbooks; newer ones contain ``<CODES>_<id>_<YYYY>_<Q>.xls`` HTML files.
+Both kinds can sit in the same folder; :func:`scan` finds them and :func:`parse_folder` parses them.
+"""
+from __future__ import annotations
+
+import os
+import zipfile
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+from typing import Literal
+
+import pandas as pd
+
+from . import html, legacy
+
+Kind = Literal["legacy", "html"]
+
+
+def _kind(member: str) -> Kind | None:
+    base = os.path.basename(member)
+    if base.startswith("MT_") and base.lower().endswith(".xls"):
+        return "legacy"
+    if html.FILE_NAME.match(base):
+        return "html"
+    return None
+
+
+def scan(folder: str | os.PathLike) -> list[tuple[str, str, Kind]]:
+    """List ``(zip_path, member, kind)`` for every statement file found in the zips of ``folder``.
+
+    Corrupt or non-zip files are skipped.
+    """
+    tasks = []
+    for f in sorted(Path(folder).glob("*.zip")):
+        try:
+            with zipfile.ZipFile(f) as z:
+                names = z.namelist()
+        except zipfile.BadZipFile:
+            continue
+        for m in names:
+            k = _kind(m)
+            if k:
+                tasks.append((str(f), m, k))
+    return tasks
+
+
+def _job(task):
+    src, member, kind = task
+    try:
+        with zipfile.ZipFile(src) as z:
+            b = z.read(member)
+        if kind == "legacy":
+            return legacy.parse_bytes(b, os.path.basename(src) + "::" + os.path.basename(member)), None
+        return html.parse_bytes(b, os.path.basename(member)), None
+    except Exception as e:
+        return None, (src, member, repr(e)[:200])
+
+
+def parse_folder(
+    folder: str | os.PathLike, kind: Kind, limit: int | None = None, workers: int = 1
+) -> tuple[pd.DataFrame, list[tuple[str, str, str]]]:
+    """Parse all statements of one ``kind`` found in ``folder``.
+
+    Returns ``(long_table, errors)``. Use ``workers > 1`` for multiprocessing (call from a
+    ``if __name__ == "__main__":`` block on Windows).
+    """
+    tasks = [t for t in scan(folder) if t[2] == kind][:limit]
+    out, bad = [], []
+    if workers > 1:
+        with ProcessPoolExecutor(workers) as ex:
+            results = list(ex.map(_job, tasks, chunksize=10))
+    else:
+        results = [_job(t) for t in tasks]
+    for d, e in results:
+        if d is not None:
+            out.append(d)
+        else:
+            bad.append(e)
+    cols = legacy.COLUMNS if kind == "legacy" else html.COLUMNS
+    table = pd.concat(out, ignore_index=True) if out else pd.DataFrame(columns=cols)
+    return table, bad

@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: "If you use bistpanel in research, please cite it as below."
+title: "bistpanel: a survivorship-bias-free Borsa Istanbul firm panel from public sources"
+authors:
+  - family-names: "Yüksel"
+    given-names: "Onur"
+version: 0.1.0
+date-released: 2026-12-10
+license: MIT
+repository-code: "https://github.com/onuryuksel17/bistpanel"
+keywords:
+  - Borsa Istanbul
+  - KAP
+  - financial statements
+  - survivorship bias
+  - asset pricing

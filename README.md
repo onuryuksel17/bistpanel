@@ -1,2 +1,108 @@
 # bistpanel
-Survivorship-bias-free Borsa Istanbul firm panel from public sources: daily bulletins + KAP financial statements (Python)
+
+**A survivorship-bias-free Borsa Istanbul firm panel, built from public sources.**
+
+Most data sets for Turkish equities contain only companies that are listed **today**. Firms that were delisted, merged or went bankrupt are missing, so backtests look better than reality. `bistpanel` rebuilds the history from the two primary public sources:
+
+| Source | What `bistpanel` gives you |
+|---|---|
+| **Borsa Istanbul daily bulletins** (2008 →) | Raw daily OHLC, VWAP, value and volume for every listed share, including those delisted since |
+| **KAP financial statements** (2009 →) | Balance-sheet, income-statement and cash-flow items for every filer: legacy `.xls`, current HTML and PDF/scanned filings |
+
+On top of the parsed data it builds:
+
+- **A quarterly panel** with TTM flows and point-in-time publication dates, so backtests avoid look-ahead bias.
+- **Total-return series** for any company, including delisted ones. Bonus issues, rights issues and dividends are inferred from paid-in capital and cash-flow statements.
+
+> Türkçe: Borsa İstanbul günlük bültenlerinden ve KAP mali tablolarından, kottan çıkan şirketleri de içeren, hayatta kalma yanlılığı olmayan bir şirket paneli kurar. Katkılar Türkçe de olabilir. Ayrıntılar aşağıda ve [CONTRIBUTING.md](CONTRIBUTING.md) dosyasında.
+
+The code comes from a published replication of *Quality Minus Junk* (Asness, Frazzini & Pedersen, 2019) on Borsa Istanbul. See [qmj-bist](https://github.com/onuryuksel17/qmj-bist) for that study.
+
+## Install
+
+```bash
+pip install "bistpanel[parquet] @ git+https://github.com/onuryuksel17/bistpanel"
+```
+
+For the PDF/OCR module you also need `poppler` (`pdftotext`, `pdftoppm`) and `tesseract` with the Turkish language pack.
+
+## Quick start
+
+```python
+import pandas as pd
+from bistpanel import bulletin, panel, actions
+from bistpanel.kap import archive, items
+
+# 1) Daily bulletins. The downloader is polite and resumable; please keep the waits.
+bulletin.download("2012-01-01", "2012-12-31", "data/thb")
+prices, errors = bulletin.parse_dir("data/thb", equities_only=True)
+
+# 2) KAP statements: put the bulk-download zips from kap.org.tr in one folder
+legacy_lines, _ = archive.parse_folder("data/kap", kind="legacy")   # MT_<CODE>.xls, ~2009-2016Q1
+html_lines, _ = archive.parse_folder("data/kap", kind="html")       # <CODES>_<id>_<YYYY>_<Q>.xls, 2016Q2+
+fin = pd.concat([items.from_legacy(legacy_lines), items.from_html(html_lines)])
+
+# 3) Quarterly panel with TTM figures and publication dates
+q = panel.quarterly_panel(fin)
+
+# 4) Total-return series for one company (works for delisted firms too)
+p = prices[prices.code == "TRKCM.E"][["date", "close"]]
+daily, events = actions.adjust_firm(p, fin[fin.code == "TRKCM"], "TRKCM")
+monthly = actions.monthly(daily)
+```
+
+The same steps are available from the command line:
+
+```bash
+bistpanel bulletin-download --start 2012-01-01 --end 2012-12-31 --dest data/thb
+bistpanel bulletin-parse data/thb -o prices.parquet --equities-only
+bistpanel kap-parse data/kap --kind legacy -o legacy_lines.parquet --workers 4
+bistpanel kap-items legacy_lines.parquet --kind legacy -o legacy_items.parquet
+bistpanel panel legacy_items.parquet html_items.parquet -o panel.parquet
+```
+
+## Standard items
+
+`bistpanel.kap.items.ITEMS` lists every item with its Turkish source label.
+
+- **Balance sheet** (period-end, TL): `total_assets`, `current_assets`, `current_liabilities`, `cash`, `st_debt`, `lt_debt`, `tax_payable`, `parent_equity`, `total_equity`, `minority_interest`, `retained_earnings`, `net_income_bs`, `paid_in_capital`, `ppe`, `intangibles`.
+- **Flows** (year-to-date, as reported, TL): `ytd_revenue`, `ytd_gross_profit`, `ytd_pretax_income`, `ytd_net_income_parent`, `ytd_net_income`, `ytd_fin_income`, `ytd_fin_expense`, `ytd_depreciation`, `ytd_wc_change`, `ytd_capex`, `ytd_dividends_paid`.
+
+## How reliable is it?
+
+The parsers were checked against the original research code, which had been audited in the study, on real files:
+
+| Component | Check | Result |
+|---|---|---|
+| Legacy KAP parser | 297 random filings, 50,821 lines | identical |
+| Current (HTML) KAP parser | 187 filings, 26,473 lines incl. labels | identical |
+| Standard items | 292 filings | identical |
+| Quarterly / TTM panel | 60 random companies, 1,006 firm-quarters | identical |
+| Corporate-action adjustment | 15 companies, 52,922 trading days, 154 events | identical |
+| Bulletin parser | 2012 (Excel) and 2020 (CSV) bulletins, 777 shares | identical |
+
+The original study also validated the rebuilt return series of surviving companies against vendor-adjusted prices: the median monthly difference was 0.
+
+**Known limitations** (contributions welcome):
+
+- **Banks and insurers** use different statement templates; most items stay empty for them.
+- **Rights vs bonus issues.** A small rights issue on a high-priced stock can be misread as a bonus issue from prices alone (see the `xfail` test). KAP corporate-action announcements would fix this.
+- **Dividends** are inferred from the cash-flow statement, quarter by quarter, not from ex-dates.
+- **PDF parsing** is heuristic; always check that assets equal liabilities plus equity.
+- **Bulletins after 2022** have not been tested yet.
+
+## Data and terms of use
+
+`bistpanel` contains **no data**; it downloads and parses public files on your machine. Bulletins and filings remain subject to the terms of Borsa Istanbul and KAP. Please do not hammer their servers: the downloader is deliberately slow.
+
+## Contributing
+
+There are many small, self-contained tasks: new label rules, sector templates, tests and docs. Start with the issues labelled [`good first issue`](https://github.com/onuryuksel17/bistpanel/labels/good%20first%20issue) and read [CONTRIBUTING.md](CONTRIBUTING.md). Questions and PRs in Turkish or English are both fine.
+
+## Citation
+
+If you use `bistpanel` in research, please cite the repository (see `CITATION.cff`) and the original QMJ paper if relevant.
+
+## License
+
+MIT

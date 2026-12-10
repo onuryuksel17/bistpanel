@@ -1,0 +1,204 @@
+"""Map parsed KAP statement lines to a fixed set of standard items.
+
+Balance-sheet items are period-end stocks. Income-statement and cash-flow items are
+year-to-date (YTD) flows, as reported; :mod:`bistpanel.panel` turns them into quarterly and TTM figures.
+All values are in TL.
+
+Line labels changed across templates and companies, so each item is matched with a small set of
+regular expressions. Improving these rules (and adding sector-specific templates) is one of the
+easiest ways to contribute: see CONTRIBUTING.md.
+"""
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pandas as pd
+
+from .._text import norm_label
+
+#: Standard items and their meaning. Keys starting with ``ytd_`` are year-to-date flows.
+ITEMS: dict[str, str] = {
+    "total_assets": "Toplam varlıklar / total assets",
+    "current_assets": "Dönen varlıklar / current assets",
+    "current_liabilities": "Kısa vadeli yükümlülükler / current liabilities",
+    "cash": "Nakit ve nakit benzerleri / cash and equivalents",
+    "st_debt": "Short-term financial debt (incl. current portion of long-term debt)",
+    "lt_debt": "Long-term financial debt",
+    "tax_payable": "Dönem karı vergi yükümlülüğü / current tax payable",
+    "parent_equity": "Ana ortaklığa ait özkaynaklar / equity attributable to parent",
+    "total_equity": "Toplam özkaynaklar / total equity",
+    "minority_interest": "Kontrol gücü olmayan paylar / non-controlling interests",
+    "retained_earnings": "Geçmiş yıllar karları / retained earnings (prior years)",
+    "net_income_bs": "Net dönem karı (balance-sheet line)",
+    "paid_in_capital": "Ödenmiş sermaye / paid-in capital (TL nominal; 1 TL per share)",
+    "ppe": "Maddi duran varlıklar / property, plant and equipment",
+    "intangibles": "Maddi olmayan duran varlıklar / intangible assets",
+    "ytd_revenue": "Hasılat / revenue",
+    "ytd_gross_profit": "Brüt kar / gross profit",
+    "ytd_pretax_income": "Sürdürülen faaliyetler vergi öncesi karı / pre-tax income",
+    "ytd_net_income_parent": "Ana ortaklık payları / net income attributable to parent",
+    "ytd_net_income": "Dönem karı / net income",
+    "ytd_fin_income": "Finansman gelirleri / financial income",
+    "ytd_fin_expense": "Finansman giderleri / financial expense",
+    "ytd_depreciation": "Amortisman / depreciation and amortisation (cash-flow statement)",
+    "ytd_wc_change": "İşletme sermayesindeki değişim / working-capital change (cash-flow statement)",
+    "ytd_capex": "Maddi ve maddi olmayan duran varlık alımları / capex (negative)",
+    "ytd_dividends_paid": "Ödenen temettüler / dividends paid to parent shareholders (positive)",
+}
+
+_SHORT = {  # internal short names used by the matching rules -> public names
+    "ta": "total_assets", "ac": "current_assets", "lc": "current_liabilities", "cash": "cash",
+    "stdebt": "st_debt", "ltdebt": "lt_debt", "taxp": "tax_payable", "oz": "parent_equity",
+    "toz": "total_equity", "mi": "minority_interest", "re1": "retained_earnings", "re2": "net_income_bs",
+    "ps": "paid_in_capital", "ppe": "ppe", "intg": "intangibles", "c_sat": "ytd_revenue",
+    "c_bk": "ytd_gross_profit", "c_pt": "ytd_pretax_income", "c_nk": "ytd_net_income_parent",
+    "c_nkt": "ytd_net_income", "c_fi": "ytd_fin_income", "c_fe": "ytd_fin_expense",
+    "c_dp": "ytd_depreciation", "c_wc": "ytd_wc_change", "c_capex": "ytd_capex", "c_div": "ytd_dividends_paid",
+}
+
+
+def _first(d, rx, col, after=None, before=None):
+    x = d
+    if after is not None:
+        x = x[x.row > after]
+    if before is not None:
+        x = x[x.row < before]
+    m = x[x.k.str.contains(rx, regex=True)]
+    m = m[m[col].notna()]
+    return m[col].iloc[0] if len(m) else np.nan
+
+
+def _rowpos(d, rx):
+    m = d[d.k.str.contains(rx, regex=True)]
+    return m.row.iloc[0] if len(m) else None
+
+
+def _extract_short(bil: pd.DataFrame, gel: pd.DataFrame, nak: pd.DataFrame, col: str) -> dict:
+    o: dict[str, float] = {}
+    o["ta"] = _first(bil, r"^TOPLAM VARLIKLAR$|^AKTİF TOPLAMI$|^VARLIKLAR TOPLAMI$", col)
+    o["ac"] = _first(bil, r"^(TOPLAM )?DÖNEN VARLIKLAR$", col)
+    o["lc"] = _first(bil, r"^(TOPLAM )?KISA VADELİ YÜKÜMLÜLÜKLER$", col)
+    o["cash"] = _first(bil, r"^Nakit ve (Nakit )?Benzerleri$", col)
+    pk = _rowpos(bil, r"^(TOPLAM )?KISA VADELİ YÜKÜMLÜLÜKLER$|^KISA VADELİ YÜKÜMLÜLÜKLER$")
+    pu = _rowpos(bil, r"^(TOPLAM )?UZUN VADELİ YÜKÜMLÜLÜKLER$")
+    po = _rowpos(bil, r"^Ö ?Z ?K ?A ?Y ?N ?A ?K ?L ?A ?R$|^TOPLAM ÖZKAYNAKLAR$|^ÖZKAYNAKLAR$")
+
+    def debt(lo, hi):
+        x = bil
+        if lo is not None:
+            x = x[x.row > lo]
+        if hi is not None:
+            x = x[x.row < hi]
+        top = x[x.k.str.match(
+            r"^(Kısa Vadeli |Uzun Vadeli )?(Borçlanmalar|Finansal Borçlar)$"
+            r"|^Uzun Vadeli (Borçlanmaların|Finansal Borçların) Kısa Vadeli Kısımları( \(net\))?$"
+            r"|^Diğer Finansal Yükümlülükler$")]
+        return top[col].sum(min_count=1)
+
+    if "TOPLAM KISA VADELİ YÜKÜMLÜLÜKLER" in set(bil.k):
+        # current template: section totals come at the END of each block
+        tk = _rowpos(bil, r"^TOPLAM KISA VADELİ YÜKÜMLÜLÜKLER$")
+        tu = _rowpos(bil, r"^TOPLAM UZUN VADELİ YÜKÜMLÜLÜKLER$")
+        o["stdebt"] = debt(_rowpos(bil, r"^TOPLAM VARLIKLAR$"), tk)
+        o["ltdebt"] = debt(tk, tu)
+        o["taxp"] = _first(bil, r"^Dönem Karı Vergi Yükümlülüğü$", col, after=_rowpos(bil, r"^TOPLAM VARLIKLAR$"), before=tk)
+    else:
+        o["stdebt"] = debt(pk, pu)
+        o["ltdebt"] = debt(pu, po)
+        o["taxp"] = _first(bil, r"^Dönem Karı Vergi Yükümlülüğü$", col, after=pk, before=pu)
+    o["oz"] = _first(bil, r"^ANA ORTAKLIĞA AİT ÖZKAYNAKLAR$|^Ana Ortaklığa Ait Özkaynaklar$", col)
+    o["toz"] = _first(bil, r"^Ö ?Z ?K ?A ?Y ?N ?A ?K ?L ?A ?R$|^TOPLAM ÖZKAYNAKLAR$", col)
+    pana = _rowpos(bil, r"^ANA ORTAKLIĞA AİT ÖZKAYNAKLAR$|^Ana Ortaklığa Ait Özkaynaklar$")
+    # in the current template non-controlling interests come right after the parent-equity line
+    o["mi"] = _first(bil, r"^AZINLIK PAYLARI$|^KONTROL GÜCÜ OLMAYAN PAYLAR$|^Kontrol Gücü Olmayan Paylar$|^Azınlık Payları$",
+                     col, after=pana if pana is not None else po)
+    o["re1"] = _first(bil, r"^Geçmiş Yıllar (Kar|Karları)", col)
+    o["re2"] = _first(bil, r"^Net Dönem (Karı|Kar)", col)
+    o["ps"] = _first(bil, r"^Ödenmiş Sermaye$|^Sermaye$", col)
+    o["ppe"] = _first(bil, r"^Maddi Duran Varlıklar$", col)
+    o["intg"] = _first(bil, r"^Maddi Olmayan Duran Varlıklar$", col)
+    # income statement (YTD)
+    o["c_sat"] = _first(gel, r"^(Satış Gelirleri|Hasılat|Satışlar|Net Satışlar)$", col)
+    o["c_bk"] = _first(gel, r"^BRÜT KAR", col)
+    if np.isnan(o["c_bk"]):
+        o["c_bk"] = _first(gel, r"^Ticari Faaliyetlerden Brüt Kar|^TİCARİ FAALİYETLERDEN BRÜT KAR", col)
+    o["c_pt"] = _first(gel, r"^SÜRDÜRÜLEN FAALİYETLER VERGİ ÖNCESİ", col)
+    o["c_nkt"] = _first(gel, r"^DÖNEM KARI", col)
+    pdag = _rowpos(gel, r"^Dönem Kar(ı|ının).*Dağılımı")
+    o["c_nk"] = _first(gel, r"^Ana Ortaklık Payları$", col, after=pdag)
+    o["c_fi"] = _first(gel, r"^(Esas Faaliyet Dışı Finansal Gelirler|Finansman Gelirleri|Finansal Gelirler|Finansman Geliri)( \(\+\))?$", col)
+    o["c_fe"] = _first(gel, r"^(Esas Faaliyet Dışı Finansal Giderler|Finansman Giderleri|Finansal Giderler)( \(-\))?$", col)
+    # cash flow (YTD)
+    o["c_dp"] = _first(nak, r"(?i)amortisman", col)
+    o["c_wc"] = _first(nak, r"^İşletme Sermayesinde Gerçekleşen Değişimler$|^İşletme sermayesinde gerçekleşen değişimler$"
+                            r"|^İşletme sermayesindeki net değişim$", col)
+    par = nak[nak.k.str.match(r"(?i)^maddi ve maddi olmayan duran varlık(ların)? (alım|satın)")]
+    par = par[par[col].notna()]
+    if len(par) and par[col].iloc[0] != 0:
+        cap = par[col].iloc[0]
+    else:
+        sub = nak[nak.k.str.contains(r"(?i)(maddi|varlık).*(alım|satın al)|satın alınan (maddi|maddi olmayan)", regex=True)
+                  & ~nak.k.str.contains(r"(?i)satış|diğer uzun vadeli|bağlı ortaklık|iştirak|finansal|yatırım amaçlı|uçak|avans|ön ödeme|maddi ve maddi", regex=True)]
+        cap = sub[col].sum(min_count=1)
+    o["c_capex"] = -abs(cap) if pd.notna(cap) else np.nan
+    dv = nak[nak.k.str.contains(r"(?i)(temettü|kar payı|kâr payı)", regex=True)
+             & nak.k.str.contains(r"(?i)ödenen|ödeme|dağıtılan|ödenmiş", regex=True)
+             & ~nak.k.str.contains(r"(?i)kontrol dışı|kontrol gücü olmayan|azınlık|ana ortaklık dışı|alınan|tahsil|gelir", regex=True)]
+    o["c_div"] = dv[col].abs().sum(min_count=1)
+    return o
+
+
+def extract(lines: pd.DataFrame, value_col: str = "current") -> dict[str, float]:
+    """Extract standard items from the parsed lines of ONE statement.
+
+    ``lines`` needs the columns ``section``, ``row``, ``label`` and ``value_col``
+    (as produced by :func:`bistpanel.kap.legacy.parse_bytes` or :func:`bistpanel.kap.html.parse_bytes`).
+    """
+    d = lines.sort_values("row").assign(k=lines["label"].map(norm_label).astype(str))
+    bil = d[d.section == "balance"]
+    gel = d[d.section.isin(["income", "comprehensive"])]
+    nak = d[d.section == "cashflow"]
+    with warnings.catch_warnings():  # the rules use capture groups only for alternation
+        warnings.filterwarnings("ignore", "This pattern is interpreted as a regular expression", UserWarning)
+        o = _extract_short(bil, gel, nak, value_col)
+    return {_SHORT[k]: v for k, v in o.items()}
+
+
+def from_legacy(long: pd.DataFrame, include_2008: bool = True) -> pd.DataFrame:
+    """Standard items for every statement in a legacy long table (output of the legacy parser).
+
+    With ``include_2008=True`` the "previous period" column of 2009Q1 filings is used to add the
+    2008 year-end balance sheet (``year=2008, quarter=4``) and the 2008Q1 YTD flows
+    (``year=2008, quarter=1``), marked by ``source='kap_legacy_previous'``.
+    """
+    out = []
+    for f, d in long.groupby("source_file", sort=False):
+        r = d.iloc[0]
+        if pd.isna(r.quarter) or pd.isna(r.year):
+            continue
+        base = dict(code=r.code, year=int(r.year), quarter=int(r.quarter), source="kap_legacy",
+                    published=r.published, statement_type=r.statement_type, source_file=f)
+        out.append({**base, **extract(d, "current")})
+        if include_2008 and int(r.year) == 2009 and int(r.quarter) == 1:
+            prev = extract(d, "previous")
+            bal = {k: v for k, v in prev.items() if not k.startswith("ytd_")}
+            flow = {k: v for k, v in prev.items() if k.startswith("ytd_")}
+            out.append({**base, "year": 2008, "quarter": 4, "source": "kap_legacy_previous", "published": "", **bal})
+            out.append({**base, "year": 2008, "quarter": 1, "source": "kap_legacy_previous", "published": "", **flow})
+    return pd.DataFrame(out)
+
+
+def from_html(long: pd.DataFrame) -> pd.DataFrame:
+    """Standard items for every statement in a current-template long table (output of the HTML parser).
+
+    ``code`` is the KAP code string of the file name; it may list several share classes (e.g. ``KRDMA_KRDMB_KRDMD``
+    is written as ``KRDMA, KRDMB, KRDMD`` in some downloads). Publication time is not in the file:
+    ``published`` is empty and :func:`bistpanel.panel.publication_date` falls back to statutory deadlines.
+    """
+    out = []
+    for (codes, nid, y, q), d in long.groupby(["codes", "notification_id", "year", "quarter"], sort=False):
+        base = dict(code=codes, year=int(y), quarter=int(q), source="kap_html", published="",
+                    statement_type=d.statement_type.iloc[0], source_file=f"{codes}_{nid}", notification_id=int(nid))
+        out.append({**base, **extract(d, "current")})
+    return pd.DataFrame(out)
