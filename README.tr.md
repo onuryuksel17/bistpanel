@@ -1,0 +1,108 @@
+# bistpanel
+
+**Kamuya açık kaynaklardan oluşturulmuş, hayatta kalma yanlılığı (survivorship-bias) içermeyen Borsa İstanbul şirket paneli.**
+
+Türkiye hisse senedi piyasalarına ait veri setlerinin çoğu yalnızca **bugün** borsada işlem gören şirketleri içerir. Kottan çıkarılan, birleşen veya iflas eden şirketler eksik olduğu için geriye dönük testler (backtest) gerçekte olduğundan daha iyi görünür. `bistpanel`, iki temel kamuya açık kaynaktan tüm geçmişi yeniden inşa eder:
+
+| Kaynak | `bistpanel` size ne sağlar? |
+|---|---|
+| **Borsa İstanbul günlük bültenleri** (2008 →) | Kottan çıkarılmış olanlar dahil işlem gören her pay için ham günlük OHLC (açılış, en yüksek, en düşük, kapanış), ağırlıklı ortalama fiyat (VWAP), işlem hacmi (TL) ve işlem miktarı |
+| **KAP finansal tabloları** (2009 →) | Bildirimde bulunan her şirket için bilanço, gelir tablosu ve nakit akış tablosu kalemleri: eski `.xls`, güncel HTML ve PDF/taranmış bildirimler |
+
+Ayrıştırılan (parse edilen) verilerin üzerine şunları inşa eder:
+
+- **Çeyreklik panel:** İleriye dönük bakma yanlılığından (look-ahead bias) kaçınmak için son 12 aylık (TTM) akış verileri ve nokta zamanlı yayınlanma tarihlerini içerir.
+- **Toplam getiri serileri:** Kottan çıkarılmış olanlar dahil tüm şirketler için hesaplanır. Bedelsiz sermaye artırımları, bedelli sermaye artırımları ve temettüler, ödenmiş sermaye ve nakit akış tablolarından çıkarılır.
+
+> English: For the English documentation, see [README.md](README.md).
+
+Kodlar, Borsa İstanbul üzerine yayımlanan *Quality Minus Junk* (Asness, Frazzini & Pedersen, 2019) makalesinin replikasyon çalışmasından gelmektedir. İlgili çalışma için [qmj-bist](https://github.com/onuryuksel17/qmj-bist) deposuna bakabilirsiniz.
+
+## Kurulum
+
+```bash
+pip install "bistpanel[parquet] @ git+[https://github.com/onuryuksel17/bistpanel](https://github.com/onuryuksel17/bistpanel)"
+```
+
+PDF/OCR modülü için ayrıca `poppler` (`pdftotext`, `pdftoppm`) ve Türkçe dil paketine sahip `tesseract` kurulu olmalıdır.
+
+## Hızlı Başlangıç
+
+```python
+import pandas as pd
+from bistpanel import bulletin, panel, actions
+from bistpanel.kap import archive, items
+
+# 1) Günlük bültenler. İndirici sunucuları yormayacak şekilde tasarlanmıştır ve kaldığı yerden devam edebilir; lütfen bekleme sürelerini koruyun.
+bulletin.download("2012-01-01", "2012-12-31", "data/thb")
+prices, errors = bulletin.parse_dir("data/thb", equities_only=True)
+
+# 2) KAP bildirimleri: kap.org.tr adresinden toplu indirdiğiniz zip dosyalarını tek bir klasöre koyun
+legacy_lines, _ = archive.parse_folder("data/kap", kind="legacy")   # MT_<CODE>.xls, ~2009-2016Q1
+html_lines, _ = archive.parse_folder("data/kap", kind="html")       # <CODES>_<id>_<YYYY>_<Q>.xls, 2016Q2+
+fin = pd.concat([items.from_legacy(legacy_lines), items.from_html(html_lines)])
+
+# 3) TTM rakamları ve yayınlanma tarihlerini içeren çeyreklik panel
+q = panel.quarterly_panel(fin)
+
+# 4) Tek bir şirket için toplam getiri serisi (kottan çıkarılmış şirketler için de çalışır)
+p = prices[prices.code == "TRKCM.E"][["date", "close"]]
+daily, events = actions.adjust_firm(p, fin[fin.code == "TRKCM"], "TRKCM")
+monthly = actions.monthly(daily)
+```
+
+Aynı adımlar komut satırından (CLI) da çalıştırılabilir:
+
+```bash
+bistpanel bulletin-download --start 2012-01-01 --end 2012-12-31 --dest data/thb
+bistpanel bulletin-parse data/thb -o prices.parquet --equities-only
+bistpanel kap-parse data/kap --kind legacy -o legacy_lines.parquet --workers 4
+bistpanel kap-items legacy_lines.parquet --kind legacy -o legacy_items.parquet
+bistpanel panel legacy_items.parquet html_items.parquet -o panel.parquet
+```
+
+## Standart Kalemler
+
+`bistpanel.kap.items.ITEMS` modülü her bir finansal kalemi Türkçe kaynak etiketiyle birlikte listeler.
+
+- **Bilanço** (dönem sonu, TL): `total_assets` (toplam varlıklar), `current_assets` (dönen varlıklar), `current_liabilities` (kısa vadeli yükümlülükler), `cash` (nakit ve nakit benzerleri), `st_debt` (kısa vadeli borçlar), `lt_debt` (uzun vadeli borçlar), `tax_payable` (ödenecek vergi), `parent_equity` (ana ortaklığa ait özkaynaklar), `total_equity` (toplam özkaynaklar), `minority_interest` (kontrol gücü olmayan paylar), `retained_earnings` (geçmiş yıllar karları), `net_income_bs` (net dönem karı - bilanço), `paid_in_capital` (ödenmiş sermaye), `ppe` (maddi duran varlıklar), `intangibles` (maddi olmayan duran varlıklar).
+- **Akışlar** (yıl başından itibaren kümülatif - YTD, raporlandığı şekliyle, TL): `ytd_revenue` (hasılat), `ytd_gross_profit` (brüt kar), `ytd_pretax_income` (vergi öncesi kar), `ytd_net_income_parent` (ana ortaklık payları net dönem karı), `ytd_net_income` (net dönem karı), `ytd_fin_income` (finansman gelirleri), `ytd_fin_expense` (finansman giderleri), `ytd_depreciation` (amortisman ve itfa giderleri), `ytd_wc_change` (işletme sermayesi değişimi), `ytd_capex` (yatırım harcamaları), `ytd_dividends_paid` (ödenen temettüler).
+
+## Ne Kadar Güvenilir?
+
+Ayrıştırıcılar (parser), daha önce çalışmada denetlenmiş olan orijinal araştırma kodlarıyla gerçek dosyalar üzerinde karşılaştırılmıştır:
+
+| Bileşen | Kontrol Kapsamı | Sonuç |
+|---|---|---|
+| Eski KAP ayrıştırıcısı | 297 rastgele bildirim, 50.821 satır | birebir aynı |
+| Güncel (HTML) KAP ayrıştırıcısı | 187 bildirim, etiketler dahil 26.473 satır | birebir aynı |
+| Standart kalemler | 292 bildirim | birebir aynı |
+| Çeyreklik / TTM paneli | 60 rastgele şirket, 1.006 şirket-çeyrek verisi | birebir aynı |
+| Kurumsal aksiyon düzeltmesi | 15 şirket, 52.922 işlem günü, 154 olay | birebir aynı |
+| Bülten ayrıştırıcısı | 2012 (Excel) ve 2020 (CSV) bültenleri, 777 hisse senedi | birebir aynı |
+
+Orijinal çalışma ayrıca hayatta kalan şirketlerin yeniden oluşturulan getiri serilerini veri sağlayıcıların düzelttiği fiyatlarla doğrulamıştır: aylık ortanca (medyan) fark 0 olarak bulunmuştur.
+
+**Bilinen kısıtlamalar** (katkılar memnuniyetle karşılanır):
+
+- **Bankalar ve sigorta şirketleri** farklı finansal tablo şablonları kullanır; bu şirketler için çoğu kalem boş kalır.
+- **Bedelli ve bedelsiz sermaye artırımları:** Yüksek fiyatlı bir hisse senedindeki küçük oranlı bir bedelli sermaye artırımı, yalnızca fiyat verilerine bakıldığında yanlışlıkla bedelsiz sermaye artırımı olarak okunabilir (bkz. `xfail` testi). KAP kurumsal aksiyon bildirimlerinin entegrasyonu bu sorunu çözecektir.
+- **Temettüler**, temettü hak ediş tarihlerinden (ex-date) değil, çeyrek bazında nakit akış tablosundan çıkarılır.
+- **PDF ayrıştırma** sezgisel (heuristic) yöntemlerle çalışır; varlıkların her zaman yükümlülükler ile özkaynakların toplamına eşit olup olmadığını mutlaka kontrol edin.
+- **2022 sonrası bültenler** henüz test edilmemiştir.
+
+## Veri ve Kullanım Koşulları
+
+`bistpanel` **hiçbir veri barındırmaz**; kamuya açık dosyaları kendi bilgisayarınıza indirir ve ayrıştırır. Bültenler ve bildirimler Borsa İstanbul ve KAP'ın kullanım koşullarına tabidir. Lütfen sunucularına aşırı yük bindirmeyin: indirici kasıtlı olarak yavaş çalışacak şekilde ayarlanmıştır.
+
+## Katkıda Bulunma
+
+Birçok küçük ve bağımsız görev bulunmaktadır: yeni kalem etiketi kuralları, sektör şablonları, testler ve dokümantasyon. Başlamak için [`good first issue`](https://github.com/onuryuksel17/bistpanel/labels/good%20first%20issue) etiketli görevlere göz atabilir ve [CONTRIBUTING.md](CONTRIBUTING.md) dosyasını okuyabilirsiniz. Türkçe veya İngilizce soru ve Pull Request'ler (PR) memnuniyetle karşılanır.
+
+## Atıf (Citation)
+
+Araştırmalarınızda `bistpanel` kullanırsanız, lütfen bu depoya (bkz. `CITATION.cff`) ve ilgiliyse orijinal QMJ makalesine atıfta bulunun.
+
+## Lisans
+
+MIT
