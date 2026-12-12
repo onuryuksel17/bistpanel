@@ -1,5 +1,7 @@
 # bistpanel
 
+[Türkçe Dokümantasyon (README.tr.md)](README.tr.md)
+
 **A survivorship-bias-free Borsa Istanbul firm panel, built from public sources.**
 
 Most data sets for Turkish equities contain only companies that are listed **today**. Firms that were delisted, merged or went bankrupt are missing, so backtests look better than reality. `bistpanel` rebuilds the history from the two primary public sources:
