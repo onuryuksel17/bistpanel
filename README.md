@@ -1,5 +1,8 @@
 # bistpanel
 
+[![tests](https://github.com/onuryuksel17/bistpanel/actions/workflows/tests.yml/badge.svg)](https://github.com/onuryuksel17/bistpanel/actions/workflows/tests.yml)
+[![PyPI](https://img.shields.io/pypi/v/bistpanel.svg)](https://pypi.org/project/bistpanel/)
+
 **A survivorship-bias-free Borsa Istanbul firm panel, built from public sources.**
 
 Most data sets for Turkish equities contain only companies that are listed **today**. Firms that were delisted, merged or went bankrupt are missing, so backtests look better than reality. `bistpanel` rebuilds the history from the two primary public sources:
@@ -14,14 +17,14 @@ On top of the parsed data it builds:
 - **A quarterly panel** with TTM flows and point-in-time publication dates, so backtests avoid look-ahead bias.
 - **Total-return series** for any company, including delisted ones. Bonus issues, rights issues and dividends are inferred from paid-in capital and cash-flow statements.
 
-> Türkçe: Borsa İstanbul günlük bültenlerinden ve KAP mali tablolarından, kottan çıkan şirketleri de içeren, hayatta kalma yanlılığı olmayan bir şirket paneli kurar. Katkılar Türkçe de olabilir. Ayrıntılar aşağıda ve [CONTRIBUTING.md](CONTRIBUTING.md) dosyasında.
+> Türkçe: Borsa İstanbul günlük bültenlerinden ve KAP mali tablolarından, kottan çıkan şirketleri de içeren, hayatta kalma yanlılığı olmayan bir şirket paneli kurar. Katkılar Türkçe de olabilir. Ayrıntılar aşağıda ve [CONTRIBUTING.md](https://github.com/onuryuksel17/bistpanel/blob/main/CONTRIBUTING.md) dosyasında.
 
 The code comes from a published replication of *Quality Minus Junk* (Asness, Frazzini & Pedersen, 2019) on Borsa Istanbul. See [qmj-bist](https://github.com/onuryuksel17/qmj-bist) for that study.
 
 ## Install
 
 ```bash
-pip install "bistpanel[parquet] @ git+https://github.com/onuryuksel17/bistpanel"
+pip install "bistpanel[parquet]"
 ```
 
 For the PDF/OCR module you also need `poppler` (`pdftotext`, `pdftoppm`) and `tesseract` with the Turkish language pack.
@@ -97,7 +100,7 @@ The original study also validated the rebuilt return series of surviving compani
 
 ## Contributing
 
-There are many small, self-contained tasks: new label rules, sector templates, tests and docs. Start with the issues labelled [`good first issue`](https://github.com/onuryuksel17/bistpanel/labels/good%20first%20issue) and read [CONTRIBUTING.md](CONTRIBUTING.md). Questions and PRs in Turkish or English are both fine.
+There are many small, self-contained tasks: new label rules, sector templates, tests and docs. Start with the issues labelled [`good first issue`](https://github.com/onuryuksel17/bistpanel/labels/good%20first%20issue) and read [CONTRIBUTING.md](https://github.com/onuryuksel17/bistpanel/blob/main/CONTRIBUTING.md). Questions and PRs in Turkish or English are both fine.
 
 ## Citation
 
