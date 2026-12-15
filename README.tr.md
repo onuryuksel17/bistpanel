@@ -12,7 +12,7 @@ Türkiye hisse senedi piyasalarına ait veri setlerinin çoğu yalnızca **bugü
 Ayrıştırılan (parse edilen) verilerin üzerine şunları inşa eder:
 
 - **Çeyreklik panel:** İleriye dönük bakma yanlılığından (look-ahead bias) kaçınmak için son 12 aylık (TTM) akış verileri ve nokta zamanlı yayınlanma tarihlerini içerir.
-- **Toplam getiri serileri:** Kottan çıkarılmış olanlar dahil tüm şirketler için hesaplanır. Bedelsiz sermaye artırımları, bedelli sermaye artırımları ve temettüler, ödenmiş sermaye ve nakit akış tablolarından çıkarılır.
+- **Toplam getiri serileri:** Kottan çıkarılmış olanlar dahil tüm şirketler için hesaplanır. Bedelsiz sermaye artırımları, bedelli sermaye artırımları ve temettüler, ödenmiş sermaye ve nakit akış tablolarından türetilir.
 
 > English: For the English documentation, see [README.md](README.md).
 
@@ -21,7 +21,7 @@ Kodlar, Borsa İstanbul üzerine yayımlanan *Quality Minus Junk* (Asness, Frazz
 ## Kurulum
 
 ```bash
-pip install "bistpanel[parquet] @ git+https://github.com/onuryuksel17/bistpanel"
+pip install "bistpanel[parquet]"
 ```
 
 PDF/OCR modülü için ayrıca `poppler` (`pdftotext`, `pdftoppm`) ve Türkçe dil paketine sahip `tesseract` kurulu olmalıdır.
