@@ -71,6 +71,17 @@ Sonuç, şirketin [açıkladığı 29,55 milyar TL’yi](https://cdn.aselsan.com
 Her bildirim ayrı kalır. `reported_3m` doğrudan açıklanan tutarı, `q1_ytd` ilk çeyrekte kullanılan birikimli değeri,
 `missing` ise eksik veriyi gösterir. Mevcut panel ve son 12 ay hesapları değişmez.
 
+## O gün hangi rapor yayımlanmıştı?
+
+MTRKS’nin 9 Aralık 2026 tarihli [düzeltme açıklaması](https://www.kap.org.tr/tr/Bildirim/1709480)
+saat 17:56:20’de, [yeni finansal tablo](https://www.kap.org.tr/tr/Bildirim/1709534) ise 18:42:36’da geldi.
+Saat 18:00’de açıklama biliniyordu, erişilebilen son tablo hâlâ ilk sürümdü.
+
+Bu geliştirme dalında [çalışan örneği](README.md#which-filing-was-public-at-a-given-time) deneyin.
+`panel.filings_as_of` için her bildirim numarasına ait gerçek yayın saatini ve tüm sürümleri sağlayın.
+Saat dilimi belirtilmezse İstanbul saati kullanılır. Sorgu anı dahildir. Eksik saat veya çakışma hata verir.
+Fonksiyon ayrı özel durum açıklamalarını indirmez. Her araştırma tarihi için sorguyu yeniden çalıştırın.
+
 ## Standart Kalemler
 
 `bistpanel.kap.items.ITEMS` modülü her bir finansal kalemi Türkçe kaynak etiketiyle birlikte listeler.

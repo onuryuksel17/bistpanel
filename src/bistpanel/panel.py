@@ -11,11 +11,13 @@ trailing-twelve-month (TTM) flows, plus a point-in-time publication date.
   ``TTM_t = YTD_t + FY_(y-1) - YTD_(t-4)``, and ``TTM = FY`` in Q4.
 * **Publication date.** The real timestamp when the filing carries one (legacy template),
   otherwise a conservative statutory lag after period end: Q1 and Q3 +60 days, Q2 +70, Q4 +75.
-  Using only rows with ``published <= t`` avoids look-ahead bias in backtests.
+  Estimated dates cannot establish what was public at a given instant.
+  Use ``filings_as_of`` before building the panel when actual release times are available.
 """
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 
 import numpy as np
 import pandas as pd
@@ -26,6 +28,59 @@ BALANCE = [k for k in ITEMS if not k.startswith("ytd_")]
 FLOWS = [k for k in ITEMS if k.startswith("ytd_")]
 SOURCE_PRIORITY = {"kap_legacy": 0, "kap_html": 0, "kap_pdf": 0, "kap_legacy_previous": 1}
 STATUTORY_LAG_DAYS = {1: 60, 2: 70, 3: 60, 4: 75}
+
+
+def _istanbul_time(value: object) -> pd.Timestamp:
+    """Normalize an explicit time of day to Turkey local time."""
+    if not isinstance(value, pd.Timestamp) and not (
+        isinstance(value, str) and re.match(r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d", value)
+    ):
+        raise ValueError("expected publication timestamp with seconds (ISO format)")
+    ts = pd.Timestamp(value)
+    if ts.tzinfo is None:
+        return ts.tz_localize("Europe/Istanbul")
+    return ts.tz_convert("Europe/Istanbul")
+
+
+def filings_as_of(
+    filings: pd.DataFrame, published_at: Mapping[int, str | pd.Timestamp], cutoff: str | pd.Timestamp,
+) -> pd.DataFrame:
+    """Select the latest complete filing row per company, period and statement type.
+
+    Supply the output of kap.items.from_html or reported_revenue and a mapping
+    from each notification ID to its actual publication timestamp. Naive times
+    are Istanbul local time. The cutoff is inclusive. Missing times and ties
+    are errors. Provide all revisions, including the original filing.
+
+    The result retains notification_id and adds published_at. When the input
+    contains published, update it for the date-only quarterly_panel interface.
+    Select one statement type per firm before passing rows to quarterly_panel.
+    """
+    company = "code" if "code" in filings else "codes"
+    keys = [company, "year", "quarter", "statement_type"]
+    missing = set([*keys, "notification_id"]).difference(filings)
+    if missing:
+        raise ValueError(f"missing filing fields: {sorted(missing)}")
+    cutoff_time = _istanbul_time(cutoff)
+    data = filings.copy()
+    if data[[company, "year", "quarter", "notification_id"]].isna().any().any():
+        raise ValueError("missing company, period or notification ID")
+    times = {}
+    for nid in data.notification_id.unique():
+        if nid not in published_at:
+            raise ValueError(f"missing publication timestamp for notification {nid}")
+        times[nid] = _istanbul_time(published_at[nid])
+    data["published_at"] = data.notification_id.map(times)
+    if data.empty:
+        return data
+    visible = data.loc[data.published_at <= cutoff_time].copy()
+    latest = visible.groupby(keys, dropna=False, observed=True).published_at.transform("max")
+    result = visible.loc[visible.published_at == latest].copy()
+    if result.duplicated(keys).any():
+        raise ValueError("ambiguous filings at the latest publication timestamp")
+    if "published" in result:
+        result["published"] = result.published_at.dt.strftime("%d.%m.%Y %H:%M:%S")
+    return result.reset_index(drop=True)
 
 
 def quarter_end(year: int, quarter: int) -> pd.Timestamp:
