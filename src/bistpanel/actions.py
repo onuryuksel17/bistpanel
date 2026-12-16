@@ -27,17 +27,61 @@ Every inferred event is logged, so check the log for your firms.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Literal
+
 import numpy as np
 import pandas as pd
 
 from .panel import quarter_end
 
 
-def adjust_firm(prices: pd.DataFrame, items: pd.DataFrame, label: str = "") -> tuple[pd.DataFrame, list[tuple]]:
+@dataclass(frozen=True)
+class CapitalEvent:
+    """One verified ex-date and subscription price per new share in TL."""
+
+    date: str | pd.Timestamp
+    kind: Literal["rights", "bonus"]
+    price: float = 0.0
+
+
+def _confirmed_events(px, it, events):
+    confirmed = {}
+    reserved = set()
+    for period, event in events.items():
+        match = it.index[(it.year == period[0]) & (it.quarter == period[1])]
+        if len(match) != 1 or match[0] == 0:
+            raise ValueError(f"expected current and prior capital for {period}")
+        j = match[0]
+        previous, current = it.paid_in_capital.iloc[j - 1:j + 1]
+        if not (np.isfinite(previous) and np.isfinite(current) and 0 < previous < current):
+            raise ValueError(f"expected a capital increase for {period}")
+        if event.kind not in ("rights", "bonus") or not np.isfinite(event.price):
+            raise ValueError(f"invalid capital event for {period}")
+        if (event.kind == "rights" and event.price <= 0) or (event.kind == "bonus" and event.price != 0):
+            raise ValueError("rights require a positive subscription price and bonus shares require zero")
+        day = pd.Timestamp(event.date)
+        index = px.index[px.date == day]
+        if len(index) != 1 or index[0] == 0 or index[0] in reserved:
+            raise ValueError(f"expected a unique trading day with a prior close for {period}")
+        if not it.qe.iloc[j - 1] < day <= it.qe.iloc[j] + pd.Timedelta(days=75):
+            raise ValueError(f"event outside the capital change window for {period}")
+        confirmed[j] = (index[0], event)
+        reserved.add(index[0])
+    return confirmed, reserved
+
+
+def adjust_firm(
+    prices: pd.DataFrame, items: pd.DataFrame, label: str = "", *,
+    events: Mapping[tuple[int, int], CapitalEvent] | None = None,
+) -> tuple[pd.DataFrame, list[tuple]]:
     """Adjusted daily returns for one company.
 
     ``prices``: columns ``date``, ``close`` (raw, one company, any order).
     ``items``: columns ``year``, ``quarter``, ``paid_in_capital``, ``ytd_dividends_paid`` for the same company.
+    ``events``: verified single increases keyed by (year, quarter) of the capital change.
+    For other periods the original inference is retained.
 
     Returns ``(daily, events)``. ``daily`` has: ``date, close, ratio, ret, event, shares, mcap, logret,
     adj_close``. ``events`` is a list of ``(label, date, factor, raw_ratio, description)``.
@@ -51,12 +95,22 @@ def adjust_firm(prices: pd.DataFrame, items: pd.DataFrame, label: str = "") -> t
     it = it.drop_duplicates(["year", "quarter"], keep="last").reset_index(drop=True)
     it["qe"] = [quarter_end(y, q) for y, q in zip(it.year, it.quarter)]
     shares = np.full(len(px), np.nan)
-    used: set = set()
+    confirmed, used = _confirmed_events(px, it, events or {})
     log: list[tuple] = []
     if len(it) and len(px):
         change_days: list[tuple] = []
         for j in range(1, len(it)):
             R = it.paid_in_capital.iloc[j] / it.paid_in_capital.iloc[j - 1]
+            if j in confirmed:
+                i, event = confirmed[j]
+                adjusted = px.at[i, "close"] * R - (R - 1) * event.price
+                if not np.isfinite(adjusted) or adjusted <= 0:
+                    raise ValueError("check the subscription price and capital ratio")
+                px.at[i, "ret"] = adjusted / px.at[i - 1, "close"] - 1
+                px.at[i, "event"] = f"{event.kind} R={R:.3f} confirmed price={event.price:g}"
+                change_days.append((px.at[i, "date"], it.paid_in_capital.iloc[j]))
+                log.append((label, str(px.at[i, "date"].date()), round(R, 4), round(px.at[i, "ratio"], 4), px.at[i, "event"]))
+                continue
             if not np.isfinite(R) or abs(R - 1) < 0.01:
                 continue
             lo = it.qe.iloc[j - 1]

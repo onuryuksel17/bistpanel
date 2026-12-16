@@ -109,6 +109,36 @@ def test_small_rights_issue_is_not_mistaken_for_bonus():
     assert ev.ret.iloc[0] == pytest.approx(0.0, abs=1e-12)
 
 
+def test_confirmed_rights_issue_overrides_inference():
+    prices = _prices([2.0] * 30 + [1.8] * 20 + [1.5] * 40)
+    it = pd.DataFrame({"year": [2018, 2019], "quarter": [4, 1], "paid_in_capital": [100.0, 125.0]})
+    event = actions.CapitalEvent("2019-02-12", "rights", 1.0)
+    d, log = actions.adjust_firm(prices, it, events={(2019, 1): event})
+    assert d.ret.iloc[30] == pytest.approx(0)
+    assert d.ret.iloc[50] == pytest.approx(1.5 / 1.8 - 1)
+    assert d.shares.iloc[29:31].tolist() == [100, 125]
+    assert len(log) == 1 and "confirmed" in log[0][-1]
+
+
+def test_custom_subscription_price_and_bonus():
+    prices = _prices([10.0] * 30 + [6.0] * 60)
+    it = pd.DataFrame({"year": [2018, 2019], "quarter": [4, 1], "paid_in_capital": [100.0, 200.0]})
+    for kind, price, expected in [("rights", 2, 0), ("bonus", 0, 0.2)]:
+        event = actions.CapitalEvent("2019-02-12", kind, price)
+        d, _ = actions.adjust_firm(prices, it, events={(2019, 1): event})
+        assert d.ret.iloc[30] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(("date", "kind", "price"), [
+    ("2019-02-10", "bonus", 0), ("2019-02-12", "rights", 0),
+    ("2019-02-12", "bonus", 1), ("2019-02-12", "other", 0),
+])
+def test_reject_invalid_capital_events(date, kind, price):
+    it = pd.DataFrame({"year": [2018, 2019], "quarter": [4, 1], "paid_in_capital": [100.0, 125.0]})
+    with pytest.raises(ValueError):
+        actions.adjust_firm(_prices([2.] * 90), it, events={(2019, 1): actions.CapitalEvent(date, kind, price)})
+
+
 def test_dividend_added_to_return():
     path = [10.0] * 20 + [9.5] * 40
     it = pd.DataFrame({"year": [2019], "quarter": [1], "paid_in_capital": [100.0], "ytd_dividends_paid": [50.0]})

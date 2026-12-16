@@ -113,7 +113,11 @@ Orijinal çalışma ayrıca hayatta kalan şirketlerin yeniden oluşturulan geti
 **Bilinen kısıtlamalar** (katkılar memnuniyetle karşılanır):
 
 - **Bankalar ve sigorta şirketleri** farklı finansal tablo şablonları kullanır; bu şirketler için çoğu kalem boş kalır.
-- **Bedelli ve bedelsiz sermaye artırımları:** Yüksek fiyatlı bir hisse senedindeki küçük oranlı bir bedelli sermaye artırımı, yalnızca fiyat verilerine bakıldığında yanlışlıkla bedelsiz sermaye artırımı olarak okunabilir (bkz. `xfail` testi). KAP kurumsal aksiyon bildirimlerinin entegrasyonu bu sorunu çözecektir.
+- **Bedelli ve bedelsiz sermaye artırımları** yalnızca fiyattan tahmin edildiğinde karışabilir.
+  Bu dalda örneğin `actions.adjust_firm(p, fin, events={(2019, 1): actions.CapitalEvent("2019-02-12", "rights", 1.0)})`
+  ile sermaye artışının görüldüğü döneme hak kullanım tarihini ve yeni pay başına TL fiyatını verebilirsiniz.
+  Örnek temsilidir ve rüçhan haklarının tamamının kullanıldığını varsayar. Bedelsiz için `"bonus"` ve sıfır fiyat kullanın.
+  Aynı dönemde birden çok artış veya aynı gün temettü varsa ayrıca kontrol edin. Diğer dönemlerde tahmin yöntemi korunur.
 - **Temettüler**, temettü hak ediş tarihlerinden (ex-date) değil, çeyrek bazında nakit akış tablosundan çıkarılır.
 - **PDF ayrıştırma** sezgisel (heuristic) yöntemlerle çalışır; varlıkların her zaman yükümlülükler ile özkaynakların toplamına eşit olup olmadığını mutlaka kontrol edin.
 - **Güncel bülten örneklemi.** 2023–2026 arasındaki sekiz işlem gününde 4.576 `.E` satırı incelendi.

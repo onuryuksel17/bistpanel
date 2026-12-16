@@ -156,7 +156,12 @@ The original study also validated the rebuilt return series of surviving compani
 **Known limitations** (contributions welcome):
 
 - **Banks and insurers** use different statement templates; most items stay empty for them.
-- **Rights vs bonus issues.** A small rights issue on a high-priced stock can be misread as a bonus issue from prices alone (see the `xfail` test). KAP corporate-action announcements would fix this.
+- **Rights vs bonus issues.** Prices alone can confuse a small rights issue with a bonus issue.
+  On this development branch, pass a verified ex-date and TL subscription price per new share.
+  For example, `actions.adjust_firm(p, fin, events={(2019, 1): actions.CapitalEvent("2019-02-12", "rights", 1.0)})`.
+  This synthetic example assumes one fully subscribed increase in the specified reporting quarter.
+  Use `"bonus"` with a zero price for free shares. Mixed events and same-day dividends require separate checks.
+  Unspecified periods continue to use price inference.
 - **Dividends** are inferred from the cash-flow statement, quarter by quarter, not from ex-dates.
 - **PDF parsing** is heuristic; always check that assets equal liabilities plus equity.
 - **Recent bulletin sample.** Across eight trading days in 2023–2026, all 4,576 `.E` rows matched
