@@ -67,7 +67,7 @@ bistpanel panel legacy_items.parquet html_items.parquet -o panel.parquet
 Sonuç, şirketin [açıkladığı 29,55 milyar TL’yi](https://cdn.aselsan.com/aselsanweb-prod/documents/investor-relations/reports/tr/report-06-2025-2025-tr.pdf#page=7)
 %4,63 aşıyor. [Veri indirmeden örneği deneyin](README.md#what-did-aselsan-report-for-q2-2025).
 
-Kaynak koddan kurulumda, ayrıştırılmış KAP HTML satırlarını `items.reported_revenue(html_lines)` çağrısına verin.
+0.2.0 ve sonraki sürümlerde, ayrıştırılmış KAP HTML satırlarını `items.reported_revenue(html_lines)` çağrısına verin.
 Her bildirim ayrı kalır. `reported_3m` doğrudan açıklanan tutarı, `q1_ytd` ilk çeyrekte kullanılan birikimli değeri,
 `missing` ise eksik veriyi gösterir. Mevcut panel ve son 12 ay hesapları değişmez.
 

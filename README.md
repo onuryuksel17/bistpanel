@@ -72,7 +72,7 @@ Subtracting [March sales](https://cdn.aselsan.com/aselsanweb-prod/documents/inve
 from [June year-to-date sales](https://cdn.aselsan.com/aselsanweb-prod/documents/investor-relations/reports/tr/report-06-2025-2025-tr.pdf#page=7)
 mixes purchasing-power dates and overstates Q2 revenue by **4.63%**.
 Try the reported column with a minimal example in TL, then replace `lines` with `html_lines` from Quick start.
-Use a source checkout for this new feature.
+Requires bistpanel 0.2.0 or later.
 
 ```python
 import pandas as pd
