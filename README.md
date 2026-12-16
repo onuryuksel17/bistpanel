@@ -16,7 +16,7 @@ Most data sets for Turkish equities contain only companies that are listed **tod
 
 On top of the parsed data it builds:
 
-- **A quarterly panel** with TTM flows and point-in-time publication dates, so backtests avoid look-ahead bias.
+- **A quarterly panel** with TTM flows and observed or estimated publication dates. For historical snapshots, supply verified release times to `filings_as_of` before building the panel.
 - **Total-return series** for any company, including delisted ones. Bonus issues, rights issues and dividends are inferred from paid-in capital and cash-flow statements.
 
 > Türkçe: Borsa İstanbul günlük bültenlerinden ve KAP mali tablolarından, kottan çıkan şirketleri de içeren, hayatta kalma yanlılığı olmayan bir şirket paneli kurar. Katkılar Türkçe de olabilir. Ayrıntılar aşağıda ve [CONTRIBUTING.md](https://github.com/onuryuksel17/bistpanel/blob/main/CONTRIBUTING.md) dosyasında.
@@ -111,7 +111,7 @@ at = panel.filings_as_of(rows, times, "2026-12-09 18:00:00")
 assert at.notification_id.item() == 1693424
 ```
 
-Use this source branch with the complete output of `items.from_html` or `items.reported_revenue`.
+In version 0.3.0 or later, use the complete output of `items.from_html` or `items.reported_revenue`.
 Provide verified timestamps for every filing, including superseded versions.
 Times without an offset use Istanbul time. The cutoff includes the exact publication second.
 Missing timestamps and ambiguous ties raise an error. Separate notices are outside this query.
@@ -126,7 +126,7 @@ Select one consolidation scope before building a panel. A single snapshot answer
 
 ## How reliable is it?
 
-Audit a batch of parsed filings before building the panel (development branch).
+Audit a batch of parsed filings before building the panel (version 0.3.0 or later).
 
 ```python
 audit = items.check_balance(html_lines, tol=0.01, include_ok=True)
@@ -157,7 +157,7 @@ The original study also validated the rebuilt return series of surviving compani
 
 - **Banks and insurers** use different statement templates; most items stay empty for them.
 - **Rights vs bonus issues.** Prices alone can confuse a small rights issue with a bonus issue.
-  On this development branch, pass a verified ex-date and TL subscription price per new share.
+  In version 0.3.0 or later, pass a verified ex-date and TL subscription price per new share.
   For example, `actions.adjust_firm(p, fin, events={(2019, 1): actions.CapitalEvent("2019-02-12", "rights", 1.0)})`.
   This synthetic example assumes one fully subscribed increase in the specified reporting quarter.
   Use `"bonus"` with a zero price for free shares. Mixed events and same-day dividends require separate checks.

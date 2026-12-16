@@ -11,7 +11,7 @@ Türkiye hisse senedi piyasalarına ait veri setlerinin çoğu yalnızca **bugü
 
 Ayrıştırılan (parse edilen) verilerin üzerine şunları inşa eder:
 
-- **Çeyreklik panel:** İleriye dönük bakma yanlılığından (look-ahead bias) kaçınmak için son 12 aylık (TTM) akış verileri ve nokta zamanlı yayınlanma tarihlerini içerir.
+- **Çeyreklik panel:** Son 12 aylık akışları ve gerçek veya tahmini yayın tarihlerini içerir. Geçmiş tarihli sorgularda paneli oluşturmadan önce doğrulanmış yayın saatleriyle `filings_as_of` kullanın.
 - **Toplam getiri serileri:** Kottan çıkarılmış olanlar dahil tüm şirketler için hesaplanır. Bedelsiz sermaye artırımları, bedelli sermaye artırımları ve temettüler, ödenmiş sermaye ve nakit akış tablolarından türetilir.
 
 > English: For the English documentation, see [README.md](README.md).
@@ -77,7 +77,7 @@ MTRKS’nin 9 Aralık 2026 tarihli [düzeltme açıklaması](https://www.kap.org
 saat 17:56:20’de, [yeni finansal tablo](https://www.kap.org.tr/tr/Bildirim/1709534) ise 18:42:36’da geldi.
 Saat 18:00’de açıklama biliniyordu, erişilebilen son tablo hâlâ ilk sürümdü.
 
-Bu geliştirme dalında [çalışan örneği](README.md#which-filing-was-public-at-a-given-time) deneyin.
+0.3.0 sürümünden itibaren [çalışan örneği](README.md#which-filing-was-public-at-a-given-time) deneyin.
 `panel.filings_as_of` için her bildirim numarasına ait gerçek yayın saatini ve tüm sürümleri sağlayın.
 Saat dilimi belirtilmezse İstanbul saati kullanılır. Sorgu anı dahildir. Eksik saat veya çakışma hata verir.
 Fonksiyon ayrı özel durum açıklamalarını indirmez. Her araştırma tarihi için sorguyu yeniden çalıştırın.
@@ -91,7 +91,7 @@ Fonksiyon ayrı özel durum açıklamalarını indirmez. Her araştırma tarihi 
 
 ## Ne Kadar Güvenilir?
 
-Bu geliştirme dalında `items.check_balance(html_lines)` her bildirimin varlıklarından
+0.3.0 sürümünden itibaren `items.check_balance(html_lines)` her bildirimin varlıklarından
 yükümlülüklerini ve toplam özkaynaklarını çıkarır. Varsayılan eşik, toplam varlıkların
 mutlak değerinin %1’idir. Eksik veri (`missing`), çelişkili toplamlar (`conflict`) ve
 eşik aşımı (`mismatch`) ayrı gösterilir. Tüm sonuçlar için `include_ok=True` kullanın.
@@ -114,7 +114,7 @@ Orijinal çalışma ayrıca hayatta kalan şirketlerin yeniden oluşturulan geti
 
 - **Bankalar ve sigorta şirketleri** farklı finansal tablo şablonları kullanır; bu şirketler için çoğu kalem boş kalır.
 - **Bedelli ve bedelsiz sermaye artırımları** yalnızca fiyattan tahmin edildiğinde karışabilir.
-  Bu dalda örneğin `actions.adjust_firm(p, fin, events={(2019, 1): actions.CapitalEvent("2019-02-12", "rights", 1.0)})`
+  0.3.0 sürümünde örneğin `actions.adjust_firm(p, fin, events={(2019, 1): actions.CapitalEvent("2019-02-12", "rights", 1.0)})`
   ile sermaye artışının görüldüğü döneme hak kullanım tarihini ve yeni pay başına TL fiyatını verebilirsiniz.
   Örnek temsilidir ve rüçhan haklarının tamamının kullanıldığını varsayar. Bedelsiz için `"bonus"` ve sıfır fiyat kullanın.
   Aynı dönemde birden çok artış veya aynı gün temettü varsa ayrıca kontrol edin. Diğer dönemlerde tahmin yöntemi korunur.
