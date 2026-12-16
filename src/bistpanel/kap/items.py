@@ -58,6 +58,30 @@ _SHORT = {  # internal short names used by the matching rules -> public names
 }
 
 
+_REVENUE = r"^(?:Satış Gelirleri|Hasılat|Satışlar|Net Satışlar)$"
+
+
+def reported_revenue(long: pd.DataFrame) -> pd.DataFrame:
+    """Return reported TL revenue per HTML filing without mixing report vintages.
+
+    Pass parsed HTML lines. Q1 YTD is itself one quarter. Never infer a missing
+    quarter by subtracting amounts reported in different purchasing power.
+    """
+    keys = ["codes", "notification_id", "year", "quarter", "statement_type"]
+    filings = long[keys].drop_duplicates()
+    income = long.loc[long.section == "income"]
+    rows = income.loc[income.label.map(norm_label).str.fullmatch(_REVENUE, na=False)] if len(income) else income
+    values = rows[keys + ["current", "current_3m"]].drop_duplicates()
+    if values.duplicated(keys).any():
+        raise ValueError("conflicting revenue rows in the same filing")
+    result = filings.merge(values, how="left", on=keys, validate="one_to_one")
+    first = result.quarter.eq(1) & result.current_3m.isna() & result.current.notna()
+    result["method"] = np.where(result.current_3m.notna(), "reported_3m", "missing")
+    result.loc[first, "current_3m"] = result.loc[first, "current"]
+    result.loc[first, "method"] = "q1_ytd"
+    return result.rename(columns={"current": "ytd_revenue", "current_3m": "q_revenue"})
+
+
 def _first(d, rx, col, after=None, before=None):
     x = d
     if after is not None:
@@ -119,7 +143,7 @@ def _extract_short(bil: pd.DataFrame, gel: pd.DataFrame, nak: pd.DataFrame, col:
     o["ppe"] = _first(bil, r"^Maddi Duran Varlıklar$", col)
     o["intg"] = _first(bil, r"^Maddi Olmayan Duran Varlıklar$", col)
     # income statement (YTD)
-    o["c_sat"] = _first(gel, r"^(Satış Gelirleri|Hasılat|Satışlar|Net Satışlar)$", col)
+    o["c_sat"] = _first(gel, _REVENUE, col)
     o["c_bk"] = _first(gel, r"^BRÜT KAR", col)
     if np.isnan(o["c_bk"]):
         o["c_bk"] = _first(gel, r"^Ticari Faaliyetlerden Brüt Kar|^TİCARİ FAALİYETLERDEN BRÜT KAR", col)

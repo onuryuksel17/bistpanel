@@ -61,6 +61,16 @@ bistpanel kap-items legacy_lines.parquet --kind legacy -o legacy_items.parquet
 bistpanel panel legacy_items.parquet html_items.parquet -o panel.parquet
 ```
 
+## ASELSAN ikinci çeyrekte ne kadar hasılat açıkladı?
+
+2025 ilk yarı hasılatından ilk çeyreği doğrudan çıkarmak, iki farklı tarihin satın alma gücünü karıştırıyor.
+Sonuç, şirketin [açıkladığı 29,55 milyar TL’yi](https://cdn.aselsan.com/aselsanweb-prod/documents/investor-relations/reports/tr/report-06-2025-2025-tr.pdf#page=7)
+%4,63 aşıyor. [Veri indirmeden örneği deneyin](README.md#what-did-aselsan-report-for-q2-2025).
+
+Kaynak koddan kurulumda, ayrıştırılmış KAP HTML satırlarını `items.reported_revenue(html_lines)` çağrısına verin.
+Her bildirim ayrı kalır. `reported_3m` doğrudan açıklanan tutarı, `q1_ytd` ilk çeyrekte kullanılan birikimli değeri,
+`missing` ise eksik veriyi gösterir. Mevcut panel ve son 12 ay hesapları değişmez.
+
 ## Standart Kalemler
 
 `bistpanel.kap.items.ITEMS` modülü her bir finansal kalemi Türkçe kaynak etiketiyle birlikte listeler.
