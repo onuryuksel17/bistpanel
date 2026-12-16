@@ -119,7 +119,9 @@ The original study also validated the rebuilt return series of surviving compani
 - **Rights vs bonus issues.** A small rights issue on a high-priced stock can be misread as a bonus issue from prices alone (see the `xfail` test). KAP corporate-action announcements would fix this.
 - **Dividends** are inferred from the cash-flow statement, quarter by quarter, not from ex-dates.
 - **PDF parsing** is heuristic; always check that assets equal liabilities plus equity.
-- **Bulletins after 2022** have not been tested yet.
+- **Recent bulletin sample.** Across eight trading days in 2023–2026, all 4,576 `.E` rows matched
+  the source CSV for open, high, low, close, VWAP, turnover and volume. This checks the column
+  mappings on those days only. See [sample dates and method](docs/bulletin-check.md).
 
 ## Data and terms of use
 

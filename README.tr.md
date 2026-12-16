@@ -99,7 +99,9 @@ Orijinal çalışma ayrıca hayatta kalan şirketlerin yeniden oluşturulan geti
 - **Bedelli ve bedelsiz sermaye artırımları:** Yüksek fiyatlı bir hisse senedindeki küçük oranlı bir bedelli sermaye artırımı, yalnızca fiyat verilerine bakıldığında yanlışlıkla bedelsiz sermaye artırımı olarak okunabilir (bkz. `xfail` testi). KAP kurumsal aksiyon bildirimlerinin entegrasyonu bu sorunu çözecektir.
 - **Temettüler**, temettü hak ediş tarihlerinden (ex-date) değil, çeyrek bazında nakit akış tablosundan çıkarılır.
 - **PDF ayrıştırma** sezgisel (heuristic) yöntemlerle çalışır; varlıkların her zaman yükümlülükler ile özkaynakların toplamına eşit olup olmadığını mutlaka kontrol edin.
-- **2022 sonrası bültenler** henüz test edilmemiştir.
+- **Güncel bülten örneklemi.** 2023–2026 arasındaki sekiz işlem gününde 4.576 `.E` satırı incelendi.
+  Açılış, en yüksek, en düşük, kapanış, ağırlıklı ortalama fiyat, işlem hacmi ve adedi kaynak CSV ile eşleşti.
+  [Kontrol tarihleri ve yöntem](docs/bulletin-check.md) yalnızca bu örneklemi kapsıyor.
 
 ## Veri ve Kullanım Koşulları
 
