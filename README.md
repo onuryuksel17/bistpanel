@@ -3,7 +3,7 @@
 [![tests](https://github.com/onuryuksel17/bistpanel/actions/workflows/tests.yml/badge.svg)](https://github.com/onuryuksel17/bistpanel/actions/workflows/tests.yml)
 [![PyPI](https://img.shields.io/pypi/v/bistpanel.svg)](https://pypi.org/project/bistpanel/)
 
-[Türkçe Dokümantasyon (README.tr.md)](https://github.com/onuryuksel17/bistpanel/blob/main/README.tr.md)
+[Türkçe Dokümantasyon (README.tr.md)](https://github.com/onuryuksel17/bistpanel/blob/main/README.tr.md) · 🤝 **New contributors welcome:** [good first issues](https://github.com/onuryuksel17/bistpanel/labels/good%20first%20issue)
 
 **A survivorship-bias-free Borsa Istanbul firm panel, built from public sources.**
 
@@ -174,7 +174,13 @@ The original study also validated the rebuilt return series of surviving compani
 
 ## Contributing
 
-There are many small, self-contained tasks: new label rules, sector templates, tests and docs. Start with the issues labelled [`good first issue`](https://github.com/onuryuksel17/bistpanel/labels/good%20first%20issue) and read [CONTRIBUTING.md](https://github.com/onuryuksel17/bistpanel/blob/main/CONTRIBUTING.md). Questions and PRs in Turkish or English are both fine.
+There are many small, self-contained tasks: new label rules, sector templates, tests and docs. Start with the issues labelled [`good first issue`](https://github.com/onuryuksel17/bistpanel/labels/good%20first%20issue) and read [CONTRIBUTING.md](https://github.com/onuryuksel17/bistpanel/blob/main/CONTRIBUTING.md). Questions and PRs in Turkish or English are both fine. Comment on an issue before you start so two people don't work on the same task; we aim to reply within two days.
+
+### Contributors
+
+Thanks to everyone who has improved bistpanel:
+
+- [@beyzabulkur](https://github.com/beyzabulkur): Turkish README ([#16](https://github.com/onuryuksel17/bistpanel/pull/16))
 
 ## Citation
 

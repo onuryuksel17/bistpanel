@@ -1,5 +1,7 @@
 # bistpanel
 
+🤝 **Yeni katkıcılara açık:** [başlangıç görevleri (good first issue)](https://github.com/onuryuksel17/bistpanel/labels/good%20first%20issue)
+
 **Kamuya açık kaynaklardan oluşturulmuş, hayatta kalma yanlılığı (survivorship-bias) içermeyen Borsa İstanbul şirket paneli.**
 
 Türkiye hisse senedi piyasalarına ait veri setlerinin çoğu yalnızca **bugün** borsada işlem gören şirketleri içerir. Kottan çıkarılan, birleşen veya iflas eden şirketler eksik olduğu için geriye dönük testler (backtest) gerçekte olduğundan daha iyi görünür. `bistpanel`, iki temel kamuya açık kaynaktan tüm geçmişi yeniden inşa eder:
@@ -130,7 +132,13 @@ Orijinal çalışma ayrıca hayatta kalan şirketlerin yeniden oluşturulan geti
 
 ## Katkıda Bulunma
 
-Birçok küçük ve bağımsız görev bulunmaktadır: yeni kalem etiketi kuralları, sektör şablonları, testler ve dokümantasyon. Başlamak için [`good first issue`](https://github.com/onuryuksel17/bistpanel/labels/good%20first%20issue) etiketli görevlere göz atabilir ve [CONTRIBUTING.md](CONTRIBUTING.md) dosyasını okuyabilirsiniz. Türkçe veya İngilizce soru ve Pull Request'ler (PR) memnuniyetle karşılanır.
+Birçok küçük ve bağımsız görev bulunmaktadır: yeni kalem etiketi kuralları, sektör şablonları, testler ve dokümantasyon. Başlamak için [`good first issue`](https://github.com/onuryuksel17/bistpanel/labels/good%20first%20issue) etiketli görevlere göz atabilir ve [CONTRIBUTING.md](https://github.com/onuryuksel17/bistpanel/blob/main/CONTRIBUTING.md) dosyasını okuyabilirsiniz. Türkçe veya İngilizce soru ve Pull Request'ler (PR) memnuniyetle karşılanır. İki kişi aynı işi yapmasın diye başlamadan önce issue'ya yorum yazın; iki gün içinde yanıt vermeye çalışıyoruz.
+
+### Katkıda bulunanlar
+
+bistpanel'i geliştiren herkese teşekkürler:
+
+- [@beyzabulkur](https://github.com/beyzabulkur): Türkçe README ([#16](https://github.com/onuryuksel17/bistpanel/pull/16))
 
 ## Atıf (Citation)
 
