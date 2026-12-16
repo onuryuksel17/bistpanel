@@ -66,6 +66,19 @@ bistpanel kap-items legacy_lines.parquet --kind legacy -o legacy_items.parquet
 bistpanel panel legacy_items.parquet html_items.parquet -o panel.parquet
 ```
 
+## Export monthly returns and the event log
+
+From this branch, use the output of `bulletin-parse` and a single `kap-items` table.
+
+```bash
+bistpanel actions prices.parquet html_items.parquet -o monthly.csv --events events.csv
+```
+
+The command matches `AAA.E` to `AAA`. Use a single filing per firm and quarter.
+Unmatched symbols are reported on stderr. Resolve multi-class tickers and revisions first.
+Read the inferred event log before using returns. This command uses price inference only.
+The API accepts verified capital events if you have them.
+
 ## What did ASELSAN report for Q2 2025?
 
 Subtracting [March sales](https://cdn.aselsan.com/aselsanweb-prod/documents/investor-relations/reports/tr/report-03-2025-2025-tr.pdf#page=6)
@@ -116,19 +129,6 @@ Provide verified timestamps for every filing, including superseded versions.
 Times without an offset use Istanbul time. The cutoff includes the exact publication second.
 Missing timestamps and ambiguous ties raise an error. Separate notices are outside this query.
 Select one consolidation scope before building a panel. A single snapshot answers one cutoff only.
-
-## Export monthly returns and the event log
-
-From this branch, use the output of `bulletin-parse` and a single `kap-items` table.
-
-```bash
-bistpanel actions prices.parquet html_items.parquet -o monthly.csv --events events.csv
-```
-
-The command matches `AAA.E` to `AAA`. Use a single filing per firm and quarter.
-Unmatched symbols are reported on stderr. Resolve multi-class tickers and revisions first.
-Read the inferred event log before using returns. This command uses price inference only.
-The API accepts verified capital events if you have them.
 
 ## Standard items
 
