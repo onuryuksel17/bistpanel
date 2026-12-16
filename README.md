@@ -68,7 +68,7 @@ bistpanel panel legacy_items.parquet html_items.parquet -o panel.parquet
 
 ## Export monthly returns and the event log
 
-From this branch, use the output of `bulletin-parse` and a single `kap-items` table.
+In version 0.4.0 or later, use the output of `bulletin-parse` and a single `kap-items` table.
 
 ```bash
 bistpanel actions prices.parquet html_items.parquet -o monthly.csv --events events.csv
