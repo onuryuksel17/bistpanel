@@ -80,6 +80,12 @@ Her bildirim ayrı kalır. `reported_3m` doğrudan açıklanan tutarı, `q1_ytd`
 
 ## Ne Kadar Güvenilir?
 
+Bu geliştirme dalında `items.check_balance(html_lines)` her bildirimin varlıklarından
+yükümlülüklerini ve toplam özkaynaklarını çıkarır. Varsayılan eşik, toplam varlıkların
+mutlak değerinin %1’idir. Eksik veri (`missing`), çelişkili toplamlar (`conflict`) ve
+eşik aşımı (`mismatch`) ayrı gösterilir. Tüm sonuçlar için `include_ok=True` kullanın.
+Eski ve yeni şablonları ayrı çalıştırın. Eşitlik kontrolü tek başına birim hatalarını saptayamaz.
+
 Ayrıştırıcılar (parser), daha önce çalışmada denetlenmiş olan orijinal araştırma kodlarıyla gerçek dosyalar üzerinde karşılaştırılmıştır:
 
 | Bileşen | Kontrol Kapsamı | Sonuç |

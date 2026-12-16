@@ -100,6 +100,20 @@ Later quarters stay missing. This separate view leaves `quarterly_panel` and TTM
 
 ## How reliable is it?
 
+Audit a batch of parsed filings before building the panel (development branch).
+
+```python
+audit = items.check_balance(html_lines, tol=0.01, include_ok=True)
+print(audit["status"].value_counts())
+print(audit.loc[audit.status != "ok", ["notification_id", "difference", "status"]])
+```
+
+Run separately on `legacy_lines`. The signed difference is assets minus liabilities
+minus total equity in TL. We use the reported liabilities total or add both maturity
+groups when available. A difference above 1% of absolute assets flags a mismatch by
+default. Missing totals and contradictory figures are flagged separately. Passing
+this check does not validate individual lines or their units.
+
 The parsers were checked against the original research code, which had been audited in the study, on real files:
 
 | Component | Check | Result |

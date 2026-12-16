@@ -15,7 +15,7 @@ import warnings
 import numpy as np
 import pandas as pd
 
-from .._text import norm_label
+from .._text import ascii_upper, norm_label
 
 #: Standard items and their meaning. Keys starting with ``ytd_`` are year-to-date flows.
 ITEMS: dict[str, str] = {
@@ -59,6 +59,57 @@ _SHORT = {  # internal short names used by the matching rules -> public names
 
 
 _REVENUE = r"^(?:Satış Gelirleri|Hasılat|Satışlar|Net Satışlar)$"
+
+
+def check_balance(lines: pd.DataFrame, tol: float = 0.01, *, include_ok: bool = False) -> pd.DataFrame:
+    """Audit current balance sheets on raw parsed HTML or legacy statement lines.
+
+    Return exceptions per filing. A mismatch exceeds tol times absolute assets.
+    Missing components are unknown, never zero. Use include_ok for coverage counts.
+    Split mixed template batches before calling.
+    """
+    if not np.isfinite(tol) or tol < 0:
+        raise ValueError("tol must be finite and non-negative")
+    keys = ["codes", "notification_id"] if "notification_id" in lines else ["code", "source_file"]
+    keys += ["year", "quarter", "statement_type"]
+    columns = [*keys, "total_assets", "total_liabilities", "total_equity", "difference", "status"]
+    if lines.empty:
+        return pd.DataFrame(columns=columns)
+    if lines[keys[:2]].isna().any().any():
+        raise ValueError("missing filing identity, check for mixed templates")
+    out = []
+    for identity, group in lines.groupby(keys, sort=False, dropna=False, observed=True):
+        balance = group.loc[group.section == "balance"]
+        labels = balance.label.map(lambda s: ascii_upper(norm_label(s)).replace(" ", ""))
+        conflict = False
+
+        def amount(*names, balance=balance, labels=labels):
+            nonlocal conflict
+            entries = balance.loc[labels.isin(names), "current"].dropna().unique()
+            if len(entries) > 1:
+                conflict = True
+            return float(entries[0]) if len(entries) == 1 else np.nan
+
+        assets = amount("TOPLAMVARLIKLAR", "AKTIFTOPLAMI", "VARLIKLARTOPLAMI")
+        equity = amount("TOPLAMOZKAYNAKLAR", "OZKAYNAKLAR")
+        total = amount("TOPLAMYUKUMLULUKLER", "YUKUMLULUKLER")
+        short = amount("TOPLAMKISAVADELIYUKUMLULUKLER", "KISAVADELIYUKUMLULUKLER")
+        long = amount("TOPLAMUZUNVADELIYUKUMLULUKLER", "UZUNVADELIYUKUMLULUKLER")
+        limit = tol * abs(assets)
+        if np.isnan(total):
+            total = short + long
+        elif abs(total - (short + long)) > limit:
+            conflict = True
+        difference = assets - total - equity
+        if conflict:
+            status = "conflict"
+        elif not np.isfinite(difference):
+            status = "missing"
+        else:
+            status = "mismatch" if abs(difference) > limit else "ok"
+        if include_ok or status != "ok":
+            out.append([*identity, assets, total, equity, difference, status])
+    return pd.DataFrame(out, columns=columns)
 
 
 def reported_revenue(long: pd.DataFrame) -> pd.DataFrame:
