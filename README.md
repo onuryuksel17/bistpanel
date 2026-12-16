@@ -117,6 +117,19 @@ Times without an offset use Istanbul time. The cutoff includes the exact publica
 Missing timestamps and ambiguous ties raise an error. Separate notices are outside this query.
 Select one consolidation scope before building a panel. A single snapshot answers one cutoff only.
 
+## Export monthly returns and the event log
+
+From this branch, use the output of `bulletin-parse` and a single `kap-items` table.
+
+```bash
+bistpanel actions prices.parquet html_items.parquet -o monthly.csv --events events.csv
+```
+
+The command matches `AAA.E` to `AAA`. Use a single filing per firm and quarter.
+Unmatched symbols are reported on stderr. Resolve multi-class tickers and revisions first.
+Read the inferred event log before using returns. This command uses price inference only.
+The API accepts verified capital events if you have them.
+
 ## Standard items
 
 `bistpanel.kap.items.ITEMS` lists every item with its Turkish source label.
