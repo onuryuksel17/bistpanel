@@ -27,8 +27,11 @@ def test_reported_revenue_missing_and_ambiguous(html_statement):
     assert first.method == "q1_ytd" and first.q_revenue == 500_000
     second = items.reported_revenue(lines.assign(quarter=2)).iloc[0]
     assert second.method == "missing" and pd.isna(second.q_revenue)
-    with pytest.raises(ValueError, match="conflicting"):
-        items.reported_revenue(pd.concat([lines, lines.assign(current_3m=123.0)]))
+    clean = lines.assign(notification_id=123457)
+    mixed = items.reported_revenue(pd.concat([lines, lines.assign(current_3m=123.0), clean]))
+    assert list(mixed.method) == ["conflict", "q1_ytd"]
+    assert mixed.iloc[0][["ytd_revenue", "q_revenue"]].isna().all()
+    assert mixed.iloc[1].q_revenue == 500_000
 
 
 def test_legacy_parse(legacy_xlsx):

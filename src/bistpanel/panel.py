@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from datetime import datetime
 
 import numpy as np
 import pandas as pd
@@ -32,7 +33,7 @@ STATUTORY_LAG_DAYS = {1: 60, 2: 70, 3: 60, 4: 75}
 
 def _istanbul_time(value: object) -> pd.Timestamp:
     """Normalize an explicit time of day to Turkey local time."""
-    if not isinstance(value, pd.Timestamp) and not (
+    if not isinstance(value, datetime) and not (
         isinstance(value, str) and re.match(r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d", value)
     ):
         raise ValueError("expected publication timestamp with seconds (ISO format)")

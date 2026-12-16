@@ -1,5 +1,7 @@
 """Synthetic statements with separate release and revision times."""
 
+from datetime import date, datetime
+
 import pandas as pd
 import pytest
 
@@ -44,6 +46,14 @@ def test_as_of_separates_classes_and_consolidation(filings):
     times = {**TIMES, 40: TIMES[10]}
     out = panel.filings_as_of(rows, times, "2026-12-10 00:00:00")
     assert sorted(out.notification_id) == [20, 30, 40]
+
+
+def test_as_of_accepts_datetime_objects(filings):
+    times = {nid: datetime.fromisoformat(t) for nid, t in TIMES.items()}
+    out = panel.filings_as_of(filings, times, datetime(2026, 12, 9, 18, 0, 0))
+    assert sorted(out.notification_id) == [10, 30]
+    with pytest.raises(ValueError, match="timestamp"):
+        panel.filings_as_of(filings, TIMES, date(2026, 12, 9))
 
 
 def test_as_of_rejects_uncertain_history(filings):
