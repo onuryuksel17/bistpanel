@@ -1,11 +1,34 @@
 import zipfile
 
+import pandas as pd
 import pytest
 
 from bistpanel.kap import archive, html, items, legacy
 from bistpanel.kap.pdf import parse_text
 
 from .conftest import legacy_rows, xlsx_bytes
+
+
+def test_reported_revenue_keeps_revisions_and_zero(html_statement):
+    # ASELSAN 2025 H1 income statement, p. 7. Synthetic HTML in thousands of TL.
+    src = html_statement.replace(b"500</td><td>450</td><td>500</td>", b"53710197</td><td>450</td><td>29550382</td>")
+    lines = html.parse_bytes(src, "ASELS_123456_2025_2.xls")
+    revised = lines.assign(notification_id=123457, current_3m=0.0)
+    result = items.reported_revenue(pd.concat([lines, revised]))
+    assert list(result.notification_id) == [123456, 123457]
+    assert result.ytd_revenue.iloc[0] == 53_710_197_000
+    assert list(result.q_revenue) == [29_550_382_000, 0]
+    assert list(result.method) == ["reported_3m", "reported_3m"]
+
+
+def test_reported_revenue_missing_and_ambiguous(html_statement):
+    lines = html.parse_bytes(html_statement, "ABCDE_123456_2025_1.xls").assign(current_3m=float("nan"))
+    first = items.reported_revenue(lines).iloc[0]
+    assert first.method == "q1_ytd" and first.q_revenue == 500_000
+    second = items.reported_revenue(lines.assign(quarter=2)).iloc[0]
+    assert second.method == "missing" and pd.isna(second.q_revenue)
+    with pytest.raises(ValueError, match="conflicting"):
+        items.reported_revenue(pd.concat([lines, lines.assign(current_3m=123.0)]))
 
 
 def test_legacy_parse(legacy_xlsx):

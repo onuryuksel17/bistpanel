@@ -66,6 +66,31 @@ bistpanel kap-items legacy_lines.parquet --kind legacy -o legacy_items.parquet
 bistpanel panel legacy_items.parquet html_items.parquet -o panel.parquet
 ```
 
+## What did ASELSAN report for Q2 2025?
+
+Subtracting [March sales](https://cdn.aselsan.com/aselsanweb-prod/documents/investor-relations/reports/tr/report-03-2025-2025-tr.pdf#page=6)
+from [June year-to-date sales](https://cdn.aselsan.com/aselsanweb-prod/documents/investor-relations/reports/tr/report-06-2025-2025-tr.pdf#page=7)
+mixes purchasing-power dates and overstates Q2 revenue by **4.63%**.
+Try the reported column with a minimal example in TL, then replace `lines` with `html_lines` from Quick start.
+Use a source checkout for this new feature.
+
+```python
+import pandas as pd
+from bistpanel.kap import items
+
+lines = pd.DataFrame([dict(
+    codes="ASELS", notification_id=1, year=2025, quarter=2,  # example ID
+    statement_type="Konsolide", section="income", label="Hasılat",
+    current=53_710_197_000, current_3m=29_550_382_000,
+)])
+sales = items.reported_revenue(lines)
+print(sales[["codes", "quarter", "q_revenue", "method"]])
+assert sales.q_revenue.iloc[0] == 29_550_382_000
+```
+
+Each filing stays separate. A missing three-month figure uses YTD in Q1 only.
+Later quarters stay missing. This separate view leaves `quarterly_panel` and TTM calculations unchanged.
+
 ## Standard items
 
 `bistpanel.kap.items.ITEMS` lists every item with its Turkish source label.
