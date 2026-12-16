@@ -227,3 +227,53 @@ def parse_dir(
     if equities_only:
         out = out[out["code"].str.endswith(".E")]
     return out.reset_index(drop=True), bad
+
+
+def apply_code_changes(prices: pd.DataFrame, changes: pd.DataFrame, *, as_of=None) -> pd.DataFrame:
+    """Link .E ticker renames up to a cutoff day, preserving prices and original codes.
+
+    Pass old_code, new_code (bare symbols or .E) and effective_date (first new trading day).
+    Use only verified renames. The inclusive cutoff applies to prices and changes.
+    """
+    if "original_code" in prices:
+        raise ValueError("original_code already present, use original prices")
+    rows = prices.copy()
+    history = changes[["old_code", "new_code", "effective_date"]].copy()
+    days = pd.to_datetime(rows.date).dt.normalize()
+    history["effective_date"] = pd.to_datetime(history.effective_date).dt.normalize()
+    if history.isna().any().any() or rows.code.isna().any() or days.isna().any():
+        raise ValueError("missing date or symbol")
+    if as_of is not None:
+        cutoff = pd.Timestamp(as_of).normalize()
+        if pd.isna(cutoff):
+            raise ValueError("missing cutoff")
+        rows = rows.loc[days <= cutoff].copy()
+        days = days.loc[days <= cutoff]
+        history = history.loc[history.effective_date <= cutoff].copy()
+    fields = ["old_code", "new_code"]
+    for field in fields:
+        symbols = history[field].astype(str).str.strip().str.upper().str.removesuffix(".E")
+        if not symbols.str.fullmatch("[A-Z0-9]{3,6}").all():
+            raise ValueError("expected equity tickers with optional .E suffix")
+        history[field] = symbols + ".E"
+    history = history.drop_duplicates()
+    if any(history.duplicated(["effective_date", field]).any() for field in fields):
+        raise ValueError("ambiguous ticker changes on the same date")
+    rows["original_code"] = rows.code
+    codes = rows.code.to_numpy(dtype=object, copy=True)
+    positions = rows.groupby("code", observed=True).indices.copy()
+    for day, group in history.groupby("effective_date", sort=True):
+        if set(group.old_code).intersection(group.new_code):
+            raise ValueError("ambiguous same-day chain")
+        for old, new in zip(group.old_code, group.new_code):
+            if old not in positions:
+                continue
+            idx = positions[old]
+            before = (days.iloc[idx] < day).to_numpy()
+            codes[idx[before]] = new
+            positions[old] = idx[~before]
+            positions[new] = np.concatenate([positions.get(new, np.empty(0, dtype=int)), idx[before]])
+    rows["code"] = codes
+    if pd.MultiIndex.from_arrays([days, codes]).has_duplicates:
+        raise ValueError("ticker collision: multiple observations for the same day and code")
+    return rows

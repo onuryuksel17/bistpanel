@@ -117,6 +117,14 @@ Times without an offset use Istanbul time. The cutoff includes the exact publica
 Missing timestamps and ambiguous ties raise an error. Separate notices are outside this query.
 Select one consolidation scope before building a panel. A single snapshot answers one cutoff only.
 
+## Follow a ticker across renames
+
+On this branch, prepare verified renames from the [exchange share code history](https://borsaistanbul.com/veriler/pay-piyasasi-verileri)
+as a DataFrame with `old_code`, `new_code` and `effective_date` (first trading day under the new symbol, ISO format).
+Call `bulletin.apply_code_changes(prices, changes, as_of="2024-12-31")`.
+The cutoff applies to both prices and renames. Only `.E` tickers are linked. The result keeps `original_code`.
+Exclude mergers, share exchanges and delistings. No exchange ratio or price adjustment is inferred.
+
 ## Standard items
 
 `bistpanel.kap.items.ITEMS` lists every item with its Turkish source label.
