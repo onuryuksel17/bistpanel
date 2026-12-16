@@ -91,6 +91,32 @@ assert sales.q_revenue.iloc[0] == 29_550_382_000
 Each filing stays separate. A missing three-month figure uses YTD in Q1 only.
 Later quarters stay missing. This separate view leaves `quarterly_panel` and TTM calculations unchanged.
 
+## Which filing was public at a given time?
+
+The [original MTRKS report](https://www.kap.org.tr/tr/Bildirim/1693424) and its
+[revision](https://www.kap.org.tr/tr/Bildirim/1709534) cover the same quarter.
+At 18:00 on December 9 the [correction notice](https://www.kap.org.tr/tr/Bildirim/1709480)
+was public, but the revised financial statement was still pending.
+
+```python
+import pandas as pd
+from bistpanel import panel
+
+rows = pd.DataFrame({
+    "code": ["MTRKS", "MTRKS"], "year": [2026, 2026], "quarter": [3, 3],
+    "statement_type": ["group", "group"], "notification_id": [1693424, 1709534],
+})
+times = {1693424: "2026-11-05 19:00:37", 1709534: "2026-12-09 18:42:36"}
+at = panel.filings_as_of(rows, times, "2026-12-09 18:00:00")
+assert at.notification_id.item() == 1693424
+```
+
+Use this source branch with the complete output of `items.from_html` or `items.reported_revenue`.
+Provide verified timestamps for every filing, including superseded versions.
+Times without an offset use Istanbul time. The cutoff includes the exact publication second.
+Missing timestamps and ambiguous ties raise an error. Separate notices are outside this query.
+Select one consolidation scope before building a panel. A single snapshot answers one cutoff only.
+
 ## Standard items
 
 `bistpanel.kap.items.ITEMS` lists every item with its Turkish source label.
