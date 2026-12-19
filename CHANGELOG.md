@@ -14,6 +14,7 @@
 
 ### Return quality
 
+- `actions.adjust_firm` raises by default if statements indicate positive dividend cash but a verified ex-date schedule is missing. The warned, unverified legacy estimate is explicitly opt-in; it is not available with terminal cash.
 - Detected unverified increases and material reductions no longer use price-based classification by default. Incomplete calendar months do not report a full return. Explicit cash terms support an ordinary dividend on a verified capital event date, or a separately verified cash-only terminal settlement. See [cash events](docs/verified-cash-actions.md), [capital inputs](docs/UNVERIFIED_INCREASES.md) and [month coverage](docs/monthly-return-coverage.md).
 
 ### Known limitations

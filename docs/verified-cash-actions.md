@@ -45,14 +45,24 @@ For a synthetic 100 TL close, one free additional share, a 49 TL ex-close, and a
 is **0%**, not −2%. The rights test independently exercises 50% new shares for 6 TL each,
 a 20 TL previous close, a 14.40 TL ex-close and a 2 TL dividend. Ending net value is 20.60 TL: **+3%**.
 
-Passing a schedule, including `[]` for confirmed no cash, **disables all
-cash-flow-based dividend estimates for this call**, not just quarters with an event.
+Passing a verified schedule, including `[]` only if you independently verified
+there are no applicable ordinary cash dividends, **disables cash-flow-based
+estimates for this call**, even if `unverified_dividends="infer"` was requested.
 A cash-flow statement can recognize payment in a different quarter from the ex-date;
-using both sources together could count the same cash twice. When a dividend schedule
-is omitted and no terminal settlement is supplied, the legacy cash-flow estimate is
-still available and visibly marked **inferred; ex-date unverified**. A large price
-drop can be from an unrelated event and may fall in a different month than the actual
-dividend. Do not treat those estimated daily or monthly returns as independently verified.
+combining both sources could count the same cash twice.
+
+**No verified dates.** The default `unverified_dividends="raise"` refuses to compute
+this firm's return series when the supplied statements indicate a positive payment
+and the verified schedule is absent. A positive YTD rise is evidence of cash, not
+the ex-date. After missing prior-quarter data, a positive YTD amount can flag cash
+somewhere through the report period; unchanged or decreasing cumulative cash is
+not evidence of an additional payment. The error names a report-period end,
+not an ex-date. Blank or absent amounts are not evidence that no dividends occurred.
+
+With no terminal cash, explicitly pass `unverified_dividends="infer"` to request
+the historical estimate. It warns and tags estimated events **inferred; ex-date
+unverified**. A price drop can be unrelated and fall in a different month than
+the actual dividend. Do not treat any estimated result as independently verified.
 
 The verified schedule rejects missing or first-row ex-dates, nonpositive or nonfinite
 cash, absent source references, and duplicate effective dates. An inferred capital
@@ -76,8 +86,11 @@ Use `TerminalCashEvent(date, last_trade_date, cash_per_share, source)` only for 
 held at the last raw close. `date` is the effective payment or cash-realization date,
 strictly later than the asserted `last_trade_date`. The latter must equal the final
 observed raw close in the supplied prices. Provide any ordinary dividends independently
-through `dividends`; the quarterly cash heuristic is off when terminal cash is supplied
-to avoid counting settlement cash as an earlier dividend.
+through `dividends`. If the statements indicate positive cash, the ordinary
+dividend schedule is required with terminal cash even when the caller requests
+legacy inference, to avoid both concealing ordinary payouts and counting settlement
+cash as a dividend. Supply `[]` only if you verified there are no applicable ordinary
+payouts; the verified terminal payment is still a separate record.
 
 ```python
 daily, event_log = actions.adjust_firm(

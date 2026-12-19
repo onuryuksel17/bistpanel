@@ -14,7 +14,7 @@ The old price heuristic is available by explicit opt-in only:
     adjusted return = ``(P_t * R - (R - 1)) / P_(t-1) - 1``.
   * Several large drops whose product explains ``R`` are treated as a multi-step bonus issue.
 
-* **Dividends.** The quarterly cash amount comes from the cash-flow statement ("dividends paid",
+* **Dividends (legacy opt-in only).** The quarterly cash amount comes from the cash-flow statement ("dividends paid",
   YTD differences). The per-share yield on the previous close is added to the return of the day
   with the lowest raw price ratio in that quarter that is not already a capital event. Yields
   above 50% are dropped as suspicious.
@@ -26,7 +26,8 @@ The method was validated on surviving companies (ASELS, THYAO, BIMAS, DOAS, TUPR
 vendor-adjusted series: the median monthly return difference is 0 and the market-cap ratio is 1.000.
 Every inferred event is logged, so check the log for your firms. Callers can also supply
 a verified dividend schedule and a separately verified terminal cash settlement; a price
-gap alone never creates a terminal return.
+gap alone never creates a terminal return. A detected cash payment without verified dividend
+ex-dates raises by default, rather than being assigned to an estimated date.
 """
 from __future__ import annotations
 
@@ -218,6 +219,38 @@ def _apply_verified_dividends(px, confirmed, dividends, label, log):
         log.append((label, str(day), round(amount / previous, 4), round(px.at[i, "ratio"], 4), px.at[i, "event"]))
 
 
+
+def _latest_detected_dividend_payment(items: pd.DataFrame) -> pd.Timestamp | None:
+    """Find a report-period signal of positive cash, not a dividend ex-date."""
+    if items.empty or "ytd_dividends_paid" not in items:
+        return None
+    cash = pd.to_numeric(items.ytd_dividends_paid, errors="coerce")
+    positive = cash.gt(0)
+    if not positive.any():
+        return None
+    if (positive & ~np.isfinite(cash)).any():
+        raise ValueError("positive reported dividend cash must be finite")
+    if not {"year", "quarter"}.issubset(items.columns):
+        raise ValueError("positive reported dividend cash requires a valid year and quarter")
+    periods = items[["year", "quarter"]].apply(pd.to_numeric, errors="coerce")
+    valid_period = periods.year.between(1, 9999) & periods.year.mod(1).eq(0) & periods.quarter.isin(range(1, 5))
+    if (positive & ~valid_period.fillna(False)).any():
+        raise ValueError("positive reported dividend cash requires a valid year and quarter")
+    periods["cash"] = cash
+    periods = periods[valid_period & np.isfinite(periods.cash)]
+    # Disagreeing filing vintages can indicate uncertainty; use them as a
+    # detection signal, never as a choice of amount or effective date.
+    bounds = periods.groupby(["year", "quarter"], observed=True).cash.agg(["min", "max"]).reset_index()
+    consecutive = bounds.year.eq(bounds.year.shift()) & bounds.quarter.eq(bounds.quarter.shift() + 1)
+    # Positive YTD after a missing prior period signals a payment somewhere
+    # through the current period, not necessarily in that period.
+    prior_low = bounds["min"].shift().where(consecutive, 0).clip(lower=0)
+    paid = bounds[bounds["max"].gt(prior_low)]
+    if paid.empty:
+        return None
+    return quarter_end(paid.year.iloc[-1], paid.quarter.iloc[-1])
+
+
 def adjust_firm(
     prices: pd.DataFrame, items: pd.DataFrame, label: str = "", *,
     unverified_increases: Literal["missing", "infer"] = "missing",
@@ -225,6 +258,7 @@ def adjust_firm(
     events: Mapping[tuple[int, int], CapitalEvent] | None = None,
     dividends: Sequence[DividendEvent] | None = None,
     terminal_cash: TerminalCashEvent | None = None,
+    unverified_dividends: Literal["raise", "infer"] = "raise",
 ) -> tuple[pd.DataFrame, list[tuple]]:
     """Adjusted daily returns for one company.
 
@@ -243,18 +277,41 @@ def adjust_firm(
     Returns ``(daily, events)``. ``daily`` has: ``date, close, ratio, ret, event, shares, mcap, logret,
     adj_close``. ``events`` is a list of ``(label, date, factor, raw_ratio, description)``.
 
-    ``dividends``: complete verified ex-date schedule for these prices. Omit it to retain the
-    cash-flow heuristic; an empty sequence explicitly disables dividend inference.
+    ``dividends``: complete verified ex-date schedule for these prices. Supply an empty
+    sequence only if you independently verified no applicable ordinary cash payouts.
+    A supplied schedule takes precedence over ``unverified_dividends``.
+    If the inputs show positive dividend payments but there is no schedule, the
+    default ``unverified_dividends="raise"`` requires verified dates. Explicitly use
+    ``"infer"`` for the unverified legacy estimate, unless terminal cash was supplied.
     Same-day verified capital and cash are expressed per pre-event share, then combined once.
     ``terminal_cash``: optional verified all-cash final settlement dated after the last close.
-    It adds one cash-only row (no raw close, ratio, shares, or market cap) and disables
-    quarterly dividend inference as well; supply any ordinary dividends explicitly.
+    It adds one cash-only row (no raw close, ratio, shares, or market cap). If
+    there is positive reported dividend cash, a verified ordinary schedule is
+    required even when inference is requested; a statement can include settlement cash.
     """
     if unverified_increases not in ("missing", "infer"):
         raise ValueError("unverified_increases must be 'missing' or 'infer'")
     reduction_policy = unverified_increases if unverified_reductions is None else unverified_reductions
     if reduction_policy not in ("missing", "infer"):
         raise ValueError("unverified_reductions must be 'missing' or 'infer'")
+    if unverified_dividends not in ("raise", "infer"):
+        raise ValueError("unverified_dividends must be 'raise' or 'infer'")
+    if dividends is None:
+        paid_period = _latest_detected_dividend_payment(items)
+        if paid_period is not None:
+            context = f"The statements report positive dividend cash by {paid_period.date()} but do not identify the ex-dates."
+            schedule = (
+                " Pass the verified dividends=[DividendEvent(...), ...] schedule; use dividends=[] only if you independently"
+                " verified there were no applicable ordinary cash dividends."
+            )
+            if terminal_cash is not None:
+                raise ValueError(context + schedule + " Inference is not available with terminal_cash.")
+            if unverified_dividends == "raise":
+                raise ValueError(context + schedule + " Or opt in to the unverified legacy estimate with unverified_dividends='infer'.")
+            warnings.warn(
+                f"Estimating dividends from reported cash by {paid_period.date()}; dividend ex-dates are unverified.",
+                stacklevel=2,
+            )
     quotes = prices[["date", "close"]]
     if events or dividends is not None or terminal_cash is not None:
         _reject_conflicting_values(quotes, ["date"], "close")
@@ -392,10 +449,14 @@ def adjust_firm(
         shares = s.ffill().to_numpy(dtype=float, copy=True)
         # A cash-flow statement follows payment, not necessarily the ex-date. Never
         # allocate it again with a verified schedule or final cash settlement.
-        if dividends is None and ending is None:
-            div = it.ytd_dividends_paid if "ytd_dividends_paid" in it else pd.Series(np.nan, index=it.index)
-            div_q = div.where(it.quarter == 1, div - div.shift(1))
-            div_q[(it.quarter > 1) & (it.quarter.shift(1) != it.quarter - 1)] = np.nan
+        if dividends is None and ending is None and unverified_dividends == "infer":
+            div = (
+                pd.to_numeric(it.ytd_dividends_paid, errors="coerce").astype(float)
+                if "ytd_dividends_paid" in it
+                else pd.Series(np.nan, index=it.index)
+            )
+            consecutive = it.year.eq(it.year.shift()) & it.quarter.eq(it.quarter.shift() + 1)
+            div_q = div.where(it.quarter.eq(1), (div - div.shift()).where(consecutive))
             for j in range(len(it)):
                 dq = div_q.iloc[j]
                 if not (np.isfinite(dq) and dq > 0):

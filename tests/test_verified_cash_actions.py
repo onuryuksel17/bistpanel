@@ -67,7 +67,8 @@ def test_verified_cash_only_and_explicitly_empty_schedule():
     assert daily.ret.iloc[1] == pytest.approx(0.02)  # Verified cash may exceed the legacy 50% heuristic cutoff.
     assert events[0][2] == pytest.approx(0.72)
     assert daily.event.iloc[2] == ""
-    legacy, guesses = actions.adjust_firm(prices, items)
+    with pytest.warns(UserWarning, match="dividend ex-dates are unverified"):
+        legacy, guesses = actions.adjust_firm(prices, items, unverified_dividends="infer")
     no_cash, events = actions.adjust_firm(prices, items, dividends=[])
     assert guesses and legacy.ret.iloc[1] == pytest.approx(-0.65)
     assert not events and no_cash.ret.iloc[1] == pytest.approx(-0.70)
@@ -77,7 +78,8 @@ def test_verified_cash_only_and_explicitly_empty_schedule():
 def test_quarter_total_can_guess_the_wrong_month_for_dividend():
     prices = _prices(["2019-02-08", "2019-02-11", "2019-03-11"], [10.0, 8.0, 4.0])
     items = _items(dividends=(0, 200, 200))
-    estimated, log_entries = actions.adjust_firm(prices, items)
+    with pytest.warns(UserWarning, match="dividend ex-dates are unverified"):
+        estimated, log_entries = actions.adjust_firm(prices, items, unverified_dividends="infer")
     verified, verified_log = actions.adjust_firm(
         prices, items, dividends=[actions.DividendEvent("2019-02-11", 2, "fixture:D1")],
     )
@@ -152,6 +154,7 @@ def test_explicit_terminal_cash_is_separate_from_last_quote(cash, terminal_retur
     # One TL/share in the cash-flow field is not independent evidence of an ordinary dividend.
     daily, events = actions.adjust_firm(
         prices, _items(dividends=(0, 100, 100)), "SYNTHETIC",
+        dividends=[],
         terminal_cash=actions.TerminalCashEvent("2019-02-01", "2019-01-31", cash, "fixture:T1"),
     )
     assert daily.ret.iloc[1] == pytest.approx(10 / 11 - 1)
