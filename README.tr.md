@@ -82,6 +82,22 @@ Saat 18:00’de açıklama biliniyordu, erişilebilen son tablo hâlâ ilk sür�
 Saat dilimi belirtilmezse İstanbul saati kullanılır. Sorgu anı dahildir. Eksik saat veya çakışma hata verir.
 Fonksiyon ayrı özel durum açıklamalarını indirmez. Her araştırma tarihi için sorguyu yeniden çalıştırın.
 
+## Hisse kodu değiştiğinde aynı payı nasıl izlerim?
+
+**0.4.0 ve sonrası için planlanıyor**; 0.3.0 sürümünde yok.
+[Çalışan sentetik örnekte](README.md#follow-a-share-across-symbol-changes) eski ve yeni kod aynı paya bağlanırken
+hedef kodun önceki sahibi ayrı kalıyor. `bulletin.apply_code_changes` için
+`code, valid_from, valid_to, security_id` sütunlu doğrulanmış bir dönem tablosu verin.
+Başlangıç dahil, bitiş hariçtir; boş bitiş açık dönemi gösterir. Kimliği ihraççıya değil, işlem gören pay sınıfına verin.
+
+Yalnızca `.E` fiyatları ve saat dilimi içermeyen işlem günleri kabul edilir. Özgün `code` ve fiyatlar değişmez;
+`original_code`, `security_id` ve `match_valid_from` eklenir. Getiri için koda değil `security_id` alanına göre gruplayın.
+Çakışan dönem, eşleşmeyen fiyat veya aynı gün tekrarlı fiyat hata verir; eski üç sütunlu kod değişimi listesi yeterli değildir.
+
+`as_of` günü dahildir. Tarih verilmezse, ilerideki kod değişimleri dahil **verilen tüm dönemler** kullanılabilir.
+Bu kesit hangi eşleştirmenin ne zaman öğrenildiğini doğrulamaz; geçmiş simülasyon için o tarihte bilinen dönem tablosunu kullanın.
+Birleşme, devir, fiyat düzeltmesi, kottan çıkış getirisi ve otomatik ISIN eşlemesi kapsam dışıdır.
+
 ## Standart Kalemler
 
 `bistpanel.kap.items.ITEMS` modülü her bir finansal kalemi Türkçe kaynak etiketiyle birlikte listeler.

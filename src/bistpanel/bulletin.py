@@ -24,6 +24,7 @@ import urllib.request
 import warnings
 import zipfile
 from collections.abc import Callable, Iterable
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -229,51 +230,140 @@ def parse_dir(
     return out.reset_index(drop=True), bad
 
 
-def apply_code_changes(prices: pd.DataFrame, changes: pd.DataFrame, *, as_of=None) -> pd.DataFrame:
-    """Link .E ticker renames up to a cutoff day, preserving prices and original codes.
+def _history_days(values: pd.Series, field: str, *, allow_open_end: bool = False) -> pd.Series:
+    """Interpret exchange trading-day labels without silently shifting dates across timezones."""
+    message = f"{field} must contain ISO dates or timezone-naive date objects"
+    kind = pd.api.types.infer_dtype(values, skipna=True)
+    if kind not in {"datetime", "datetime64", "date", "string", "empty"}:
+        if kind != "mixed" or not all(isinstance(value, (str, date, np.datetime64)) for value in values.dropna()):
+            raise ValueError(message)
+    try:
+        with warnings.catch_warnings():
+            # In pandas 2.x, mixed timezones may return object dtype with this warning.
+            warnings.filterwarnings("ignore", message="In a future version of pandas, parsing datetimes with mixed time zones")
+            parsed = pd.to_datetime(values, format="ISO8601")
+        if parsed.dt.tz is not None:
+            raise ValueError(message)
+        result = parsed.dt.normalize()
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ValueError(message) from exc
+    missing = result.isna()
+    if allow_open_end:
+        missing &= values.notna()
+    if missing.any():
+        raise ValueError(f"missing or invalid {field}")
+    return result
 
-    Pass old_code, new_code (bare symbols or .E) and effective_date (first new trading day).
-    Use only verified renames. The inclusive cutoff applies to prices and changes.
+
+def _history_codes(values: pd.Series, field: str, *, bare: bool = False) -> pd.Series:
+    pattern = r"[A-Za-z0-9]{3,6}(?:\.[Ee])?" if bare else r"[A-Za-z0-9]{3,6}\.[Ee]"
+    if not all(isinstance(value, str) for value in values):
+        raise ValueError(f"{field}: expected nonmissing equity ticker strings")
+    codes = values.astype("string").str.strip()
+    if not codes.str.fullmatch(pattern).all():
+        raise ValueError(f"{field}: expected equity tickers with .E suffix (bare symbols allowed only in periods)")
+    return codes.str.upper().str.removesuffix(".E") + ".E"
+
+
+def _validate_period_overlaps(history: pd.DataFrame, field: str) -> None:
+    ordered = history.sort_values([field, "valid_from"])
+    previous_end = ordered.valid_to.shift()
+    overlap = ordered[field].eq(ordered[field].shift()) & (previous_end.isna() | ordered.valid_from.lt(previous_end))
+    if overlap.any():
+        row = ordered.loc[overlap].iloc[0]
+        raise ValueError(f"overlapping periods for {field}={row[field]!r} on {row.valid_from.date()}")
+
+
+def _check_unique_daily(days: np.ndarray, keys: pd.Series, field: str) -> None:
+    duplicate = pd.MultiIndex.from_arrays([days, keys]).duplicated()
+    if duplicate.any():
+        row = np.flatnonzero(duplicate)[0]
+        raise ValueError(f"ticker collision: multiple observations on {days[row]} for {field}={keys.iloc[row]!r}")
+
+
+def apply_code_changes(prices: pd.DataFrame, periods: pd.DataFrame, *, as_of=None) -> pd.DataFrame:
+    """Assign verified share-line IDs to .E prices; never infer identity from a ticker or a trading gap.
+
+    Supply periods with code, valid_from, valid_to and security_id. Starts are inclusive;
+    ends are exclusive (missing means open). IDs are nonempty strings, distinct by share
+    class. A code or security_id cannot have overlapping periods at daily resolution.
+    Symbol-only rename edges are insufficient to determine prior ownership.
+
+    Preserve the original columns, order and index; append original_code, security_id and
+    match_valid_from. Use security_id, not code, when grouping prices for returns. Missing,
+    ambiguous and duplicate observations raise ValueError instead of dropping or joining rows.
+
+    as_of is an inclusive exchange trading date for price observations and period starts.
+    With no as_of, all supplied periods are considered. This is not a knowledge-time filter:
+    for historical research use the reference data version that was available at that time.
     """
-    if "original_code" in prices:
-        raise ValueError("original_code already present, use original prices")
-    rows = prices.copy()
-    history = changes[["old_code", "new_code", "effective_date"]].copy()
-    days = pd.to_datetime(rows.date).dt.normalize()
-    history["effective_date"] = pd.to_datetime(history.effective_date).dt.normalize()
-    if history.isna().any().any() or rows.code.isna().any() or days.isna().any():
-        raise ValueError("missing date or symbol")
+    required = ["code", "valid_from", "valid_to", "security_id"]
+    if not prices.columns.is_unique or not periods.columns.is_unique:
+        raise ValueError("duplicate columns in prices or periods")
+    if not {"date", "code"}.issubset(prices.columns):
+        raise ValueError("prices require date and code")
+    if not set(required).issubset(periods.columns):
+        raise ValueError("verified periods require code, valid_from, valid_to and security_id; rename edges are insufficient")
+    if {"original_code", "security_id", "match_valid_from"}.intersection(prices.columns):
+        raise ValueError("identity columns already present; use original prices")
+
+    days = _history_days(prices.date, "price date")
+    starts = _history_days(periods.valid_from, "valid_from")
     if as_of is not None:
-        cutoff = pd.Timestamp(as_of).normalize()
-        if pd.isna(cutoff):
-            raise ValueError("missing cutoff")
-        rows = rows.loc[days <= cutoff].copy()
-        days = days.loc[days <= cutoff]
-        history = history.loc[history.effective_date <= cutoff].copy()
-    fields = ["old_code", "new_code"]
-    for field in fields:
-        symbols = history[field].astype(str).str.strip().str.upper().str.removesuffix(".E")
-        if not symbols.str.fullmatch("[A-Z0-9]{3,6}").all():
-            raise ValueError("expected equity tickers with optional .E suffix")
-        history[field] = symbols + ".E"
-    history = history.drop_duplicates()
-    if any(history.duplicated(["effective_date", field]).any() for field in fields):
-        raise ValueError("ambiguous ticker changes on the same date")
-    rows["original_code"] = rows.code
-    codes = rows.code.to_numpy(dtype=object, copy=True)
-    positions = rows.groupby("code", observed=True).indices.copy()
-    for day, group in history.groupby("effective_date", sort=True):
-        if set(group.old_code).intersection(group.new_code):
-            raise ValueError("ambiguous same-day chain")
-        for old, new in zip(group.old_code, group.new_code):
-            if old not in positions:
-                continue
-            idx = positions[old]
-            before = (days.iloc[idx] < day).to_numpy()
-            codes[idx[before]] = new
-            positions[old] = idx[~before]
-            positions[new] = np.concatenate([positions.get(new, np.empty(0, dtype=int)), idx[before]])
-    rows["code"] = codes
-    if pd.MultiIndex.from_arrays([days, codes]).has_duplicates:
-        raise ValueError("ticker collision: multiple observations for the same day and code")
+        cutoff = _history_days(pd.Series([as_of]), "as_of").iloc[0]
+        before_cutoff = days.le(cutoff).to_numpy()
+        prices = prices.iloc[before_cutoff]
+        days = days.iloc[before_cutoff]
+        effective_starts = starts.le(cutoff).to_numpy()
+        periods = periods.iloc[effective_starts]
+        starts = starts.iloc[effective_starts]
+
+    history = periods[required].copy().reset_index(drop=True)
+    history["code"] = _history_codes(history.code, "period code", bare=True)
+    history["valid_from"] = starts.array
+    history["valid_to"] = _history_days(history.valid_to, "valid_to", allow_open_end=True)
+    for i, identifier in enumerate(history.security_id):
+        if not isinstance(identifier, str) or not identifier or identifier != identifier.strip():
+            row = history.iloc[i]
+            raise ValueError(f"security_id must be a nonempty string without outer whitespace for {row.code} on {row.valid_from.date()}")
+    invalid_duration = history.valid_to.notna() & history.valid_from.ge(history.valid_to)
+    if invalid_duration.any():
+        row = history.loc[invalid_duration].iloc[0]
+        raise ValueError(f"empty or reversed interval: valid_to must be after valid_from for {row.code} on {row.valid_from.date()}")
+    for key in ("code", "security_id"):
+        _validate_period_overlaps(history, key)
+
+    codes = _history_codes(prices.code, "price code")
+    day_labels = days.to_numpy(dtype="datetime64[D]")
+    _check_unique_daily(day_labels, codes, "code")
+
+    history = history.sort_values(["code", "valid_from"], ignore_index=True)
+    from_days = history.valid_from.to_numpy(dtype="datetime64[D]")
+    to_days = history.valid_to.to_numpy(dtype="datetime64[D]")
+    periods_by_code = history.groupby("code", sort=False).indices
+    matches = np.full(len(prices), -1, dtype=np.intp)
+    # Per symbol, choose the last interval that started by the quote day, then
+    # check its end. Do not use price gaps, rename edges or a many-to-many join.
+    for code, quote_rows in codes.groupby(codes, sort=False).indices.items():
+        candidates = periods_by_code.get(code)
+        if candidates is None:
+            continue
+        previous = np.searchsorted(from_days[candidates], day_labels[quote_rows], side="right") - 1
+        has_start = previous >= 0
+        quote_rows = quote_rows[has_start]
+        candidate_rows = candidates[previous[has_start]]
+        valid_end = to_days[candidate_rows]
+        within = np.isnat(valid_end) | (day_labels[quote_rows] < valid_end)
+        matches[quote_rows[within]] = candidate_rows[within]
+
+    uncovered = matches < 0
+    if uncovered.any():
+        row = np.flatnonzero(uncovered)[0]
+        raise ValueError(f"no verified period for {codes.iloc[row]} on {day_labels[row]} ({uncovered.sum()} uncovered price rows)")
+    matched = history.iloc[matches]
+    _check_unique_daily(day_labels, matched.security_id, "security_id")
+    rows = prices.copy()
+    rows["original_code"] = prices.code
+    rows["security_id"] = pd.array(matched.security_id, dtype="string")
+    rows["match_valid_from"] = matched.valid_from.array
     return rows
