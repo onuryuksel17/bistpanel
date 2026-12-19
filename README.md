@@ -116,6 +116,7 @@ Provide verified timestamps for every filing, including superseded versions.
 Times without an offset use Istanbul time. The cutoff includes the exact publication second.
 Missing timestamps and ambiguous ties raise an error. Separate notices are outside this query.
 Select one consolidation scope before building a panel. A single snapshot answers one cutoff only.
+For a quarterly snapshot with caller-verified units and no cross-history scaling, see [`quarterly_panel_as_of`](docs/AS_OF_UNITS.md).
 
 ## Follow a share across symbol changes
 

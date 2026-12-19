@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `panel.quarterly_panel_as_of` selects the available filing versions before applying caller-verified monetary units. The existing retrospective panel remains unchanged. See [units at a historical cutoff](docs/AS_OF_UNITS.md).
+
 ### Changed
 
 - `kap.items.reported_revenue` keeps a filing with conflicting revenue rows and marks it `method="conflict"`: both `q_revenue` and `ytd_revenue` are missing. The conflict no longer aborts the full batch. If the conflicting filing is the latest one visible to `panel.filings_as_of`, its amounts remain missing; an older amount is not silently substituted.

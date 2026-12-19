@@ -19,6 +19,8 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from datetime import datetime
+from decimal import Decimal
+from numbers import Real
 
 import numpy as np
 import pandas as pd
@@ -38,6 +40,8 @@ def _istanbul_time(value: object) -> pd.Timestamp:
     ):
         raise ValueError("expected publication timestamp with seconds (ISO format)")
     ts = pd.Timestamp(value)
+    if pd.isna(ts):
+        raise ValueError("missing publication or cutoff timestamp")
     if ts.tzinfo is None:
         return ts.tz_localize("Europe/Istanbul")
     return ts.tz_convert("Europe/Istanbul")
@@ -180,3 +184,77 @@ def quarterly_panel(items: pd.DataFrame, fix_units: bool = True) -> pd.DataFrame
     if not parts:
         return pd.DataFrame()
     return pd.concat(parts, ignore_index=True)
+
+
+def quarterly_panel_as_of(
+    filings: pd.DataFrame, published_at: Mapping[int, str | pd.Timestamp], cutoff: str | pd.Timestamp,
+) -> pd.DataFrame:
+    """Build a quarterly snapshot from identifiable, explicitly scaled TL filings.
+
+    Uses :func:`filings_as_of` first. Return one date-only quarterly panel
+    for the inclusive cutoff, not a series of historical vintages. Every
+    supplied notification needs a verified timestamp; naive times are
+    Istanbul local time. A future filing cannot affect the chosen vintage.
+
+    Supply standard item rows with ``code``, the filing identity columns and
+    a positive finite ``unit_to_tl`` per selected row (1 for already-normalized
+    TL, 1,000 for raw thousand-TL). Unit evidence for unselected rows is not
+    used. Select one known, consistently labeled statement scope per company
+    across periods. Missing units, unknown scopes, ambiguous ties and
+    nonfinite monetary values are errors; missing financial cells stay
+    missing under the ordinary quarterly/TTM conventions.
+
+    This path never calls the cross-history unit heuristic or inherits an
+    older filing's missing fields. No units, currency, or dates are inferred
+    for selection. The ordinary :func:`quarterly_panel` remains unchanged.
+    """
+    if "code" not in filings:
+        raise ValueError("quarterly_panel_as_of requires the standard item 'code' column")
+    selected = filings_as_of(filings, published_at, cutoff)
+    if selected.empty:
+        return quarterly_panel(selected, fix_units=False)
+    missing = {"unit_to_tl", "total_assets"}.difference(selected)
+    if missing:
+        raise ValueError(f"missing standard filing fields: {sorted(missing)}")
+
+    known_scope = selected.statement_type.map(
+        lambda value: isinstance(value, str) and bool(value.strip()) and value.strip().casefold() not in {"unknown", "pdf"}
+    )
+    if not known_scope.all():
+        ids = selected.loc[~known_scope, "notification_id"].tolist()
+        raise ValueError(f"unknown statement_type for notification(s) {ids}")
+    scopes = selected.groupby("code", observed=True).statement_type.nunique()
+    if scopes.gt(1).any():
+        raise ValueError(f"select one statement_type across periods for: {scopes[scopes.gt(1)].index.tolist()}")
+    for field, low, high in (("year", 1, 9999), ("quarter", 1, 4)):
+        raw = selected[field]
+        numeric_type = raw.map(lambda value: isinstance(value, Real) and not isinstance(value, (bool, np.bool_, np.timedelta64)))
+        numeric = pd.to_numeric(raw.astype(object).where(numeric_type), errors="coerce")
+        valid_period = numeric.between(low, high) & numeric.mod(1).eq(0)
+        if not valid_period.all():
+            raise ValueError(f"selected filing {field} must be an integer from {low} to {high}")
+        selected[field] = numeric.astype(int)
+
+    evidence = selected.unit_to_tl
+    scalar_units = evidence.map(
+        lambda value: isinstance(value, (str, Real, Decimal)) and not isinstance(value, (bool, np.bool_, np.timedelta64))
+    )
+    multipliers = pd.to_numeric(evidence.astype(object).where(scalar_units), errors="coerce")
+    valid = multipliers.notna() & np.isfinite(multipliers) & multipliers.gt(0)
+    if not valid.all():
+        ids = selected.loc[~valid, "notification_id"].tolist()
+        raise ValueError(f"unit_to_tl must be a finite positive multiplier for notification(s) {ids}")
+
+    items = selected.reindex(columns=BALANCE + FLOWS).apply(pd.to_numeric, errors="raise")
+    if any(pd.api.types.is_complex_dtype(dtype) for dtype in items.dtypes):
+        raise ValueError("standard monetary items must be real numbers")
+    with np.errstate(over="ignore", invalid="ignore"):
+        normalized = items.astype(float).mul(multipliers, axis=0)
+    invalid = (normalized.notna() & ~np.isfinite(normalized)).any(axis=1)
+    if invalid.any():
+        ids = selected.loc[invalid, "notification_id"].tolist()
+        raise ValueError(f"nonfinite converted monetary items for notification(s) {ids}")
+
+    identity = selected.reindex(columns=["code", "year", "quarter", "source"])
+    identity["published"] = selected.published_at.dt.strftime("%d.%m.%Y %H:%M:%S")
+    return quarterly_panel(pd.concat([identity, normalized], axis=1), fix_units=False)

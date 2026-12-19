@@ -83,6 +83,7 @@ Saat 18:00’de açıklama biliniyordu, erişilebilen son tablo hâlâ ilk sür�
 `panel.filings_as_of` için her bildirim numarasına ait gerçek yayın saatini ve tüm sürümleri sağlayın.
 Saat dilimi belirtilmezse İstanbul saati kullanılır. Sorgu anı dahildir. Eksik saat veya çakışma hata verir.
 Fonksiyon ayrı özel durum açıklamalarını indirmez. Her araştırma tarihi için sorguyu yeniden çalıştırın.
+Yayımlandığı anda bilinen tabloları, doğrulanmış birimlerle ve geçmişin tamamından ölçek tahmin etmeden işlemek için [`quarterly_panel_as_of`](docs/AS_OF_UNITS.md) kullanın.
 
 ## Hisse kodu değiştiğinde aynı payı nasıl izlerim?
 
