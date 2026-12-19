@@ -1,6 +1,6 @@
 # Monthly return coverage
 
-This describes the **unreleased** calendar-gap guard in `actions.monthly`.
+This describes the calendar-gap guard in `actions.monthly` (0.4.0 and later).
 Pass the ordered daily history of one share class from `actions.adjust_firm`, using
 a verified identity where the ticker changed. Do not use a continuous-looking
 ticker as evidence of continuous share ownership.

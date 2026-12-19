@@ -89,7 +89,7 @@ Yayımlandığı anda bilinen tabloları, doğrulanmış birimlerle ve geçmişi
 
 ## Hisse kodu değiştiğinde aynı payı nasıl izlerim?
 
-**0.4.0 ve sonrası için planlanıyor**; 0.3.0 sürümünde yok.
+**0.4.0 sürümünden itibaren** kullanılabilir.
 [Çalışan sentetik örnekte](README.md#follow-a-share-across-symbol-changes) eski ve yeni kod aynı paya bağlanırken
 hedef kodun önceki sahibi ayrı kalıyor. `bulletin.apply_code_changes` için
 `code, valid_from, valid_to, security_id` sütunlu doğrulanmış bir dönem tablosu verin.

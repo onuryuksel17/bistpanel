@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## [0.4.0](https://pypi.org/project/bistpanel/0.4.0/) — 2026-12-19
+
+### Upgrade notes
+
+Return estimates now stop or stay missing where the inputs cannot support them, instead of guessing:
+
+- `actions.adjust_firm` raises when the statements show positive dividend cash but no verified `dividends=` schedule is given. Pass `DividendEvent` records, `dividends=[]` after checking there were none, or `unverified_dividends="infer"` for the old estimate.
+- Unverified capital increases and material reductions leave returns missing in their candidate window. Pass verified `CapitalEvent` terms, or `unverified_increases="infer"` for the old heuristic.
+- `bulletin.apply_code_changes` takes a verified period table (`code, valid_from, valid_to, security_id`), not a rename list.
 
 ### Added
 
