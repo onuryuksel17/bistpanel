@@ -167,3 +167,14 @@ def test_legacy_history_median_can_move_when_supplied_future_rows(history):
     broad = panel.fix_scale(pd.concat([amounts, high], ignore_index=True))
     assert old.paid_in_capital.iloc[0] == 100
     assert broad.paid_in_capital.iloc[0] == 100_000
+
+
+@pytest.mark.parametrize(("field", "value"), [("year", 2025.5), ("year", True), ("year", np.inf),
+                                                 ("year", "2025"), ("quarter", True), ("quarter", 0),
+                                                 ("quarter", 1.5), ("quarter", "1")])
+def test_invalid_visible_period_cannot_silently_move_a_filing(history, field, value):
+    filings, times = history
+    filings[field] = filings[field].astype(object)
+    filings.loc[0, field] = value
+    with pytest.raises(ValueError, match=rf"selected filing {field} must be an integer"):
+        panel.quarterly_panel_as_of(filings, times, CUTOFF)

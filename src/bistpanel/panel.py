@@ -226,8 +226,14 @@ def quarterly_panel_as_of(
     scopes = selected.groupby("code", observed=True).statement_type.nunique()
     if scopes.gt(1).any():
         raise ValueError(f"select one statement_type across periods for: {scopes[scopes.gt(1)].index.tolist()}")
-    if not selected.quarter.isin([1, 2, 3, 4]).all():
-        raise ValueError("selected filing quarters must be integers from 1 to 4")
+    for field, low, high in (("year", 1, 9999), ("quarter", 1, 4)):
+        raw = selected[field]
+        numeric_type = raw.map(lambda value: isinstance(value, Real) and not isinstance(value, (bool, np.bool_, np.timedelta64)))
+        numeric = pd.to_numeric(raw.astype(object).where(numeric_type), errors="coerce")
+        valid_period = numeric.between(low, high) & numeric.mod(1).eq(0)
+        if not valid_period.all():
+            raise ValueError(f"selected filing {field} must be an integer from {low} to {high}")
+        selected[field] = numeric.astype(int)
 
     evidence = selected.unit_to_tl
     scalar_units = evidence.map(
