@@ -201,14 +201,18 @@ def adjust_firm(
 
 
 def monthly(daily: pd.DataFrame) -> pd.DataFrame:
-    """Month-level summary of :func:`adjust_firm` output: monthly total return, month-end prices, shares and market cap."""
+    """Summarize observed months in one firm's :func:`adjust_firm` output.
+
+    With no observed daily log return, both return aggregates are missing
+    (``n_days == 0``); a measured flat return is zero. No price month is added.
+    """
     d = daily.copy()
     d["ym"] = d.date.dt.year * 100 + d.date.dt.month
     g = d.groupby("ym")
     out = pd.DataFrame({
         "n_days": g.logret.count(),
-        "ret": np.expm1(g.logret.sum()),
-        "logret_sq_sum": (d.logret ** 2).groupby(d.ym).sum(),
+        "ret": np.expm1(g.logret.sum(min_count=1)),
+        "logret_sq_sum": (d.logret ** 2).groupby(d.ym).sum(min_count=1),
         "adj_close": g.adj_close.last(),
         "close": g.close.last(),
         "shares": g.shares.last(),
