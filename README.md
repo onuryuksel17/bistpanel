@@ -122,7 +122,7 @@ For a quarterly snapshot with caller-verified units and no cross-history scaling
 
 ## Follow a share across symbol changes
 
-Planned for **0.4.0 and later**; not available in the 0.3.0 release.
+Available from **0.4.0**.
 Build a verified period table from the [exchange share code history](https://borsaistanbul.com/veriler/pay-piyasasi-verileri)
 and evidence of earlier ticker ownership. A rename list alone does not establish ownership.
 
