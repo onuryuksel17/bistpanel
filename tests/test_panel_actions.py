@@ -146,7 +146,8 @@ def test_reject_invalid_capital_events(date, kind, price):
 def test_dividend_added_to_return():
     path = [10.0] * 20 + [9.5] * 40
     it = pd.DataFrame({"year": [2019], "quarter": [1], "paid_in_capital": [100.0], "ytd_dividends_paid": [50.0]})
-    d, _ = actions.adjust_firm(_prices(path), it)
+    with pytest.warns(UserWarning, match="dividend ex-dates are unverified"):
+        d, _ = actions.adjust_firm(_prices(path), it, unverified_dividends="infer")
     ev = d[d.event.str.startswith("dividend")]
     assert len(ev) == 1
     # yield = 50 / 100 shares / 10 TL = 5%; raw return -5% -> total return 0
