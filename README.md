@@ -117,6 +117,42 @@ Times without an offset use Istanbul time. The cutoff includes the exact publica
 Missing timestamps and ambiguous ties raise an error. Separate notices are outside this query.
 Select one consolidation scope before building a panel. A single snapshot answers one cutoff only.
 
+## Follow a share across symbol changes
+
+Planned for **0.4.0 and later**; not available in the 0.3.0 release.
+Build a verified period table from the [exchange share code history](https://borsaistanbul.com/veriler/pay-piyasasi-verileri)
+and evidence of earlier ticker ownership. A rename list alone does not establish ownership.
+
+```python
+import pandas as pd
+from bistpanel import bulletin
+
+# Synthetic example: NEW.E previously belonged to a different share.
+periods = pd.DataFrame([
+    ("NEW.E", "2020-01-01", "2020-03-01", "share-1"),
+    ("OLD.E", "2020-03-01", "2020-04-30", "share-2"),
+    ("NEW.E", "2020-04-30", None, "share-2"),
+], columns=["code", "valid_from", "valid_to", "security_id"])
+prices = pd.DataFrame([
+    ("2020-02-28", "NEW.E", 100),
+    ("2020-03-31", "OLD.E", 10),
+    ("2020-04-30", "NEW.E", 11),
+], columns=["date", "code", "close"])
+linked = bulletin.apply_code_changes(prices, periods, as_of="2020-04-30")
+assert linked.security_id.tolist() == ["share-1", "share-2", "share-2"]
+```
+
+Use one ID per share class, not per issuer. Starts are inclusive; ends are exclusive (missing means open).
+Pass only `.E` prices and timezone-naive trading days in ISO format or as date objects.
+The original `code` and prices are unchanged. The result adds `original_code`, `security_id` and `match_valid_from`;
+group on `security_id` for returns. Unknown or ambiguous periods, overlaps and duplicate daily quotes raise an error.
+The old `old_code/new_code/effective_date` input from the draft PR is rejected rather than guessed.
+
+`as_of` includes both quotes on the cutoff and periods that start by it. With no cutoff, **all** supplied periods,
+including future changes, may be applied to the full price input. This is not a filter on when the reference
+was published; for a historical snapshot, use a matching reference-data version. No price adjustment,
+merger, exchange-ratio, delisting-return or automatic ISIN matching is performed.
+
 ## Standard items
 
 `bistpanel.kap.items.ITEMS` lists every item with its Turkish source label.
