@@ -17,7 +17,7 @@ trailing-twelve-month (TTM) flows, plus a point-in-time publication date.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from decimal import Decimal
 from numbers import Real
@@ -86,6 +86,82 @@ def filings_as_of(
     if "published" in result:
         result["published"] = result.published_at.dt.strftime("%d.%m.%Y %H:%M:%S")
     return result.reset_index(drop=True)
+
+
+
+def _finite_filing_amount(value: object) -> bool:
+    if isinstance(value, (bool, np.bool_, np.timedelta64)):
+        return False
+    if isinstance(value, (int, np.integer)):
+        return True
+    if isinstance(value, Decimal):
+        return value.is_finite()
+    return isinstance(value, (float, np.floating)) and bool(np.isfinite(value))
+
+
+def filing_field_provenance(
+    filings: pd.DataFrame,
+    published_at: Mapping[int, str | pd.Timestamp],
+    cutoff: str | pd.Timestamp,
+    *,
+    fields: Sequence[str],
+) -> pd.DataFrame:
+    """Report raw field values and their visible notification-level origin at one cutoff.
+
+    Supply unmerged whole filing rows for :func:`filings_as_of` and a nonempty
+    sequence of standard item names (or ``q_revenue`` from ``reported_revenue``).
+    Return one row per selected filing and requested field. The selected ID and
+    Istanbul publication timestamp identify the filing examined. A missing cell
+    has no value or origin even if an earlier filing contained it. Numeric zero
+    is reported. Distinct statement scopes stay separate; unknown scope stays
+    unknown. Source rows, timestamp requirements and inclusive cutoff are those
+    of :func:`filings_as_of`; a selected conflict or nonfinite amount is an error.
+
+    Optional currency and unit columns are copied from the selected filing,
+    without certifying their accuracy or converting values. This is a trace of
+    the supplied filing rows, not of already mixed or derived panel inputs.
+    No fallback, quarterly computation or change to the regular panel occurs.
+    """
+    if not isinstance(fields, Sequence) or isinstance(fields, (str, bytes)):
+        raise ValueError("fields must be an ordered sequence of standard financial item names")
+    names = list(fields)
+    if not names or any(not isinstance(field, str) for field in names):
+        raise ValueError("fields must be a nonempty sequence of standard financial item names")
+    unknown = set(names).difference(ITEMS, {"q_revenue"})
+    if unknown or len(set(names)) != len(names):
+        raise ValueError(f"fields must be unique standard financial items; unsupported fields: {sorted(unknown)}")
+    if not filings.columns.is_unique:
+        raise ValueError("duplicate input column names are ambiguous for filing field provenance")
+
+    selected = filings_as_of(filings, published_at, cutoff)
+    if "method" in selected:
+        conflicting = selected.method.astype("string").str.strip().str.casefold().eq("conflict").fillna(False)
+        if conflicting.any():
+            ids = selected.loc[conflicting, "notification_id"].tolist()
+            raise ValueError(f"conflicting reported values in selected notification(s) {ids}")
+
+    company = "code" if "code" in selected else "codes"
+    identity = [company, "year", "quarter", "statement_type"]
+    selection = ["selected_notification_id", "selected_published_at"]
+    metadata = ["selected_currency", "selected_unit_to_tl"]
+    renamed = selected.reindex(columns=[*identity, "notification_id", "published_at", "currency", "unit_to_tl"]).rename(columns={
+        "notification_id": selection[0], "published_at": selection[1], "currency": metadata[0], "unit_to_tl": metadata[1],
+    })
+    # Object-valued cells keep large integers and decimal amounts exact when
+    # wide columns with different dtypes are placed in a single value column.
+    values = selected.reindex(columns=names).astype(object)
+    out = pd.concat([renamed, values], axis=1).melt(
+        id_vars=[*identity, *selection, *metadata], value_vars=names, var_name="field", value_name="value",
+    )
+    reported = out.value.notna()
+    valid = out.loc[reported, "value"].map(_finite_filing_amount)
+    if not valid.all():
+        row = out.loc[valid.index[~valid][0]]
+        raise ValueError(f"field {row.field!r} must be a finite real amount in notification {row.selected_notification_id}")
+    out["status"] = np.where(reported, "reported", "missing")
+    out["origin_notification_id"] = out.selected_notification_id.astype(object).where(reported, pd.NA)
+    out["origin_published_at"] = out.selected_published_at.where(reported)
+    return out[[*identity, "field", "value", "status", *selection, "origin_notification_id", "origin_published_at", *metadata]]
 
 
 def quarter_end(year: int, quarter: int) -> pd.Timestamp:
