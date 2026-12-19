@@ -1,11 +1,11 @@
-"""bistpanel: a survivorship-bias-free Borsa Istanbul firm panel from public sources.
+"""bistpanel: a toolkit for historical Borsa Istanbul equity panels from public sources.
 
 Modules
 -------
-bulletin  download and parse Borsa Istanbul daily equity bulletins (raw prices, all listed shares)
+bulletin  download and parse Borsa Istanbul daily equity bulletins (raw prices for observed share records)
 kap       parse KAP financial statements (legacy xls, current HTML, PDF/OCR) into standard items
 panel     quarterly panel with TTM flows and point-in-time publication dates
-actions   total-return series from raw prices + paid-in capital + dividends (works for delisted firms)
+actions   estimated total returns from prices, paid-in capital and dividends, where inputs exist
 """
 __version__ = "0.3.0"
 

@@ -5,21 +5,21 @@
 
 [Türkçe Dokümantasyon (README.tr.md)](https://github.com/onuryuksel17/bistpanel/blob/main/README.tr.md) · 🤝 **New contributors welcome:** [good first issues](https://github.com/onuryuksel17/bistpanel/labels/good%20first%20issue)
 
-**A survivorship-bias-free Borsa Istanbul firm panel, built from public sources.**
+**Tools for building a historical Borsa Istanbul equity panel from public sources.**
 
-Most data sets for Turkish equities contain only companies that are listed **today**. Firms that were delisted, merged or went bankrupt are missing, so backtests look better than reality. `bistpanel` rebuilds the history from the two primary public sources:
+Using only today's listings can bias historical returns. `bistpanel` reads historical records directly, so your panel can include shares that no longer trade under their original ticker or are no longer listed. It works with the available files you supply or download:
 
 | Source | What `bistpanel` gives you |
 |---|---|
-| **Borsa Istanbul daily bulletins** (2008 →) | Raw daily OHLC, VWAP, value and volume for every listed share, including those delisted since |
-| **KAP financial statements** (2009 →) | Balance-sheet, income-statement and cash-flow items for every filer: legacy `.xls`, current HTML and PDF/scanned filings |
+| **Borsa Istanbul daily bulletins** (2008 →) | Raw daily OHLC, VWAP, value and volume for share records in the supplied bulletins |
+| **KAP financial statements** (2009 →) | Supported balance-sheet, income-statement and cash-flow items from legacy `.xls`, HTML and PDF/scanned filings |
 
 On top of the parsed data it builds:
 
 - **A quarterly panel** with TTM flows and observed or estimated publication dates. For historical snapshots, supply verified release times to `filings_as_of` before building the panel.
-- **Total-return series** for any company, including delisted ones. Bonus issues, rights issues and dividends are inferred from paid-in capital and cash-flow statements.
+- **Estimated total-return series** where the inputs are available, including for formerly listed shares. Provide independently verified capital-event terms where possible.
 
-> Türkçe: Borsa İstanbul günlük bültenlerinden ve KAP mali tablolarından, kottan çıkan şirketleri de içeren, hayatta kalma yanlılığı olmayan bir şirket paneli kurar. Katkılar Türkçe de olabilir. Ayrıntılar aşağıda ve [CONTRIBUTING.md](https://github.com/onuryuksel17/bistpanel/blob/main/CONTRIBUTING.md) dosyasında.
+> Türkçe: Borsa İstanbul günlük bültenlerinden ve KAP mali tablolarından, kottan çıkan payları da içerebilen tarihsel bir pay paneli kurmaya yardımcı olur. Katkılar Türkçe de olabilir. Ayrıntılar aşağıda ve [CONTRIBUTING.md](https://github.com/onuryuksel17/bistpanel/blob/main/CONTRIBUTING.md) dosyasında.
 
 The code comes from a published replication of *Quality Minus Junk* (Asness, Frazzini & Pedersen, 2019) on Borsa Istanbul. See [qmj-bist](https://github.com/onuryuksel17/qmj-bist) for that study.
 
@@ -50,7 +50,7 @@ fin = pd.concat([items.from_legacy(legacy_lines), items.from_html(html_lines)])
 # 3) Quarterly panel with TTM figures and publication dates
 q = panel.quarterly_panel(fin)
 
-# 4) Total-return series for one company (works for delisted firms too)
+# 4) Estimated total-return series where the necessary data are available
 p = prices[prices.code == "TRKCM.E"][["date", "close"]]
 daily, events = actions.adjust_firm(p, fin[fin.code == "TRKCM"], "TRKCM")
 monthly = actions.monthly(daily)
@@ -191,6 +191,7 @@ The original study also validated the rebuilt return series of surviving compani
 
 **Known limitations** (contributions welcome):
 
+- **Historical coverage is not guaranteed.** Retaining historically observed shares can reduce survivorship bias, but missing files, missing quotes or filings, incomplete ticker histories and absent delisting proceeds can still bias results. Audit the universe and last holding-period outcomes for your sample, including suspensions and delistings. Parser checks on sampled files do not validate the full archive.
 - **Banks and insurers** use different statement templates; most items stay empty for them.
 - **Rights vs bonus issues.** Prices alone can confuse a small rights issue with a bonus issue.
   In version 0.3.0 or later, pass a verified ex-date and TL subscription price per new share.

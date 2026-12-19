@@ -2,19 +2,19 @@
 
 🤝 **Yeni katkıcılara açık:** [başlangıç görevleri (good first issue)](https://github.com/onuryuksel17/bistpanel/labels/good%20first%20issue)
 
-**Kamuya açık kaynaklardan oluşturulmuş, hayatta kalma yanlılığı (survivorship-bias) içermeyen Borsa İstanbul şirket paneli.**
+**Kamuya açık kaynaklardan tarihsel Borsa İstanbul pay paneli oluşturmaya yarayan araçlar.**
 
-Türkiye hisse senedi piyasalarına ait veri setlerinin çoğu yalnızca **bugün** borsada işlem gören şirketleri içerir. Kottan çıkarılan, birleşen veya iflas eden şirketler eksik olduğu için geriye dönük testler (backtest) gerçekte olduğundan daha iyi görünür. `bistpanel`, iki temel kamuya açık kaynaktan tüm geçmişi yeniden inşa eder:
+Yalnızca bugün işlem gören payları kullanmak, geçmiş getirileri yanlı gösterebilir. `bistpanel` tarihsel kayıtları okur; panelinize kodu değişen veya kottan çıkan payları da ekleyebilirsiniz. Kapsam, sağladığınız veya indirdiğiniz dosyalarla sınırlıdır:
 
 | Kaynak | `bistpanel` size ne sağlar? |
 |---|---|
-| **Borsa İstanbul günlük bültenleri** (2008 →) | Kottan çıkarılmış olanlar dahil işlem gören her pay için ham günlük OHLC (açılış, en yüksek, en düşük, kapanış), ağırlıklı ortalama fiyat (VWAP), işlem hacmi (TL) ve işlem miktarı |
-| **KAP finansal tabloları** (2009 →) | Bildirimde bulunan her şirket için bilanço, gelir tablosu ve nakit akış tablosu kalemleri: eski `.xls`, güncel HTML ve PDF/taranmış bildirimler |
+| **Borsa İstanbul günlük bültenleri** (2008 →) | Kullanılan bültenlerdeki pay kayıtları için ham günlük OHLC (açılış, en yüksek, en düşük, kapanış), ağırlıklı ortalama fiyat (VWAP), işlem hacmi (TL) ve işlem miktarı |
+| **KAP finansal tabloları** (2009 →) | Bilanço, gelir tablosu ve nakit akış tablosunun desteklenen kalemleri: eski `.xls`, güncel HTML ve PDF/taranmış bildirimler |
 
 Ayrıştırılan (parse edilen) verilerin üzerine şunları inşa eder:
 
 - **Çeyreklik panel:** Son 12 aylık akışları ve gerçek veya tahmini yayın tarihlerini içerir. Geçmiş tarihli sorgularda paneli oluşturmadan önce doğrulanmış yayın saatleriyle `filings_as_of` kullanın.
-- **Toplam getiri serileri:** Kottan çıkarılmış olanlar dahil tüm şirketler için hesaplanır. Bedelsiz sermaye artırımları, bedelli sermaye artırımları ve temettüler, ödenmiş sermaye ve nakit akış tablolarından türetilir.
+- **Tahmini toplam getiri serileri:** Gerekli girdiler varsa kottan çıkan paylar için de hesaplanabilir. Mümkünse sermaye olaylarının bağımsız biçimde doğrulanmış koşullarını kullanın.
 
 > English: For the English documentation, see [README.md](README.md).
 
@@ -47,7 +47,7 @@ fin = pd.concat([items.from_legacy(legacy_lines), items.from_html(html_lines)])
 # 3) TTM rakamları ve yayınlanma tarihlerini içeren çeyreklik panel
 q = panel.quarterly_panel(fin)
 
-# 4) Tek bir şirket için toplam getiri serisi (kottan çıkarılmış şirketler için de çalışır)
+# 4) Gerekli veriler bulunan tek bir pay için tahmini toplam getiri serisi
 p = prices[prices.code == "TRKCM.E"][["date", "close"]]
 daily, events = actions.adjust_firm(p, fin[fin.code == "TRKCM"], "TRKCM")
 monthly = actions.monthly(daily)
@@ -130,6 +130,7 @@ Orijinal çalışma ayrıca hayatta kalan şirketlerin yeniden oluşturulan geti
 
 **Bilinen kısıtlamalar** (katkılar memnuniyetle karşılanır):
 
+- **Tarihsel kapsam garanti edilmez.** Geçmişte gözlenen payları korumak hayatta kalma yanlılığını azaltabilir; ancak eksik dosyalar, fiyatlar, bildirimler, kod geçmişleri ve kottan çıkış ödemeleri sonuçları yanlı kılabilir. Araştırma örnekleminizin pay evrenini ve son elde tutma dönemi getirilerini, işlem durdurmaları ve kottan çıkışlar dahil, ayrıca denetleyin. Örnek dosyaların kontrolü bütün arşivi doğrulamaz.
 - **Bankalar ve sigorta şirketleri** farklı finansal tablo şablonları kullanır; bu şirketler için çoğu kalem boş kalır.
 - **Bedelli ve bedelsiz sermaye artırımları** yalnızca fiyattan tahmin edildiğinde karışabilir.
   0.3.0 sürümünde örneğin `actions.adjust_firm(p, fin, events={(2019, 1): actions.CapitalEvent("2019-02-12", "rights", 1.0)})`
