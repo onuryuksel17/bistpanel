@@ -112,6 +112,13 @@ def test_as_of_is_inclusive_does_not_use_future_rows_or_publish_partial_month():
     assert finished.loc[202402, "n_days"] == 2
 
 
+def test_as_of_on_last_weekday_before_a_weekend_month_end_keeps_the_month():
+    # 29 March 2024 is a Friday; 30-31 March are a weekend.
+    d = _daily(["2024-02-29", "2024-03-27", "2024-03-29"], [100.0, 105.0, 110.0])
+    assert actions.monthly(d, as_of="2024-03-29").set_index("ym").loc[202403, "ret"] == pytest.approx(0.10)
+    assert pd.isna(actions.monthly(d, as_of="2024-03-28").set_index("ym").loc[202403, "ret"])
+
+
 def test_monthly_orders_actual_days_and_rejects_duplicate_or_missing_dates():
     d = _daily(["2023-12-29", "2024-01-03", "2024-01-31"], [100.0, 110.0, 121.0])
     pd.testing.assert_frame_equal(actions.monthly(d), actions.monthly(d.iloc[::-1]))

@@ -14,6 +14,8 @@
 
 ### Fixed
 
+- A rights ex-date can come a quarter before the balance sheet that shows the new capital, because subscription and registration take weeks. Verified `CapitalEvent` dates in that earlier quarter are now accepted (they were rejected as outside the window), and the default unverified-increase window starts one quarter earlier for every increase, not only above a 1.3 ratio. Before, the raw ex-date drop could stay in the returns as a loss.
+- `actions.monthly(as_of=...)` keeps the month's total when the cutoff is the month's last weekday, such as a Friday before a weekend month end. A cutoff followed by a weekday exchange holiday still withholds it.
 - `actions.monthly` reports missing monthly return and squared-log-return sum when there are no valid daily returns (`n_days=0`). An observed flat month still reports zero; unobserved calendar months are not added.
 
 ### Return quality

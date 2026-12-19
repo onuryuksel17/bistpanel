@@ -75,7 +75,11 @@ def _confirmed_events(px, it, events):
         index = px.index[px.date == day]
         if len(index) != 1 or index[0] == 0 or index[0] in reserved:
             raise ValueError(f"expected a unique trading day with a prior close for {period}")
-        if not it.qe.iloc[j - 1] < day <= it.qe.iloc[j] + pd.Timedelta(days=75):
+        # A rights ex-date can precede the quarter end before registration: the
+        # subscription period and trade-registry entry can move the capital into
+        # the next balance sheet. Accept one extra quarter before the prior one.
+        earliest = it.qe.iloc[j - 1] - pd.offsets.QuarterEnd(1)
+        if not earliest < day <= it.qe.iloc[j] + pd.Timedelta(days=75):
             raise ValueError(f"event outside the capital change window for {period}")
         confirmed[j] = (index[0], event)
         reserved.add(index[0])
@@ -265,8 +269,11 @@ def adjust_firm(
     ``prices``: columns ``date``, ``close`` (raw, one company, any order).
     ``items``: columns ``year``, ``quarter``, ``paid_in_capital``, ``ytd_dividends_paid`` for the same company.
     ``events``: verified single increases keyed by (year, quarter) of the capital change.
+    The ex-date must fall after the quarter end two reports earlier and no later than 75
+    days after the current quarter end (a rights ex-date can precede registration).
     ``unverified_increases="missing"`` (default): an increase without verified
-    terms invalidates returns within its candidate window and across any
+    terms invalidates returns within its candidate window (the same bounds as
+    verified ex-dates) and across any
     price gap that spans the window. Affected months and the cumulative
     adjusted close are not calculated across the unknown return.
     ``unverified_reductions`` follows that mode when unset; it can override
@@ -363,9 +370,9 @@ def adjust_firm(
             increase_unknown = R > 1 and unverified_increases == "missing"
             reduction_unknown = R <= 0.99 and reduction_policy == "missing"
             if increase_unknown or reduction_unknown:
-                # Use the same lower-bound extension as the large-increase
-                # heuristic, without using prices to select the actual event day.
-                start = lo - pd.offsets.QuarterEnd(1) if R > 1.3 else lo
+                # An increase can be registered a quarter after its rights ex-date,
+                # so its window starts one quarter earlier. Prices never select the day.
+                start = lo - pd.offsets.QuarterEnd(1) if R > 1 else lo
                 in_window = px.date.gt(start) & px.date.le(hi)
                 touched = px.date.gt(start) & (px.date.le(hi) | previous_quote.lt(hi))
                 if increase_unknown:
@@ -517,8 +524,9 @@ def monthly(daily: pd.DataFrame, *, as_of: str | pd.Timestamp | None = None) -> 
     individually usable links, which does not guarantee a complete month.
 
     ``as_of`` is an optional inclusive, timezone-naive trading date. A cutoff
-    before its calendar month-end retains observed prices but withholds that
-    month's total. The filter does not undo upstream use of later information:
+    before the month's last weekday retains observed prices but withholds that
+    month's total; exchange holidays are not known here, so a cutoff on a last
+    session followed by a weekday holiday also withholds it. The filter does not undo upstream use of later information:
     generate the daily series from sources known by the intended cutoff.
     """
     d = daily.copy()
@@ -565,7 +573,9 @@ def monthly(daily: pd.DataFrame, *, as_of: str | pd.Timestamp | None = None) -> 
     usable_logs = logs.where(d["_usable"] & finite)
     g = d.groupby("ym")
     complete = g["_usable"].all()
-    if cutoff is not None and not cutoff.is_month_end:
+    # No weekday left in the month means the cutoff is at least the last possible
+    # session (for example a Friday 29 March). A weekday holiday still withholds it.
+    if cutoff is not None and cutoff < cutoff + pd.offsets.BMonthEnd(0):
         complete &= complete.index != cutoff.year * 100 + cutoff.month
     loss_month = (d["_usable"] & total_loss).groupby(d.ym).any()
     with np.errstate(over="ignore", invalid="ignore"):

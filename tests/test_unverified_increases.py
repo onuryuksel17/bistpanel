@@ -54,18 +54,19 @@ def test_cutoff_and_later_daily_returns_do_not_heal_adjusted_close():
     prices, balances = _inputs(dates, [2.0, 2.0, 1.8, 1.8, 1.98, 1.98])
     daily, event_log = actions.adjust_firm(prices, balances)
     d = daily.set_index("date")
-    # The previous quarter end is excluded, the current quarter end + 75 days is included.
-    assert d.loc["2018-12-31", "ret"] == pytest.approx(0)
+    # The window opens one quarter before the prior quarter end (rights ex-dates can precede
+    # registration) and includes the current quarter end + 75 days.
+    assert pd.isna(d.loc["2018-12-31", "ret"])
     assert pd.isna(d.loc["2019-06-14", "ret"])
     assert d.loc["2019-06-17", "ret"] == pytest.approx(0.1)
     assert d.loc["2019-06-18", "ret"] == pytest.approx(0)
     assert pd.isna(d.loc["2019-06-18", "adj_close"])
     assert d.loc["2019-06-18", "shares"] == pytest.approx(125.0)
-    assert "(2018-12-31, 2019-06-14]" in event_log[0][-1]
+    assert "(2018-09-30, 2019-06-14]" in event_log[0][-1]
 
 
 def test_price_gap_spanning_entire_window_masks_first_post_gap_link_only():
-    dates = ["2018-12-31", "2019-06-17", "2019-06-18"]
+    dates = ["2018-09-28", "2019-06-17", "2019-06-18"]
     prices, balances = _inputs(dates, [2.0, 1.8, 1.98])
     daily, event_log = actions.adjust_firm(prices, balances)
     assert pd.isna(daily.ret.iloc[1]) and daily.ret.iloc[2] == pytest.approx(0.1)
@@ -74,7 +75,7 @@ def test_price_gap_spanning_entire_window_masks_first_post_gap_link_only():
     assert "1 observed price row(s)" in event_log[0][-1]
 
 
-def test_large_unverified_increase_extends_candidate_window_one_quarter_back():
+def test_any_unverified_increase_extends_candidate_window_one_quarter_back():
     dates = ["2018-09-28", "2018-10-01", "2018-11-01", "2019-02-12"]
     prices, balances = _inputs(dates, [10.0, 10.0, 5.0, 5.0], (100.0, 200.0))
     daily, event_log = actions.adjust_firm(prices, balances)
@@ -111,3 +112,36 @@ def test_reject_unknown_policy():
     prices, balances = _inputs()
     with pytest.raises(ValueError, match="unverified_increases"):
         actions.adjust_firm(prices, balances, unverified_increases="guess")
+
+
+def _rights_before_registration(capital=(100.0, 100.0, 125.0)):
+    """A 1-for-4 rights issue at 1 TL: ex-date in December, capital registered in Q1."""
+    days = pd.bdate_range("2023-09-01", "2024-01-31")
+    closes = [10.0 if d < pd.Timestamp("2023-12-20") else 8.2 for d in days]
+    prices = pd.DataFrame({"date": days, "close": closes})
+    balances = pd.DataFrame({"year": [2023, 2023, 2024], "quarter": [3, 4, 1], "paid_in_capital": list(capital)})
+    return prices, balances
+
+
+def test_unverified_rights_ex_date_before_prior_quarter_end_is_not_a_loss():
+    prices, balances = _rights_before_registration()
+    daily, _ = actions.adjust_firm(prices, balances)
+    ex_day = daily.set_index("date").loc["2023-12-20"]
+    assert pd.isna(ex_day.ret)  # the -18% raw drop must not survive as a return
+    assert pd.isna(actions.monthly(daily).set_index("ym").loc[202312, "ret"])
+
+
+def test_verified_rights_ex_date_before_prior_quarter_end_is_accepted():
+    prices, balances = _rights_before_registration()
+    terms = {(2024, 1): actions.CapitalEvent("2023-12-20", "rights", 1.0)}
+    daily, _ = actions.adjust_firm(prices, balances, events=terms)
+    # (8.2 * 1.25 - 0.25 * 1) / 10 - 1 = 0
+    assert daily.set_index("date").loc["2023-12-20", "ret"] == pytest.approx(0.0, abs=1e-12)
+    assert daily.ret.dropna().abs().max() == pytest.approx(0.0, abs=1e-12)
+
+
+def test_verified_ex_date_two_quarters_early_is_rejected():
+    prices, balances = _rights_before_registration()
+    terms = {(2024, 1): actions.CapitalEvent("2023-09-29", "rights", 1.0)}
+    with pytest.raises(ValueError, match="outside the capital change window"):
+        actions.adjust_firm(prices, balances, events=terms)
