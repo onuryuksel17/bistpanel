@@ -47,9 +47,11 @@ fin = pd.concat([items.from_legacy(legacy_lines), items.from_html(html_lines)])
 # 3) TTM rakamları ve yayınlanma tarihlerini içeren çeyreklik panel
 q = panel.quarterly_panel(fin)
 
-# 4) Gerekli veriler bulunan tek bir pay için tahmini toplam getiri serisi
+# 4) Toplam getiri serisi. Pozitif temettü nakdi varsa doğrulanmış hak kullanım tarihleri gerekir, yoksa hata verir.
 p = prices[prices.code == "TRKCM.E"][["date", "close"]]
-daily, events = actions.adjust_firm(p, fin[fin.code == "TRKCM"], "TRKCM")
+divs = [actions.DividendEvent("2019-05-30", 0.25, "KAP bildirim no")]  # doğruladığınız takvim (örnek değerler)
+daily, events = actions.adjust_firm(p, fin[fin.code == "TRKCM"], "TRKCM", dividends=divs)
+# ya da eski tahmin için unverified_dividends="infer" (uyarı verir; doğrulama değildir)
 monthly = actions.monthly(daily)
 ```
 
