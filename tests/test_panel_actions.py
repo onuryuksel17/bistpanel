@@ -76,7 +76,9 @@ def test_bonus_issue_is_neutral():
     path = [10.0] * 30 + [5.0] * 60
     it = pd.DataFrame({"year": [2018, 2019], "quarter": [4, 1], "paid_in_capital": [100.0, 200.0],
                        "ytd_dividends_paid": [np.nan, np.nan]})
-    d, log = actions.adjust_firm(_prices(path), it, "ABCDE")
+    # Explicitly exercise the legacy inference path; this is not verified.
+    with pytest.warns(UserWarning, match="Unverified capital increases"):
+        d, log = actions.adjust_firm(_prices(path), it, "ABCDE", unverified_increases="infer")
     ev = d[d.event != ""]
     assert len(ev) == 1 and ev.event.iloc[0].startswith("bonus")
     assert ev.ret.iloc[0] == pytest.approx(0.0)
@@ -91,7 +93,8 @@ def test_rights_issue_far_from_nominal():
     path = [1.2] * 30 + [1.1] * 60
     it = pd.DataFrame({"year": [2018, 2019], "quarter": [4, 1], "paid_in_capital": [100.0, 200.0],
                        "ytd_dividends_paid": [np.nan, np.nan]})
-    d, _ = actions.adjust_firm(_prices(path), it)
+    with pytest.warns(UserWarning, match="Unverified capital increases"):
+        d, _ = actions.adjust_firm(_prices(path), it, unverified_increases="infer")
     ev = d[d.event != ""]
     assert len(ev) == 1 and ev.event.iloc[0].startswith("rights")
     assert ev.ret.iloc[0] == pytest.approx(0.0, abs=1e-12)
@@ -104,7 +107,8 @@ def test_small_rights_issue_is_not_mistaken_for_bonus():
     path = [2.0] * 30 + [1.8] * 60
     it = pd.DataFrame({"year": [2018, 2019], "quarter": [4, 1], "paid_in_capital": [100.0, 125.0],
                        "ytd_dividends_paid": [np.nan, np.nan]})
-    d, _ = actions.adjust_firm(_prices(path), it)
+    with pytest.warns(UserWarning, match="Unverified capital increases"):
+        d, _ = actions.adjust_firm(_prices(path), it, unverified_increases="infer")
     ev = d[d.event != ""]
     assert ev.ret.iloc[0] == pytest.approx(0.0, abs=1e-12)
 

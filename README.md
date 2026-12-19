@@ -193,13 +193,8 @@ The original study also validated the rebuilt return series of surviving compani
 
 - **Historical coverage is not guaranteed.** Retaining historically observed shares can reduce survivorship bias, but missing files, missing quotes or filings, incomplete ticker histories and absent delisting proceeds can still bias results. Audit the universe and last holding-period outcomes for your sample, including suspensions and delistings. Parser checks on sampled files do not validate the full archive.
 - **Banks and insurers** use different statement templates; most items stay empty for them.
-- **Rights vs bonus issues.** Prices alone can confuse a small rights issue with a bonus issue.
-  In version 0.3.0 or later, pass a verified ex-date and TL subscription price per new share.
-  For example, `actions.adjust_firm(p, fin, events={(2019, 1): actions.CapitalEvent("2019-02-12", "rights", 1.0)})`.
-  This synthetic example assumes one fully subscribed increase in the specified reporting quarter.
-  Use `"bonus"` with a zero price for free shares. Mixed events and same-day dividends require separate checks.
-  Unspecified periods continue to use price inference.
-- **Dividends** are inferred from the cash-flow statement, quarter by quarter, not from ex-dates.
+- **Cash events and missing returns.** Supply verified dates and per-share terms for capital and cash events. Detected unverified capital changes can leave returns missing; legacy inference is explicit and not verification. A date-less quarterly dividend estimate is not a verified ex-date. See [verified cash events](docs/verified-cash-actions.md) and [unverified capital changes](docs/UNVERIFIED_INCREASES.md).
+- **Monthly coverage.** The first month, a resumed month after a missing calendar month, and a month with a broken return chain do not report a complete return. See [monthly coverage and cutoffs](docs/monthly-return-coverage.md).
 - **PDF parsing** is heuristic; always check that assets equal liabilities plus equity.
 - **Recent bulletin sample.** Across eight trading days in 2023–2026, all 4,576 `.E` rows matched
   the source CSV for open, high, low, close, VWAP, turnover and volume. This checks the column
