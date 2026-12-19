@@ -49,7 +49,7 @@ q = panel.quarterly_panel(fin)
 
 # 4) Toplam getiri serisi. Pozitif temettü nakdi varsa doğrulanmış hak kullanım tarihleri gerekir, yoksa hata verir.
 p = prices[prices.code == "TRKCM.E"][["date", "close"]]
-divs = [actions.DividendEvent("2019-05-30", 0.25, "KAP bildirim no")]  # doğruladığınız takvim (örnek değerler)
+divs = [actions.DividendEvent("2012-05-30", 0.25, "KAP bildirim no")]  # doğruladığınız takvim (örnek değerler)
 daily, events = actions.adjust_firm(p, fin[fin.code == "TRKCM"], "TRKCM", dividends=divs)
 # ya da eski tahmin için unverified_dividends="infer" (uyarı verir; doğrulama değildir)
 monthly = actions.monthly(daily)

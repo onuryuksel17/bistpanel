@@ -117,6 +117,10 @@ def test_as_of_on_last_weekday_before_a_weekend_month_end_keeps_the_month():
     d = _daily(["2024-02-29", "2024-03-27", "2024-03-29"], [100.0, 105.0, 110.0])
     assert actions.monthly(d, as_of="2024-03-29").set_index("ym").loc[202403, "ret"] == pytest.approx(0.10)
     assert pd.isna(actions.monthly(d, as_of="2024-03-28").set_index("ym").loc[202403, "ret"])
+    for weekend_cutoff in ("2024-03-30", "2024-03-31"):
+        assert actions.monthly(d, as_of=weekend_cutoff).set_index("ym").loc[202403, "ret"] == pytest.approx(0.10)
+    leap = _daily(["2020-01-31", "2020-02-28"], [100.0, 90.0])  # 29 February 2020 is a Saturday
+    assert actions.monthly(leap, as_of="2020-02-29").set_index("ym").loc[202002, "ret"] == pytest.approx(-0.10)
 
 
 def test_monthly_orders_actual_days_and_rejects_duplicate_or_missing_dates():

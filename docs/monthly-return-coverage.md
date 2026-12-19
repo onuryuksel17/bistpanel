@@ -46,9 +46,10 @@ adjacent rows can reintroduce the very gap this guard detects.
 
 `actions.monthly(daily, as_of="2024-06-30")` uses only observations on or before
 the specified timezone-naive exchange date. For a cutoff before the last
-**calendar** day of its month, month-to-date observations remain available but
-`ret` and `logret_sq_sum` stay missing for that calendar month. This conservative
-rule does not guess the last trading day. With no cutoff, the caller is
+**weekday** of its month, month-to-date observations remain available but
+`ret` and `logret_sq_sum` stay missing for that calendar month. A cutoff on the
+last weekday or on a later weekend day keeps the month. Exchange holidays are
+not known here, so a last session followed by a weekday holiday still withholds it. With no cutoff, the caller is
 responsible for supplying a finished observation window if a complete final
 calendar month is needed.
 

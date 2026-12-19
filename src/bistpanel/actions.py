@@ -77,12 +77,18 @@ def _confirmed_events(px, it, events):
             raise ValueError(f"expected a unique trading day with a prior close for {period}")
         # A rights ex-date can precede the quarter end before registration: the
         # subscription period and trade-registry entry can move the capital into
-        # the next balance sheet. Accept one extra quarter before the prior one.
-        earliest = it.qe.iloc[j - 1] - pd.offsets.QuarterEnd(1)
+        # the next balance sheet. Bonus shares follow registration, so only rights
+        # get one extra quarter before the previous report's quarter end.
+        earliest = it.qe.iloc[j - 1]
+        if event.kind == "rights":
+            earliest -= pd.offsets.QuarterEnd(1)
         if not earliest < day <= it.qe.iloc[j] + pd.Timedelta(days=75):
             raise ValueError(f"event outside the capital change window for {period}")
         confirmed[j] = (index[0], event)
         reserved.add(index[0])
+    days = [confirmed[j][0] for j in sorted(confirmed)]
+    if days != sorted(days):
+        raise ValueError("verified capital events must follow the order of their reporting quarters")
     return confirmed, reserved
 
 
@@ -269,8 +275,9 @@ def adjust_firm(
     ``prices``: columns ``date``, ``close`` (raw, one company, any order).
     ``items``: columns ``year``, ``quarter``, ``paid_in_capital``, ``ytd_dividends_paid`` for the same company.
     ``events``: verified single increases keyed by (year, quarter) of the capital change.
-    The ex-date must fall after the quarter end two reports earlier and no later than 75
-    days after the current quarter end (a rights ex-date can precede registration).
+    The ex-date must fall after the previous report's quarter end (one quarter earlier
+    for rights, whose ex-date can precede registration) and no later than 75 days after
+    the current quarter end. Events must follow the order of their reporting quarters.
     ``unverified_increases="missing"`` (default): an increase without verified
     terms invalidates returns within its candidate window (the same bounds as
     verified ex-dates) and across any
@@ -444,16 +451,11 @@ def adjust_firm(
             if not change_days or change_days[-1][1] != it.paid_in_capital.iloc[j]:
                 change_days.append((px.at[i, "date"], it.paid_in_capital.iloc[j]))
             log.append((label, str(px.at[i, "date"].date()), round(R, 4), round(g, 4), px.at[i, "event"]))
-        s = pd.Series(np.nan, index=px.date)
-        s.iloc[0] = it.paid_in_capital.iloc[0]
+        # Apply changes in reporting order: a later quarter's capital wins from its
+        # own effective day, even when that day precedes an earlier placeholder.
+        shares = np.full(len(px), float(it.paid_in_capital.iloc[0]))
         for d, v in change_days:
-            if d in s.index:
-                s.loc[d] = v
-            else:
-                nxt = s.index[s.index > d]
-                if len(nxt):
-                    s.loc[nxt[0]] = v
-        shares = s.ffill().to_numpy(dtype=float, copy=True)
+            shares[px.date.searchsorted(d):] = v
         # A cash-flow statement follows payment, not necessarily the ex-date. Never
         # allocate it again with a verified schedule or final cash settlement.
         if dividends is None and ending is None and unverified_dividends == "infer":
@@ -575,7 +577,7 @@ def monthly(daily: pd.DataFrame, *, as_of: str | pd.Timestamp | None = None) -> 
     complete = g["_usable"].all()
     # No weekday left in the month means the cutoff is at least the last possible
     # session (for example a Friday 29 March). A weekday holiday still withholds it.
-    if cutoff is not None and cutoff < cutoff + pd.offsets.BMonthEnd(0):
+    if cutoff is not None and cutoff < pd.offsets.BMonthEnd().rollback(cutoff + pd.offsets.MonthEnd(0)):
         complete &= complete.index != cutoff.year * 100 + cutoff.month
     loss_month = (d["_usable"] & total_loss).groupby(d.ym).any()
     with np.errstate(over="ignore", invalid="ignore"):

@@ -145,3 +145,32 @@ def test_verified_ex_date_two_quarters_early_is_rejected():
     terms = {(2024, 1): actions.CapitalEvent("2023-09-29", "rights", 1.0)}
     with pytest.raises(ValueError, match="outside the capital change window"):
         actions.adjust_firm(prices, balances, events=terms)
+
+
+def test_verified_bonus_keeps_the_narrow_window():
+    prices, balances = _rights_before_registration()
+    terms = {(2024, 1): actions.CapitalEvent("2023-12-20", "bonus", 0.0)}
+    with pytest.raises(ValueError, match="outside the capital change window"):
+        actions.adjust_firm(prices, balances, events=terms)
+
+
+def test_later_verified_event_sets_shares_after_an_earlier_placeholder():
+    # Q4 shows an unverified increase (110); the Q1 rights issue (137.5) has a verified December ex-date.
+    days = pd.bdate_range("2023-09-01", "2024-04-30")
+    prices = pd.DataFrame({"date": days, "close": 10.0})
+    balances = pd.DataFrame({"year": [2023, 2023, 2024], "quarter": [3, 4, 1], "paid_in_capital": [100.0, 110.0, 137.5]})
+    terms = {(2024, 1): actions.CapitalEvent("2023-12-20", "rights", 1.0)}
+    daily, _ = actions.adjust_firm(prices, balances, events=terms)
+    assert daily.set_index("date").loc["2024-04-30", "shares"] == pytest.approx(137.5)
+
+
+def test_verified_events_out_of_quarter_order_are_rejected():
+    days = pd.bdate_range("2023-09-01", "2024-04-30")
+    prices = pd.DataFrame({"date": days, "close": 10.0})
+    balances = pd.DataFrame({"year": [2023, 2023, 2024], "quarter": [3, 4, 1], "paid_in_capital": [100.0, 110.0, 137.5]})
+    terms = {
+        (2023, 4): actions.CapitalEvent("2023-11-20", "rights", 1.0),
+        (2024, 1): actions.CapitalEvent("2023-10-16", "rights", 1.0),
+    }
+    with pytest.raises(ValueError, match="order of their reporting quarters"):
+        actions.adjust_firm(prices, balances, events=terms)
