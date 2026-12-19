@@ -12,9 +12,13 @@
 
 - `actions.monthly` reports missing monthly return and squared-log-return sum when there are no valid daily returns (`n_days=0`). An observed flat month still reports zero; unobserved calendar months are not added.
 
+### Return quality
+
+- Detected unverified increases and material reductions no longer use price-based classification by default. Incomplete calendar months do not report a full return. Explicit cash terms support an ordinary dividend on a verified capital event date, or a separately verified cash-only terminal settlement. See [cash events](docs/verified-cash-actions.md), [capital inputs](docs/UNVERIFIED_INCREASES.md) and [month coverage](docs/monthly-return-coverage.md).
+
 ### Known limitations
 
-- Prices and paid-in capital alone cannot identify every rights versus bonus event. A wrong inferred kind may change the return; use verified event terms when available. The new identity matching does not resolve corporate actions, mergers, delisting payouts or missing returns.
+- Prices and paid-in capital alone cannot identify every rights versus bonus event. A wrong inferred kind may change the return; use verified event terms when available. Identity matching alone does not resolve corporate actions, mergers or missing returns. Cash-only terminal settlement must be supplied explicitly; other delisting outcomes remain out of scope.
 
 ## [0.3.0](https://pypi.org/project/bistpanel/0.3.0/) — 2026-12-16
 

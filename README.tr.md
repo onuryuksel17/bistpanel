@@ -132,12 +132,8 @@ Orijinal çalışma ayrıca hayatta kalan şirketlerin yeniden oluşturulan geti
 
 - **Tarihsel kapsam garanti edilmez.** Geçmişte gözlenen payları korumak hayatta kalma yanlılığını azaltabilir; ancak eksik dosyalar, fiyatlar, bildirimler, kod geçmişleri ve kottan çıkış ödemeleri sonuçları yanlı kılabilir. Araştırma örnekleminizin pay evrenini ve son elde tutma dönemi getirilerini, işlem durdurmaları ve kottan çıkışlar dahil, ayrıca denetleyin. Örnek dosyaların kontrolü bütün arşivi doğrulamaz.
 - **Bankalar ve sigorta şirketleri** farklı finansal tablo şablonları kullanır; bu şirketler için çoğu kalem boş kalır.
-- **Bedelli ve bedelsiz sermaye artırımları** yalnızca fiyattan tahmin edildiğinde karışabilir.
-  0.3.0 sürümünde örneğin `actions.adjust_firm(p, fin, events={(2019, 1): actions.CapitalEvent("2019-02-12", "rights", 1.0)})`
-  ile sermaye artışının görüldüğü döneme hak kullanım tarihini ve yeni pay başına TL fiyatını verebilirsiniz.
-  Örnek temsilidir ve rüçhan haklarının tamamının kullanıldığını varsayar. Bedelsiz için `"bonus"` ve sıfır fiyat kullanın.
-  Aynı dönemde birden çok artış veya aynı gün temettü varsa ayrıca kontrol edin. Diğer dönemlerde tahmin yöntemi korunur.
-- **Temettüler**, temettü hak ediş tarihlerinden (ex-date) değil, çeyrek bazında nakit akış tablosundan çıkarılır.
+- **Nakit olayları ve eksik getiriler.** Sermaye ve nakit olayları için doğrulanmış tarih ve pay başı koşulları kullanın. Teyitsiz saptanan sermaye değişiklikleri getiriyi eksik bırakabilir; eski fiyat tahmini doğrulama değildir. Çeyrek nakit akışı, temettü hak kullanım tarihini tek başına kanıtlamaz. [Nakit olayları](docs/verified-cash-actions.md) ve [teyitsiz sermaye değişiklikleri](docs/UNVERIFIED_INCREASES.md).
+- **Aylık kapsam.** İlk ay, arada işlem kaydı olmayan aydan sonraki ilk ay ve getiri zinciri kopan ay için tam aylık getiri bildirilmez. [Aylık kapsam ve tarih sınırı](docs/monthly-return-coverage.md).
 - **PDF ayrıştırma** sezgisel (heuristic) yöntemlerle çalışır; varlıkların her zaman yükümlülükler ile özkaynakların toplamına eşit olup olmadığını mutlaka kontrol edin.
 - **Güncel bülten örneklemi.** 2023–2026 arasındaki sekiz işlem gününde 4.576 `.E` satırı incelendi.
   Açılış, en yüksek, en düşük, kapanış, ağırlıklı ortalama fiyat, işlem hacmi ve adedi kaynak CSV ile eşleşti.

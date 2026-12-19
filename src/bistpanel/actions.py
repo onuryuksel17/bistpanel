@@ -1,7 +1,8 @@
 """Total-return series from raw bulletin prices plus KAP paid-in capital and dividends.
 
 Bulletin prices are raw. For delisted companies there is usually no adjusted price series anywhere,
-so corporate actions are inferred:
+so event terms matter. Unverified increases and material reductions produce missing results by default.
+The old price heuristic is available by explicit opt-in only:
 
 * **Capital changes.** Let ``R = paid_in_capital_q / paid_in_capital_(q-1)``. If ``|R - 1| > 1%``,
   the event day is searched for between the previous quarter end and 75 days after the current
@@ -23,18 +24,26 @@ so corporate actions are inferred:
 
 The method was validated on surviving companies (ASELS, THYAO, BIMAS, DOAS, TUPRS) against
 vendor-adjusted series: the median monthly return difference is 0 and the market-cap ratio is 1.000.
-Every inferred event is logged, so check the log for your firms.
+Every inferred event is logged, so check the log for your firms. Callers can also supply
+a verified dividend schedule and a separately verified terminal cash settlement; a price
+gap alone never creates a terminal return.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+import warnings
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date as calendar_date
+from numbers import Real
 from typing import Literal
 
 import numpy as np
 import pandas as pd
 
 from .panel import quarter_end
+
+_UNVERIFIED_INCREASE = "unverified capital increase"
+_UNVERIFIED_REDUCTION = "unverified capital reduction"
 
 
 @dataclass(frozen=True)
@@ -72,49 +81,260 @@ def _confirmed_events(px, it, events):
     return confirmed, reserved
 
 
+@dataclass(frozen=True)
+class DividendEvent:
+    """Verified ex-date, gross TL per pre-event share, and a public evidence reference."""
+
+    date: str | calendar_date | pd.Timestamp
+    cash_per_prior_share: float
+    source: str
+
+
+@dataclass(frozen=True)
+class TerminalCashEvent:
+    """Verified single final cash settlement in TL per share held at the last close."""
+
+    date: str | calendar_date | pd.Timestamp
+    last_trade_date: str | calendar_date | pd.Timestamp
+    cash_per_share: float
+    source: str
+
+
+def _cash_day(value: str | calendar_date | pd.Timestamp, field: str) -> pd.Timestamp:
+    if isinstance(value, str):
+        try:
+            parsed = calendar_date.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError(f"{field} must use YYYY-MM-DD") from exc
+        if value != parsed.isoformat():
+            raise ValueError(f"{field} must use YYYY-MM-DD")
+        value = parsed
+    if not isinstance(value, calendar_date):
+        raise ValueError(f"{field} must be a calendar date")
+    day = pd.Timestamp(value)
+    if pd.isna(day) or day.tz is not None or day != day.normalize():
+        raise ValueError(f"{field} must be a timezone-naive calendar date")
+    return day
+
+
+def _cash_amount(value: float, field: str, *, allow_zero: bool = False) -> float:
+    minimum = "nonnegative" if allow_zero else "positive"
+    message = f"{field} must be a finite {minimum} numeric amount in TL"
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(message)
+    try:
+        amount = float(value)
+    except OverflowError as exc:
+        raise ValueError(message) from exc
+    if not np.isfinite(amount) or (amount < 0 if allow_zero else amount <= 0):
+        raise ValueError(message)
+    return amount
+
+
+def _cash_source(value: str) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value.splitlines()) != 1:
+        raise ValueError("cash event source must be a nonempty single-line reference")
+    return value.strip()
+
+
+def _reject_conflicting_values(table: pd.DataFrame, keys: list[str], field: str) -> None:
+    duplicates = table[table.duplicated(keys, keep=False)]
+    if duplicates.groupby(keys, dropna=False)[field].nunique(dropna=False).gt(1).any():
+        raise ValueError(f"conflicting {field} for the same {'/'.join(keys)}; resolve the source rows first")
+
+
+def _require_finite_close(px: pd.DataFrame, i: int) -> None:
+    if not np.isfinite(px.at[i, "close"]):
+        raise ValueError(f"cash event requires a finite positive raw close on {px.at[i, 'date']}")
+
+
+def _confirmed_dividends(
+    px: pd.DataFrame, dividends: Sequence[DividendEvent] | None,
+) -> dict[int, tuple[float, str]]:
+    confirmed = {}
+    if dividends is None:
+        return confirmed
+    if not isinstance(dividends, Sequence) or isinstance(dividends, (str, bytes)):
+        raise ValueError("dividends must be a sequence of DividendEvent records")
+    for event in dividends:
+        if not isinstance(event, DividendEvent):
+            raise ValueError("dividends must be a sequence of DividendEvent records")
+        day = _cash_day(event.date, "dividend ex-date")
+        amount = _cash_amount(event.cash_per_prior_share, "dividend cash per prior share")
+        source = _cash_source(event.source)
+        index = px.index[px.date == day]
+        if len(index) != 1 or index[0] == 0:
+            raise ValueError(f"dividend ex-date {day.date()} needs a raw close and a prior close")
+        i = index[0]
+        if i in confirmed:
+            raise ValueError(f"duplicate verified dividend date {day.date()}")
+        _require_finite_close(px, i - 1)
+        _require_finite_close(px, i)
+        confirmed[i] = (amount, source)
+    return confirmed
+
+
+def _confirmed_terminal_cash(
+    px: pd.DataFrame, event: TerminalCashEvent | None,
+) -> tuple[pd.Timestamp, float, str] | None:
+    if event is None:
+        return None
+    if not isinstance(event, TerminalCashEvent):
+        raise ValueError("terminal_cash must be a TerminalCashEvent")
+    day = _cash_day(event.date, "terminal cash date")
+    anchor = _cash_day(event.last_trade_date, "terminal last trade date")
+    amount = _cash_amount(event.cash_per_share, "terminal cash per share", allow_zero=True)
+    source = _cash_source(event.source)
+    if day <= anchor:
+        raise ValueError("terminal cash date must be after the last trade date")
+    if px.empty or px.date.iloc[-1] != anchor:
+        raise ValueError("terminal last trade date must match the final observed raw close")
+    _require_finite_close(px, len(px) - 1)
+    gross = amount / float(px.close.iloc[-1])
+    if not np.isfinite(gross):
+        raise ValueError("terminal cash return is not finite")
+    description = f"terminal cash confirmed TL/last share={amount!r} last_trade={anchor.date()} [{source}]"
+    return day, gross, description
+
+
+def _dividend_description(amount: float, source: str) -> str:
+    return f"dividend confirmed TL/prior share={amount!r} [{source}]"
+
+
+def _apply_verified_dividends(px, confirmed, dividends, label, log):
+    stacked = {i for i, _ in confirmed.values()}
+    for i, (amount, source) in sorted(dividends.items()):
+        if i in stacked:
+            continue  # The verified capital adjustment already includes this exact cash flow.
+        day = px.at[i, "date"].date()
+        if px.at[i, "event"]:
+            raise ValueError(f"verified dividend on {day} overlaps an inferred capital action; supply its verified CapitalEvent")
+        previous = float(px.at[i - 1, "close"])
+        total_return = (float(px.at[i, "close"]) + amount) / previous - 1
+        if not np.isfinite(total_return):
+            raise ValueError("verified dividend return is not finite")
+        px.at[i, "ret"] = total_return
+        px.at[i, "event"] = _dividend_description(amount, source)
+        log.append((label, str(day), round(amount / previous, 4), round(px.at[i, "ratio"], 4), px.at[i, "event"]))
+
+
 def adjust_firm(
     prices: pd.DataFrame, items: pd.DataFrame, label: str = "", *,
+    unverified_increases: Literal["missing", "infer"] = "missing",
+    unverified_reductions: Literal["missing", "infer"] | None = None,
     events: Mapping[tuple[int, int], CapitalEvent] | None = None,
+    dividends: Sequence[DividendEvent] | None = None,
+    terminal_cash: TerminalCashEvent | None = None,
 ) -> tuple[pd.DataFrame, list[tuple]]:
     """Adjusted daily returns for one company.
 
     ``prices``: columns ``date``, ``close`` (raw, one company, any order).
     ``items``: columns ``year``, ``quarter``, ``paid_in_capital``, ``ytd_dividends_paid`` for the same company.
     ``events``: verified single increases keyed by (year, quarter) of the capital change.
-    For other periods the original inference is retained.
+    ``unverified_increases="missing"`` (default): an increase without verified
+    terms invalidates returns within its candidate window and across any
+    price gap that spans the window. Affected months and the cumulative
+    adjusted close are not calculated across the unknown return.
+    ``unverified_reductions`` follows that mode when unset; it can override
+    it for reductions of at least 1%. Verified reductions are not accepted
+    by the current ``events`` API. Use ``"infer"`` for the old heuristic,
+    not a verified return.
 
     Returns ``(daily, events)``. ``daily`` has: ``date, close, ratio, ret, event, shares, mcap, logret,
     adj_close``. ``events`` is a list of ``(label, date, factor, raw_ratio, description)``.
+
+    ``dividends``: complete verified ex-date schedule for these prices. Omit it to retain the
+    cash-flow heuristic; an empty sequence explicitly disables dividend inference.
+    Same-day verified capital and cash are expressed per pre-event share, then combined once.
+    ``terminal_cash``: optional verified all-cash final settlement dated after the last close.
+    It adds one cash-only row (no raw close, ratio, shares, or market cap) and disables
+    quarterly dividend inference as well; supply any ordinary dividends explicitly.
     """
-    px = prices[["date", "close"]].sort_values("date").drop_duplicates("date")
+    if unverified_increases not in ("missing", "infer"):
+        raise ValueError("unverified_increases must be 'missing' or 'infer'")
+    reduction_policy = unverified_increases if unverified_reductions is None else unverified_reductions
+    if reduction_policy not in ("missing", "infer"):
+        raise ValueError("unverified_reductions must be 'missing' or 'infer'")
+    quotes = prices[["date", "close"]]
+    if events or dividends is not None or terminal_cash is not None:
+        _reject_conflicting_values(quotes, ["date"], "close")
+    px = quotes.sort_values("date").drop_duplicates("date")
     px = px[px.close > 0].reset_index(drop=True)
     px["ratio"] = px.close / px.close.shift(1)
     px["ret"] = px.ratio - 1
     px["event"] = ""
     it = items.dropna(subset=["paid_in_capital"]).sort_values(["year", "quarter"])
+    if events:
+        _reject_conflicting_values(it, ["year", "quarter"], "paid_in_capital")
     it = it.drop_duplicates(["year", "quarter"], keep="last").reset_index(drop=True)
     it["qe"] = [quarter_end(y, q) for y, q in zip(it.year, it.quarter)]
     shares = np.full(len(px), np.nan)
     confirmed, used = _confirmed_events(px, it, events or {})
+    dividend_days = _confirmed_dividends(px, dividends)
+    ending = _confirmed_terminal_cash(px, terminal_cash)
     log: list[tuple] = []
+    unresolved_increases = pd.Series(False, index=px.index)
+    unresolved_reductions = unresolved_increases.copy()
+    unknown_shares = unresolved_increases.copy()
+    previous_quote = px.date.shift()
+    warned_about_inference: set[str] = set()
     if len(it) and len(px):
         change_days: list[tuple] = []
         for j in range(1, len(it)):
             R = it.paid_in_capital.iloc[j] / it.paid_in_capital.iloc[j - 1]
             if j in confirmed:
                 i, event = confirmed[j]
-                adjusted = px.at[i, "close"] * R - (R - 1) * event.price
-                if not np.isfinite(adjusted) or adjusted <= 0:
-                    raise ValueError("check the subscription price and capital ratio")
-                px.at[i, "ret"] = adjusted / px.at[i - 1, "close"] - 1
+                adjusted = float(px.at[i, "close"]) * float(R) - (float(R) - 1) * event.price
+                dividend = dividend_days.get(i)
+                if dividend is not None:
+                    adjusted += dividend[0]
+                previous = px.at[i - 1, "close"]
+                total_return = adjusted / float(previous) - 1
+                if not np.isfinite(previous) or not np.isfinite(total_return) or adjusted <= 0:
+                    raise ValueError("check the subscription price, capital ratio, and any same-day dividend")
+                px.at[i, "ret"] = total_return
                 px.at[i, "event"] = f"{event.kind} R={R:.3f} confirmed price={event.price:g}"
+                if dividend is not None:
+                    px.at[i, "event"] += f"; {_dividend_description(*dividend)}"
                 change_days.append((px.at[i, "date"], it.paid_in_capital.iloc[j]))
                 log.append((label, str(px.at[i, "date"].date()), round(R, 4), round(px.at[i, "ratio"], 4), px.at[i, "event"]))
                 continue
-            if not np.isfinite(R) or abs(R - 1) < 0.01:
+            if not np.isfinite(R):
                 continue
             lo = it.qe.iloc[j - 1]
             hi = it.qe.iloc[j] + pd.Timedelta(days=75)
+            increase_unknown = R > 1 and unverified_increases == "missing"
+            reduction_unknown = R <= 0.99 and reduction_policy == "missing"
+            if increase_unknown or reduction_unknown:
+                # Use the same lower-bound extension as the large-increase
+                # heuristic, without using prices to select the actual event day.
+                start = lo - pd.offsets.QuarterEnd(1) if R > 1.3 else lo
+                in_window = px.date.gt(start) & px.date.le(hi)
+                touched = px.date.gt(start) & (px.date.le(hi) | previous_quote.lt(hi))
+                if increase_unknown:
+                    unresolved_increases |= touched
+                    event_kind = _UNVERIFIED_INCREASE
+                    resolution = "supply verified terms"
+                else:
+                    unresolved_reductions |= touched
+                    event_kind = _UNVERIFIED_REDUCTION
+                    resolution = "needs independent evidence; verified reductions are not supported"
+                unknown_shares |= in_window
+                change_days.append((it.qe.iloc[j], it.paid_in_capital.iloc[j]))
+                note = (f"{event_kind}: candidate dates ({start.date()}, {hi.date()}]; "
+                        f"{int(touched.sum())} observed price row(s) affected; {resolution}")
+                log.append((label, str(it.qe.iloc[j].date()), round(R, 4), np.nan, note))
+                continue
+            if abs(R - 1) < 0.01:
+                continue
+            direction = "increases" if R > 1 else "reductions"
+            if direction not in warned_about_inference:
+                warnings.warn(
+                    f"Unverified capital {direction} are inferred from prices; "
+                    "the event kind, date and cash terms may be wrong.",
+                    stacklevel=2,
+                )
+                warned_about_inference.add(direction)
             w = px[(px.date > lo) & (px.date <= hi) & px.ratio.notna()]
             w = w[~w.index.isin(used)]
             # registration can lag the balance-sheet date: also look one quarter back for large drops
@@ -131,7 +351,7 @@ def adjust_firm(
                         r_rest = R * big.ratio.prod()
                     for i in big.index:
                         px.at[i, "ret"] = fe - 1
-                        px.at[i, "event"] = f"bonus R={(fe / px.at[i, 'ratio']):.3f}"
+                        px.at[i, "event"] = f"bonus R={(fe / px.at[i, 'ratio']):.3f} inferred"
                         used.add(i)
                         log.append((label, str(px.at[i, "date"].date()), round(fe / px.at[i, "ratio"], 4),
                                     round(px.at[i, "ratio"], 4), px.at[i, "event"]))
@@ -149,13 +369,13 @@ def adjust_firm(
             p1 = px.at[i, "close"]
             if 0.8 <= g * R <= 1.25:
                 px.at[i, "ret"] = g * R - 1
-                px.at[i, "event"] = f"bonus R={R:.3f}"
+                px.at[i, "event"] = f"bonus R={R:.3f} inferred"
             elif R > 1:
                 px.at[i, "ret"] = (p1 * R - (R - 1)) / p0 - 1
-                px.at[i, "event"] = f"rights R={R:.3f}"
+                px.at[i, "event"] = f"rights R={R:.3f} inferred"
             else:
                 px.at[i, "ret"] = g * R - 1
-                px.at[i, "event"] = f"reduction R={R:.3f}"
+                px.at[i, "event"] = f"reduction R={R:.3f} inferred"
             used.add(i)
             if not change_days or change_days[-1][1] != it.paid_in_capital.iloc[j]:
                 change_days.append((px.at[i, "date"], it.paid_in_capital.iloc[j]))
@@ -169,54 +389,138 @@ def adjust_firm(
                 nxt = s.index[s.index > d]
                 if len(nxt):
                     s.loc[nxt[0]] = v
-        shares = s.ffill().values
-        # dividends
-        div = it.ytd_dividends_paid if "ytd_dividends_paid" in it else pd.Series(np.nan, index=it.index)
-        div_q = div.where(it.quarter == 1, div - div.shift(1))
-        div_q[(it.quarter > 1) & (it.quarter.shift(1) != it.quarter - 1)] = np.nan
-        for j in range(len(it)):
-            dq = div_q.iloc[j]
-            if not (np.isfinite(dq) and dq > 0):
-                continue
-            lo = it.qe.iloc[j] - pd.offsets.QuarterEnd(1)
-            hi = it.qe.iloc[j]
-            w = px[(px.date > lo) & (px.date <= hi) & px.ratio.notna() & (px.event == "")]
-            if w.empty:
-                continue
-            i = w.ratio.idxmin()
-            sh = shares[i - 1] if i > 0 else shares[i]
-            if not (np.isfinite(sh) and sh > 0):
-                continue
-            y = dq / sh / px.at[i - 1, "close"]
-            if y > 0.5:  # suspicious: minority dividends or unit error
-                continue
-            px.at[i, "ret"] = px.at[i, "ret"] + y
-            px.at[i, "event"] = f"dividend {y:.4f}"
-            log.append((label, str(px.at[i, "date"].date()), round(y, 4), round(px.at[i, "ratio"], 4), px.at[i, "event"]))
+        shares = s.ffill().to_numpy(dtype=float, copy=True)
+        # A cash-flow statement follows payment, not necessarily the ex-date. Never
+        # allocate it again with a verified schedule or final cash settlement.
+        if dividends is None and ending is None:
+            div = it.ytd_dividends_paid if "ytd_dividends_paid" in it else pd.Series(np.nan, index=it.index)
+            div_q = div.where(it.quarter == 1, div - div.shift(1))
+            div_q[(it.quarter > 1) & (it.quarter.shift(1) != it.quarter - 1)] = np.nan
+            for j in range(len(it)):
+                dq = div_q.iloc[j]
+                if not (np.isfinite(dq) and dq > 0):
+                    continue
+                lo = it.qe.iloc[j] - pd.offsets.QuarterEnd(1)
+                hi = it.qe.iloc[j]
+                w = px[(px.date > lo) & (px.date <= hi) & px.ratio.notna() & (px.event == "")]
+                if w.empty:
+                    continue
+                i = w.ratio.idxmin()
+                sh = shares[i - 1] if i > 0 else shares[i]
+                if not (np.isfinite(sh) and sh > 0):
+                    continue
+                y = dq / sh / px.at[i - 1, "close"]
+                if y > 0.5:  # suspicious: minority dividends or unit error
+                    continue
+                px.at[i, "ret"] = px.at[i, "ret"] + y
+                px.at[i, "event"] = f"dividend {y:.4f} inferred; ex-date unverified"
+                log.append((label, str(px.at[i, "date"].date()), round(y, 4), round(px.at[i, "ratio"], 4), px.at[i, "event"]))
+    _apply_verified_dividends(px, confirmed, dividend_days, label, log)
+    unresolved = unresolved_increases | unresolved_reductions
+    if unresolved.any():
+        px.loc[unresolved, "ret"] = np.nan
+        for mask, marker in (
+            (unresolved_increases, _UNVERIFIED_INCREASE), (unresolved_reductions, _UNVERIFIED_REDUCTION)
+        ):
+            px.loc[mask, "event"] = px.loc[mask, "event"].map(
+                lambda value, marker=marker: f"{value}; {marker}" if value else marker
+            )
+        shares[unknown_shares.to_numpy()] = np.nan
     px["shares"] = shares
     px["mcap"] = px.close * px.shares
     px["logret"] = np.log1p(px.ret)
     px["adj_close"] = np.exp(px.logret.fillna(0).cumsum()) * px.close.iloc[0] if len(px) else np.nan
+    # A later quote cannot repair the unknown cumulative adjustment.
+    px.loc[unresolved.cummax(), "adj_close"] = np.nan
+    if ending is not None:
+        day, gross, description = ending
+        # This is a cash realization, never a fabricated raw price.
+        px.loc[len(px)] = {
+            "date": day, "close": np.nan, "ratio": np.nan, "ret": gross - 1,
+            "event": description, "shares": np.nan, "mcap": np.nan,
+            "logret": np.log(gross) if gross > 0 else -np.inf, "adj_close": px.adj_close.iloc[-1] * gross,
+        }
+        log.append((label, str(day.date()), round(gross, 4), np.nan, description))
     return px, log
 
 
-def monthly(daily: pd.DataFrame) -> pd.DataFrame:
-    """Summarize observed months in one firm's :func:`adjust_firm` output.
+def monthly(daily: pd.DataFrame, *, as_of: str | pd.Timestamp | None = None) -> pd.DataFrame:
+    """Summarize one share's observed prices and any verified terminal cash settlement.
 
-    With no observed daily log return, both return aggregates are missing
-    (``n_days == 0``); a measured flat return is zero. No price month is added.
+    A calendar-month total needs a close from the immediately preceding calendar
+    month and an uninterrupted chain of valid observed return links. The first
+    month, the first month back after a full missing month, and a month with an
+    invalid link have missing return aggregates; a measured flat month is zero.
+    A pause within a month does not invalidate the return between two quotes.
+    Calendar months without an observation are not fabricated. ``n_days`` counts
+    individually usable links, which does not guarantee a complete month.
+
+    ``as_of`` is an optional inclusive, timezone-naive trading date. A cutoff
+    before its calendar month-end retains observed prices but withholds that
+    month's total. The filter does not undo upstream use of later information:
+    generate the daily series from sources known by the intended cutoff.
     """
     d = daily.copy()
+    days = d.date.dt.normalize()
+    if days.dt.tz is not None or days.isna().any():
+        raise ValueError("missing or timezone-aware date; expected local exchange trading days")
+
+    cutoff = None
+    if as_of is not None:
+        if isinstance(as_of, (int, float, np.number)):
+            raise ValueError("as_of must be a timezone-naive trading date")
+        cutoff = pd.Timestamp(pd.to_datetime(as_of, format="ISO8601") if isinstance(as_of, str) else as_of)
+        if pd.isna(cutoff) or cutoff.tzinfo is not None:
+            raise ValueError("as_of must be a timezone-naive trading date")
+        cutoff = cutoff.normalize()
+        d = d.loc[days.le(cutoff)].copy()
+    d = d.sort_values("date").reset_index(drop=True)
+    if d.date.dt.normalize().duplicated().any():
+        raise ValueError("duplicate observation for a trading day in one share series")
+
+    # A cash settlement closes the position but is not a quote or a later quote's anchor.
+    terminal = pd.Series(False, index=d.index)
+    if "event" in d:
+        terminal = d.event.astype("string").str.startswith("terminal cash confirmed", na=False)
+    quote = np.isfinite(d.close) & d.close.gt(0)
+    if not (quote | (terminal & d.close.isna())).fillna(False).all():
+        raise ValueError("monthly expects observed closes or a verified terminal cash settlement, not padded price rows")
+    if terminal.any() and (terminal.sum() != 1 or not terminal.iloc[-1] or not pd.isna(d.close.iloc[-1])):
+        raise ValueError("a verified terminal cash settlement must be the single final non-quote observation")
+
     d["ym"] = d.date.dt.year * 100 + d.date.dt.month
+    month = d.date.dt.year * 12 + d.date.dt.month
+    attached = month.diff().le(1) & quote.shift(fill_value=False)
+    logs = pd.to_numeric(d.logret)
+    finite = np.isfinite(logs)
+    # An explicitly verified zero settlement can realize -100%. An unverified
+    # -inf is missing; a realized -100% has no finite squared log return.
+    total_loss = terminal & logs.eq(-np.inf)
+    if "ret" in d:
+        total_loss &= d.ret.eq(-1)
+    else:
+        total_loss &= False
+    d["_usable"] = (attached & (finite | total_loss)).fillna(False)
+    usable_logs = logs.where(d["_usable"] & finite)
     g = d.groupby("ym")
-    out = pd.DataFrame({
-        "n_days": g.logret.count(),
-        "ret": np.expm1(g.logret.sum(min_count=1)),
-        "logret_sq_sum": (d.logret ** 2).groupby(d.ym).sum(min_count=1),
-        "adj_close": g.adj_close.last(),
-        "close": g.close.last(),
-        "shares": g.shares.last(),
-        "mcap": g.mcap.last(),
-        "last_date": g.date.last(),
+    complete = g["_usable"].all()
+    if cutoff is not None and not cutoff.is_month_end:
+        complete &= complete.index != cutoff.year * 100 + cutoff.month
+    loss_month = (d["_usable"] & total_loss).groupby(d.ym).any()
+    with np.errstate(over="ignore", invalid="ignore"):
+        returns = np.expm1(usable_logs.groupby(d.ym).sum(min_count=1))
+        squared = usable_logs.pow(2).groupby(d.ym).sum(min_count=1)
+    returns = returns.where(np.isfinite(returns)).mask(loss_month, -1.0)
+    # Use the same last row for the date and its values, not each column's
+    # last non-null value; a terminal settlement must not carry a stale quote.
+    end = d.drop_duplicates("ym", keep="last").set_index("ym")
+    return pd.DataFrame({
+        "n_days": g["_usable"].sum(),
+        "ret": returns.where(complete),
+        "logret_sq_sum": squared.where(complete & ~loss_month & np.isfinite(squared)),
+        "adj_close": end.adj_close,
+        "close": end.close,
+        "shares": end.shares,
+        "mcap": end.mcap,
+        "last_date": end.date,
     }).reset_index()
-    return out
