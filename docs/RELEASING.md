@@ -2,6 +2,8 @@
 
 A published GitHub release triggers [the PyPI publication workflow](../.github/workflows/publish.yml). Publishing a release is **not** a packaging rehearsal; a successful build job hands its artifacts to a separate PyPI job using the protected environment and OIDC.
 
+Record the tested commit and check links in the [release evidence card](RELEASE-EVIDENCE.md).
+
 1. Choose a tested target commit. Audit changes since the previous released tag, keep the changelog and migration notes accurate, and resolve all known critical correctness issues. For a financial fix keep an independently computed expectation and the input-data limits. A green run with a documented expected failure does not clear an unresolved critical issue.
 2. Confirm the supported CI matrix in [tests.yml](../.github/workflows/tests.yml) is green on the final target or its reviewed integration, and verify the default branch after merge. Run Ruff and the full tests locally too. Check release blockers separately from expected failures.
 3. In a dedicated release commit, align the version in `pyproject.toml` and `src/bistpanel/__init__.py`; check `CITATION.cff` and the changelog for the release's version and date. Match the intended `vX.Y.Z` tag to that exact commit. Do not substitute an old tag or try to replace existing PyPI files.
