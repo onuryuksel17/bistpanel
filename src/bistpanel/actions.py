@@ -280,7 +280,7 @@ def adjust_firm(
     the current quarter end. Events must follow the order of their reporting quarters.
     ``unverified_increases="missing"`` (default): an increase without verified
     terms invalidates returns within its candidate window (the same bounds as
-    verified ex-dates) and across any
+    verified rights ex-dates) and across any
     price gap that spans the window. Affected months and the cumulative
     adjusted close are not calculated across the unknown return.
     ``unverified_reductions`` follows that mode when unset; it can override
