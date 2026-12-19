@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use bistpanel in research, please cite it as below."
-title: "bistpanel: a survivorship-bias-free Borsa Istanbul firm panel from public sources"
+title: "bistpanel: a historical Borsa Istanbul equity panel from public sources"
 authors:
   - family-names: "Yüksel"
     given-names: "Onur"
