@@ -50,9 +50,11 @@ fin = pd.concat([items.from_legacy(legacy_lines), items.from_html(html_lines)])
 # 3) Quarterly panel with TTM figures and publication dates
 q = panel.quarterly_panel(fin)
 
-# 4) Estimated total-return series where the necessary data are available
+# 4) Total-return series. Positive dividend cash needs verified ex-dates, otherwise adjust_firm raises.
 p = prices[prices.code == "TRKCM.E"][["date", "close"]]
-daily, events = actions.adjust_firm(p, fin[fin.code == "TRKCM"], "TRKCM")
+divs = [actions.DividendEvent("2012-05-30", 0.25, "KAP notice id")]  # your verified schedule (example values)
+daily, events = actions.adjust_firm(p, fin[fin.code == "TRKCM"], "TRKCM", dividends=divs)
+# or unverified_dividends="infer" for the legacy estimate (warns; not verification)
 monthly = actions.monthly(daily)
 ```
 

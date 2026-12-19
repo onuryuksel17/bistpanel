@@ -14,6 +14,9 @@
 
 ### Fixed
 
+- A rights ex-date can come a quarter before the balance sheet that shows the new capital, because subscription and registration take weeks. Verified rights dates in that earlier quarter are now accepted (they were rejected as outside the window), and the default unverified-increase window starts one quarter earlier for every increase, not only above a 1.3 ratio. Before, the raw ex-date drop could stay in the returns as a loss. The wider window also masks more returns, including verified ones inside it, so expect more missing months where increases are unverified. The opt-in `infer` heuristic still searches the old window.
+- `shares` and `mcap` could keep an earlier quarter's capital after a later quarter's verified event dated before the earlier placeholder. Each later change now applies from its own day. Verified capital events out of reporting-quarter order are rejected.
+- `actions.monthly(as_of=...)` keeps the month's total when the cutoff is the month's last weekday, such as a Friday before a weekend month end, or a later weekend day. A cutoff followed by a weekday exchange holiday still withholds it.
 - `actions.monthly` reports missing monthly return and squared-log-return sum when there are no valid daily returns (`n_days=0`). An observed flat month still reports zero; unobserved calendar months are not added.
 
 ### Return quality
