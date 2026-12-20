@@ -172,15 +172,20 @@ def _reported_total(section, pattern, col, item):
     if verified not in matched or status not in matched:
         reason = "no explicit TL-unit evidence; reparse original statement"
     else:
-        values = matched[verified].dropna().unique()
         if not matched[status].isin(["ok", "missing"]).all():
             reason = "unverified unit or conflicting/nonfinite reported total"
-        elif len(values) == 1 and np.isfinite(values[0]):
-            return values[0]
-        elif not len(values):
-            return np.nan
         else:
-            reason = "conflicting reported total"
+            ok_rows = matched[matched[status].eq("ok")]
+            non_ok_values = matched.loc[matched[status].ne("ok"), verified].dropna()
+            if not non_ok_values.empty:
+                reason = "inconsistent unit status for reported total"
+            else:
+                values = ok_rows[verified].dropna().unique()
+                if len(values) == 1 and np.isfinite(values[0]):
+                    return values[0]
+                if not len(values) and ok_rows.empty:
+                    return np.nan
+                reason = "conflicting or missing ok reported total"
     # A batch user needs to find the filing, without logging its values or local file paths.
     keys = ("codes", "notification_id") if "notification_id" in section else ("code", "year", "quarter")
     origin = ", ".join(f"{key}={section[key].iloc[0]}" for key in keys if key in section)

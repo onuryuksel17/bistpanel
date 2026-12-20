@@ -267,3 +267,78 @@ def test_html_document_unit_and_section_override_are_scoped():
     old = long.drop(columns=["verified_current_tl", "current_tl_status", "verified_previous_tl", "previous_tl_status"])
     with pytest.warns(UserWarning, match="reparse"):
         assert items.from_html(old)[FIELDS].isna().all().all()
+
+
+def test_html_first_table_unit_does_not_leak_to_undeclared_later_table():
+    profit, cfo = SPELLINGS[0]
+    # B1 regression: three separate HTML tables (balance Bin TL -> income USD -> undeclared cashflow).
+    doc = f"""
+    <table>
+      <tr><td>Sunum Para Birimi</td><td>Bin TL</td></tr>
+      <tr><td></td><td>Finansal Durum Tablosu</td></tr>
+      <tr><td></td><td>TOPLAM VARLIKLAR</td><td></td><td>100</td><td>90</td></tr>
+    </table>
+    <table>
+      <tr><td>Sunum Para Birimi</td><td>USD</td></tr>
+      <tr><td></td><td>Kar veya Zarar Tablosu</td></tr>
+      <tr><td></td><td>{profit}</td><td></td><td>5</td><td>4</td></tr>
+    </table>
+    <table>
+      <tr><td></td><td>Nakit Akış Tablosu</td></tr>
+      <tr><td></td><td>{cfo}</td><td></td><td>7</td><td>6</td></tr>
+    </table>
+    """
+    long = html.parse_bytes(doc.encode(), "SYNTH_106_2022_4.xls")
+    cfo_row = long[long.section == "cashflow"].iloc[0]
+    assert pd.isna(cfo_row.verified_current_tl) and cfo_row.current_tl_status == "unverified_unit"
+    with pytest.warns(UserWarning, match="unverified unit"):
+        frame = items.from_html(long)
+    assert frame[FIELDS].isna().all().all()
+
+
+def test_html_skipped_and_empty_sections_do_not_carry_pending_unit():
+    cfo = SPELLINGS[0][1]
+    # B2 direction 1: skipped comprehensive section has Bin TL, followed by undeclared cashflow.
+    rows1 = [
+        ["", "Diğer Kapsamlı Gelir Tablosu"], ["Sunum Para Birimi", "Bin TL"], ["", "Diğer", "", "1", "1"],
+        ["", "Nakit Akış Tablosu"], ["", cfo, "", "7", "6"],
+    ]
+    t1 = "".join("<tr>" + "".join(f"<td>{s}</td>" for s in cells) + "</tr>" for cells in rows1)
+    long1 = html.parse_bytes(f"<table>{t1}</table>".encode(), "SYNTH_107_2022_4.xls")
+    assert pd.isna(long1.iloc[0].verified_current_tl) and long1.iloc[0].current_tl_status == "unverified_unit"
+    with pytest.warns(UserWarning, match="ytd_cfo"):
+        assert pd.isna(items.from_html(long1).iloc[0].ytd_cfo)
+
+    # B2 direction 2: skipped comprehensive section has USD, followed by cashflow declaring 1.000 TL.
+    rows2 = [
+        ["", "Diğer Kapsamlı Gelir Tablosu"], ["Sunum Para Birimi", "USD"], ["", "Diğer", "", "1", "1"],
+        ["Sunum Para Birimi", "1.000 TL"], ["", "Nakit Akış Tablosu"], ["", cfo, "", "7", "6"],
+    ]
+    t2 = "".join("<tr>" + "".join(f"<td>{s}</td>" for s in cells) + "</tr>" for cells in rows2)
+    long2 = html.parse_bytes(f"<table>{t2}</table>".encode(), "SYNTH_108_2022_4.xls")
+    assert long2.iloc[0].verified_current_tl == 7000 and long2.iloc[0].verified_previous_tl == 6000
+    assert items.from_html(long2).iloc[0].ytd_cfo == 7000
+
+    # B2 direction 3: section with only empty numeric rows does not leak its unit to undeclared cashflow.
+    rows3 = [
+        ["", "Kar veya Zarar Tablosu"], ["Sunum Para Birimi", "Bin TL"], ["", "Hasılat", "", "-", "-"],
+        ["", "Nakit Akış Tablosu"], ["", cfo, "", "7", "6"],
+    ]
+    t3 = "".join("<tr>" + "".join(f"<td>{s}</td>" for s in cells) + "</tr>" for cells in rows3)
+    long3 = html.parse_bytes(f"<table>{t3}</table>".encode(), "SYNTH_109_2022_4.xls")
+    assert pd.isna(long3.iloc[0].verified_current_tl) and long3.iloc[0].current_tl_status == "unverified_unit"
+
+
+def test_items_rejects_inconsistent_missing_status_with_non_null_value():
+    cfo = SPELLINGS[0][1]
+    long = pd.DataFrame([{
+        "section": "cashflow", "row": 1, "label": cfo, "note": "",
+        "current": 7.0, "previous": 6.0, "current_3m": float("nan"), "previous_3m": float("nan"),
+        "codes": "SYNTH", "notification_id": 110, "year": 2022, "quarter": 4,
+        "statement_type": "Konsolide", "unit": 1.0,
+        "verified_current_tl": 7.0, "current_tl_status": "missing",
+        "verified_previous_tl": float("nan"), "previous_tl_status": "missing",
+    }])
+    with pytest.warns(UserWarning, match="inconsistent unit status"):
+        frame = items.from_html(long)
+    assert pd.isna(frame.iloc[0].ytd_cfo)

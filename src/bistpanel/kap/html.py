@@ -45,6 +45,13 @@ def _unit_multiplier(u: str) -> float:
     return m
 
 
+def _enclosing_table(tr):
+    parent = tr.getparent()
+    while parent is not None and parent.tag != "table":
+        parent = parent.getparent()
+    return parent
+
+
 def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
     """Parse one KAP HTML statement. ``file_name`` must follow the bulk-download naming scheme."""
     import lxml.html
@@ -61,9 +68,11 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
     mult = 1.0
     stype = None
     proof = DeclaredUnits()
-    scope = 0  # before the first statement: document-level currency declaration
-    section_has_rows = False
+    scope = 0  # 0 = before the first statement
+    section_seen_content = False
     pending_units: list[tuple[str, ...]] = []
+    table_default_table = None
+    table_default_disabled = False
     raw = []
     rows = []
     for i, tr in enumerate(doc.xpath("//tr")):
@@ -73,12 +82,23 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
         if c[0] == "Sunum Para Birimi" and len(c) > 1:
             mult = _unit_multiplier(c[1])
             labels = tuple(c[1:])
+            tbl = _enclosing_table(tr)
             if scope == 0:
-                proof.declare(0, *labels)
-            # Real KAP HTML places each statement's "Sunum Para Birimi" before its
-            # section title; buffer until either the next section starts or a row
-            # arrives in the current section.
-            pending_units.append(labels)
+                if table_default_table is None:
+                    table_default_table = tbl
+                elif table_default_table is not tbl:
+                    table_default_disabled = True
+                if not table_default_disabled and tbl is not None:
+                    proof.declare(0, *labels)
+                pending_units.append(labels)
+            elif not section_seen_content:
+                # Post-title declaration before any data rows belongs to this section only.
+                proof.declare(scope, *labels)
+            else:
+                # After data rows: either a preamble for the next section or a mid-section
+                # unit change (invalidated if another data row arrives in this section).
+                table_default_disabled = True
+                pending_units.append(labels)
             continue
         if c[0] == "Finansal Tablo Niteliği" and len(c) > 1:
             stype = c[1]
@@ -88,32 +108,35 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
                 if rx.match(c[1]):
                     sec = nm
                     scope += 1
-                    section_has_rows = False
+                    section_seen_content = False
                     for labels in pending_units:
                         proof.declare(scope, *labels)
                     pending_units.clear()
                     break
             continue
-        if sec in _SKIP:
-            continue
         if len(c) >= 5 and c[0] == "" and any(x.startswith("Cari Dönem") for x in c[1:]):
             continue
         if len(c) >= 5 and c[0] == "" and c[1]:
+            if scope > 0:
+                if pending_units:
+                    # A unit declaration mid-section after data rows is ambiguous.
+                    proof.scales[scope] = None
+                    pending_units.clear()
+                section_seen_content = True
+            if sec in _SKIP:
+                continue
             vals = [tr_number(x) for x in c[3:7]]
             if all(np.isnan(v) for v in vals):
                 continue
-            if pending_units:
-                if section_has_rows:
-                    # A unit declaration mid-section after data rows is ambiguous.
-                    proof.scales[scope] = None
-                else:
-                    for labels in pending_units:
-                        proof.declare(scope, *labels)
-                pending_units.clear()
-            section_has_rows = True
             vals += [np.nan] * (4 - len(vals))
             rows.append((sec, i, c[1], c[2], *vals))
-            ref = proof.ref(scope, fallback=0)
+            tbl = _enclosing_table(tr)
+            use_default = (
+                not table_default_disabled
+                and table_default_table is not None
+                and tbl is table_default_table
+            )
+            ref = proof.ref(scope, fallback=0 if use_default else None)
             raw.append((vals[0], vals[1], ref, ref))
     d = pd.DataFrame(rows, columns=COLUMNS[:8])
     add_evidence(d, raw, proof)
