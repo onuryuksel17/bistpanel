@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The CLI publishes tabular outputs only after the whole input batch and CSV/Parquet serialization succeed (same-directory atomic replacement). Missing inputs, corrupt archives, parser or write errors and failed download days exit nonzero. Successful days in a resumable download are kept.
+- Bulletin downloads remember a day in `missing.txt` only when both session paths confirm absence (HTTP 404 with the standard fetcher). Empty, non-ZIP or damaged response headers, network failures, rate limits and other HTTP errors are reported as failed and remain retryable. Existing `missing.txt` entries lack evidence; to recheck an older cache, retain a backup and rerun without those entries.
 - Legacy KAP amounts require a recognized TL currency and scale in each section's current/previous columns. A section with no unit declaration stays missing instead of inheriting the previous section's scale. Missing, foreign or ambiguous unit labels now yield missing values, not TL amounts. Explicit `1.000 TL` and `1.000.000 TL` use their stated scales. Existing output columns are unchanged; reparse the source to correct older extracts.
 
 ## [0.4.0](https://pypi.org/project/bistpanel/0.4.0/) — 2026-12-19

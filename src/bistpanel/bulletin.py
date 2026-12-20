@@ -13,6 +13,7 @@ See :mod:`bistpanel.actions` for building adjusted return series.
 """
 from __future__ import annotations
 
+import http.client
 import io
 import logging
 import os
@@ -44,23 +45,36 @@ _CODE = re.compile(r"^[A-Z0-9]{3,6}\.[A-Z]{1,2}$")
 
 
 # --------------------------------------------------------------------------- download
+def _is_zip_body(value: object) -> bool:
+    return isinstance(value, bytes) and value.startswith(b"PK") and zipfile.is_zipfile(io.BytesIO(value))
+
+
 def _fetch(url: str, timeout: float = 60, tries: int = 4) -> bytes | None | str:
-    """Return the zip bytes, ``None`` for a missing day (404 / not a zip) or ``'FAIL'`` after retries."""
+    """Return ZIP bytes, None only on HTTP 404, or 'FAIL' on an uncertain result.
+
+    A 200 HTML page, an empty body or an unrecognizable ZIP is not a holiday
+    signature. Retry it like a network failure; never persist it as absence.
+    """
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     for attempt in range(tries):
+        wait = 30 * (attempt + 1)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 b = r.read()
-                return b if b[:2] == b"PK" else None
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
+            if _is_zip_body(b):
+                return b
+            reason = "unrecognized or incomplete ZIP response"
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
                 return None
-            wait = 120 * (attempt + 1) if e.code in (429, 503) else 30 * (attempt + 1)
-            log.warning("%s HTTP %s, sleeping %ss", url, e.code, wait)
+            reason = f"HTTP {exc.code}"
+            if exc.code in (429, 503):
+                wait = 120 * (attempt + 1)
+        except (OSError, http.client.HTTPException) as exc:
+            reason = repr(exc)
+        log.warning("%s: %s (attempt %d/%d)", url, reason, attempt + 1, tries)
+        if attempt + 1 < tries:
             time.sleep(wait)
-        except Exception as e:  # network errors: back off and retry
-            log.warning("%s %r, retrying", url, e)
-            time.sleep(30 * (attempt + 1))
     return "FAIL"
 
 
@@ -75,7 +89,11 @@ def download(
     """Download daily bulletins for business days in ``[start, end]`` into ``dest``.
 
     Already downloaded days and known non-trading days (``dest/missing.txt``) are skipped, so the
-    function can be re-run to resume. Please keep the waits: the archive is a public service.
+    function can be re-run to resume. A custom fetch returns nonempty ZIP bytes on
+    success, None only for confirmed absence, or 'FAIL' for uncertain retrieval.
+    The default fetcher recognizes HTTP 404 as absence; unrecognized response bodies,
+    network errors and other HTTP statuses are not negative-cached. Both session
+    variants must be confirmed absent. Please keep the waits: the archive is a public service.
 
     Returns a summary dict with counts of ``downloaded``, ``missing``, ``skipped`` and ``failed`` days.
     """
@@ -93,18 +111,25 @@ def download(
         # up to 2016 the end-of-day file is session 2; afterwards there is a single session (1)
         for s in ((2, 1) if t.year <= 2016 else (1, 2)):
             url = URL.format(y=t.strftime("%Y"), m=t.strftime("%m"), d=t.strftime("%d"), s=s)
-            b = fetch(url)
+            try:
+                b = fetch(url)
+            except urllib.error.HTTPError as exc:  # injected fetcher may raise rather than classify
+                b = None if exc.code == 404 else "FAIL"
+            except (OSError, http.client.HTTPException):
+                b = "FAIL"
             time.sleep(random.uniform(min_wait, max_wait))
-            if b == "FAIL":
+            if b is None:  # only affirmative absence lets us try another session or record the day
+                continue
+            if not _is_zip_body(b):
                 got = None
                 break
-            if b:
-                (dest / f"thb{key}{s}.zip").write_bytes(b)
-                got = True
-                break
+            (dest / f"thb{key}{s}.zip").write_bytes(b)
+            got = True
+            break
         if got is True:
             out["downloaded"] += 1
         elif got is None:
+            log.warning("Bulletin %s not confirmed; left retryable for a subsequent run", key)
             out["failed"] += 1
         else:
             out["missing"] += 1

@@ -3,16 +3,29 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
+import tempfile
+from pathlib import Path
 
 import pandas as pd
 
 
 def _save(df: pd.DataFrame, path: str) -> None:
-    if path.endswith(".parquet"):
-        df.to_parquet(path, index=False)
-    else:
-        df.to_csv(path, index=False)
+    """Publish one complete table. Failed writes leave the destination untouched."""
+    target = Path(path)
+    # Preserve pandas' suffix-based compression (including .csv.gz). Close the
+    # temporary descriptor before using a filename, including on Windows.
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".bistpanel-", suffix="".join(target.suffixes), delete=False) as tmp:
+        staged = Path(tmp.name)
+    try:
+        if target.suffix == ".parquet":
+            df.to_parquet(staged, index=False)
+        else:
+            df.to_csv(staged, index=False)
+        os.replace(staged, target)
+    finally:
+        staged.unlink(missing_ok=True)
     print(f"wrote {len(df):,} rows -> {path}")
 
 
@@ -50,21 +63,34 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 
+    try:
+        return _run(args)
+    except Exception as exc:  # CLI boundary: diagnostics on stderr, nonzero for batch callers
+        print(f"bistpanel {args.cmd}: {exc}", file=sys.stderr)
+        return 1
+
+
+def _run(args: argparse.Namespace) -> int:
     if args.cmd == "bulletin-download":
         from .bulletin import download
-        print(download(args.start, args.end, args.dest))
+        result = download(args.start, args.end, args.dest)
+        print(result)
+        if result["failed"]:
+            raise ValueError(f"{result['failed']} bulletin day(s) failed; rerun to resume")
     elif args.cmd == "bulletin-parse":
         from .bulletin import parse_dir
+        if not any(Path(args.folder).glob("thb*.zip")):
+            raise ValueError(f"no bulletin input archives in {args.folder}")
         df, bad = parse_dir(args.folder, limit=args.limit, equities_only=args.equities_only)
-        _save(df, args.out)
         if bad:
-            print(f"{len(bad)} files failed, first: {bad[0]}", file=sys.stderr)
+            raise ValueError(f"{len(bad)} input(s) failed, first: {bad[0]}")
+        _save(df, args.out)
     elif args.cmd == "kap-parse":
         from .kap.archive import parse_folder
-        df, bad = parse_folder(args.folder, args.kind, limit=args.limit, workers=args.workers)
-        _save(df, args.out)
+        df, bad = parse_folder(args.folder, args.kind, limit=args.limit, workers=args.workers, strict=True)
         if bad:
-            print(f"{len(bad)} files failed, first: {bad[0]}", file=sys.stderr)
+            raise ValueError(f"{len(bad)} input(s) failed, first: {bad[0]}")
+        _save(df, args.out)
     elif args.cmd == "kap-items":
         from .kap import items
         long = pd.read_parquet(args.long_table)
