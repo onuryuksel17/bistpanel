@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Bulletin downloads remember a day in `missing.txt` only when both session paths confirm absence (HTTP 404 with the standard fetcher). Empty, non-ZIP or damaged response headers, network failures, rate limits and other HTTP errors are reported as failed and remain retryable. Existing `missing.txt` entries lack evidence; to recheck an older cache, retain a backup and rerun without those entries.
+
 ## [0.4.0](https://pypi.org/project/bistpanel/0.4.0/) — 2026-12-19
 
 ### Upgrade notes
