@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Legacy KAP amounts require a recognized TL currency and scale for each current/previous column. Missing, foreign or ambiguous unit labels now yield missing values, not TL amounts. Explicit `1.000 TL` and `1.000.000 TL` use their stated scales. Existing output columns are unchanged; reparse the source to correct older extracts.
+
 ## [0.4.0](https://pypi.org/project/bistpanel/0.4.0/) — 2026-12-19
 
 ### Upgrade notes
