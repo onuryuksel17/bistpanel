@@ -6,7 +6,9 @@ Each workbook starts with a header line such as::
 
 which carries the period and the real publication timestamp. Sections (balance sheet, income
 statement, cash flow, ...) follow, each with "Cari Dönem" (current) and "Önceki Dönem" (previous)
-columns and a "Raporlama Birimi" (reporting unit) row. Values are converted to TL.
+columns and a "Raporlama Birimi" (reporting unit) row. Values are scaled to TL only for explicitly recognized TL declarations;
+foreign, missing or unclear units stay missing. Current and previous columns
+use their own reporting-unit cell, not each other's currency or scale.
 """
 from __future__ import annotations
 
@@ -18,7 +20,7 @@ import warnings
 import numpy as np
 import pandas as pd
 
-from .._text import tr_number
+from .._text import ascii_upper, tr_number
 
 SECTIONS = [
     ("balance", re.compile(r"^(Bilanço|Finansal Durum Tablosu)", re.I)),
@@ -37,15 +39,23 @@ COLUMNS = ["section", "row", "label", "current", "previous", "name", "code", "ye
            "published", "statement_type", "source_file"]
 
 
+_TL_UNIT = re.compile(r"(?:(BIN|MILYON|1\.000\.000|1\.000|1000000|1000|1) )?(?:TL|TRY|TURK LIRASI)")
+
+
 def _unit_multiplier(u: str) -> float:
-    u = u.upper()
-    if "MİLYON" in u or "MILYON" in u:
+    """Scale only a complete, unambiguous TL declaration; never convert FX."""
+    unit = ascii_upper(u)
+    if unit.startswith("(") and unit.endswith(")"):
+        unit = unit[1:-1].strip()
+    match = _TL_UNIT.fullmatch(unit)
+    if not match:
+        return np.nan
+    scale = match[1]
+    if scale in {"MILYON", "1.000.000", "1000000"}:
         return 1e6
-    if "BİN" in u or "BIN" in u:
+    if scale in {"BIN", "1.000", "1000"}:
         return 1e3
-    if "TL" in u or u == "":
-        return 1.0
-    return np.nan  # foreign-currency report: flag with NaN
+    return 1.0
 
 
 def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
@@ -68,13 +78,14 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     ccur = cprev = None
     stype = None
     seen: set = set()
-    mult = 1.0
+    mult = prev_mult = np.nan
     for i in range(1, len(v)):
         label = lab.iloc[i]
         for nm, rx in SECTIONS:
             if rx.match(label) and all(pd.isna(x) or str(x).strip() == "" for x in v.iloc[i, 1:4]):
                 sec = nm
                 ccur = cprev = None
+                mult = prev_mult = np.nan
                 break
         if sec in _SKIP:
             continue
@@ -88,11 +99,12 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
             continue
         if label == "Raporlama Birimi" and ccur is not None:
             mult = _unit_multiplier(cells[ccur])
+            prev_mult = _unit_multiplier(cells[cprev]) if cprev is not None else np.nan
             continue
         if label in ("Dönem", "") or ccur is None:
             continue
         cur = tr_number(v.iat[i, ccur]) * mult
-        prv = (tr_number(v.iat[i, cprev]) if cprev is not None else np.nan) * mult
+        prv = (tr_number(v.iat[i, cprev]) if cprev is not None else np.nan) * prev_mult
         key = (sec, label)
         if np.isnan(cur) and np.isnan(prv) and key in seen:
             continue
