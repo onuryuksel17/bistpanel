@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The CLI publishes tabular outputs only after the whole input batch and CSV/Parquet serialization succeed (same-directory atomic replacement). Missing inputs, corrupt archives, parser or write errors and failed download days exit nonzero. Successful days in a resumable download are kept.
+
 ## [0.4.0](https://pypi.org/project/bistpanel/0.4.0/) — 2026-12-19
 
 ### Upgrade notes
