@@ -179,13 +179,15 @@ def _reported_total(section, pattern, col, item):
             non_ok_values = matched.loc[matched[status].ne("ok"), verified].dropna()
             if not non_ok_values.empty:
                 reason = "inconsistent unit status for reported total"
+            elif ok_rows.empty:
+                return np.nan
+            elif not np.isfinite(ok_rows[verified].to_numpy(dtype=float)).all():
+                reason = "inconsistent ok status with missing or nonfinite value"
             else:
-                values = ok_rows[verified].dropna().unique()
-                if len(values) == 1 and np.isfinite(values[0]):
+                values = ok_rows[verified].unique()
+                if len(values) == 1:
                     return values[0]
-                if not len(values) and ok_rows.empty:
-                    return np.nan
-                reason = "conflicting or missing ok reported total"
+                reason = "conflicting reported total"
     # A batch user needs to find the filing, without logging its values or local file paths.
     keys = ("codes", "notification_id") if "notification_id" in section else ("code", "year", "quarter")
     origin = ", ".join(f"{key}={section[key].iloc[0]}" for key in keys if key in section)

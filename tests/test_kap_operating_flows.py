@@ -342,3 +342,70 @@ def test_items_rejects_inconsistent_missing_status_with_non_null_value():
     with pytest.warns(UserWarning, match="inconsistent unit status"):
         frame = items.from_html(long)
     assert pd.isna(frame.iloc[0].ytd_cfo)
+
+
+def test_html_trailing_unit_in_prior_table_does_not_leak_to_next_table():
+    cfo = SPELLINGS[0][1]
+    doc = f"""
+    <table>
+      <tr><td>Sunum Para Birimi</td><td>TL</td></tr>
+      <tr><td></td><td>Finansal Durum Tablosu</td></tr>
+      <tr><td></td><td>TOPLAM VARLIKLAR</td><td></td><td>100</td><td>90</td></tr>
+      <tr><td>Sunum Para Birimi</td><td>Bin TL</td></tr>
+    </table>
+    <table>
+      <tr><td></td><td>Nakit Akış Tablosu</td></tr>
+      <tr><td></td><td>{cfo}</td><td></td><td>7</td><td>6</td></tr>
+    </table>
+    """
+    long = html.parse_bytes(doc.encode(), "SYNTH_111_2022_4.xls")
+    cfo_row = long[long.section == "cashflow"].iloc[0]
+    assert pd.isna(cfo_row.verified_current_tl) and cfo_row.current_tl_status == "unverified_unit"
+    assert pd.isna(cfo_row.verified_previous_tl) and cfo_row.previous_tl_status == "unverified_unit"
+
+
+def test_html_title_only_first_table_and_empty_row_before_unit():
+    cfo = SPELLINGS[0][1]
+    # Table 1 ends with title only; Table 2 carries its own preamble 1.000 TL.
+    doc1 = f"""
+    <table>
+      <tr><td></td><td>Finansal Durum Tablosu</td></tr>
+    </table>
+    <table>
+      <tr><td>Sunum Para Birimi</td><td>1.000 TL</td></tr>
+      <tr><td></td><td>Nakit Akış Tablosu</td></tr>
+      <tr><td></td><td>{cfo}</td><td></td><td>7</td><td>6</td></tr>
+    </table>
+    """
+    long1 = html.parse_bytes(doc1.encode(), "SYNTH_112_2022_4.xls")
+    assert long1.iloc[0].verified_current_tl == 7000 and long1.iloc[0].verified_previous_tl == 6000
+
+    # Single table: cashflow title -> all-empty numeric row -> 1.000 TL -> CFO 7/6.
+    doc2 = f"""
+    <table>
+      <tr><td></td><td>Nakit Akış Tablosu</td></tr>
+      <tr><td></td><td>Boş Satır</td><td></td><td>-</td><td>-</td></tr>
+      <tr><td>Sunum Para Birimi</td><td>1.000 TL</td></tr>
+      <tr><td></td><td>{cfo}</td><td></td><td>7</td><td>6</td></tr>
+    </table>
+    """
+    long2 = html.parse_bytes(doc2.encode(), "SYNTH_113_2022_4.xls")
+    assert long2.iloc[0].verified_current_tl == 7000 and long2.iloc[0].verified_previous_tl == 6000
+
+
+def test_items_rejects_ok_status_mixed_with_nan_duplicate():
+    cfo = SPELLINGS[0][1]
+    base = {
+        "section": "cashflow", "row": 1, "label": cfo, "note": "",
+        "current": 7.0, "previous": 6.0, "current_3m": float("nan"), "previous_3m": float("nan"),
+        "codes": "SYNTH", "notification_id": 114, "year": 2022, "quarter": 4,
+        "statement_type": "Konsolide", "unit": 1.0,
+        "verified_previous_tl": 6.0, "previous_tl_status": "ok",
+    }
+    long = pd.DataFrame([
+        {**base, "verified_current_tl": 7.0, "current_tl_status": "ok"},
+        {**base, "row": 2, "verified_current_tl": float("nan"), "current_tl_status": "ok"},
+    ])
+    with pytest.warns(UserWarning, match="inconsistent ok status"):
+        frame = items.from_html(long)
+    assert pd.isna(frame.iloc[0].ytd_cfo)

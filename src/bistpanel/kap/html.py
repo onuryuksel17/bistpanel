@@ -69,8 +69,9 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
     stype = None
     proof = DeclaredUnits()
     scope = 0  # 0 = before the first statement
-    section_seen_content = False
-    pending_units: list[tuple[str, ...]] = []
+    section_table = None
+    section_has_numeric = False
+    pending_units: list[tuple[object, tuple[str, ...], bool]] = []
     table_default_table = None
     table_default_disabled = False
     raw = []
@@ -79,10 +80,10 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
         c = [re.sub(r"\s+", " ", x.text_content()).strip() for x in tr.xpath("./td|./th")]
         if not c:
             continue
+        tbl = _enclosing_table(tr)
         if c[0] == "Sunum Para Birimi" and len(c) > 1:
             mult = _unit_multiplier(c[1])
             labels = tuple(c[1:])
-            tbl = _enclosing_table(tr)
             if scope == 0:
                 if table_default_table is None:
                     table_default_table = tbl
@@ -90,15 +91,18 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
                     table_default_disabled = True
                 if not table_default_disabled and tbl is not None:
                     proof.declare(0, *labels)
-                pending_units.append(labels)
-            elif not section_seen_content:
-                # Post-title declaration before any data rows belongs to this section only.
+                pending_units.append((tbl, labels, False))
+            elif tbl is section_table and not section_has_numeric:
+                # Same physical table as current section, before any numeric data row:
+                # attaches directly to this section (even after empty/dash rows).
                 proof.declare(scope, *labels)
             else:
-                # After data rows: either a preamble for the next section or a mid-section
-                # unit change (invalidated if another data row arrives in this section).
+                # Either a new physical table (preamble for the next section) or after numeric
+                # rows in the current section. If inside section_table, mark ownership so an
+                # orphaned trailing unit cannot cross into a different physical <table>.
                 table_default_disabled = True
-                pending_units.append(labels)
+                owned_by_prev = tbl is section_table and tbl is not None
+                pending_units.append((tbl, labels, owned_by_prev))
             continue
         if c[0] == "Finansal Tablo Niteliği" and len(c) > 1:
             stype = c[1]
@@ -108,8 +112,11 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
                 if rx.match(c[1]):
                     sec = nm
                     scope += 1
-                    section_seen_content = False
-                    for labels in pending_units:
+                    section_table = tbl
+                    section_has_numeric = False
+                    for u_tbl, labels, owned_by_prev in pending_units:
+                        if owned_by_prev and u_tbl is not tbl:
+                            continue
                         proof.declare(scope, *labels)
                     pending_units.clear()
                     break
@@ -117,20 +124,24 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
         if len(c) >= 5 and c[0] == "" and any(x.startswith("Cari Dönem") for x in c[1:]):
             continue
         if len(c) >= 5 and c[0] == "" and c[1]:
+            vals = [tr_number(x) for x in c[3:7]]
+            has_num = not all(np.isnan(v) for v in vals)
             if scope > 0:
                 if pending_units:
-                    # A unit declaration mid-section after data rows is ambiguous.
-                    proof.scales[scope] = None
+                    if section_has_numeric:
+                        # A unit declaration mid-section after numeric data rows is ambiguous.
+                        proof.scales[scope] = None
+                    elif has_num:
+                        for u_tbl, labels, owned_by_prev in pending_units:
+                            if not (owned_by_prev and u_tbl is not tbl):
+                                proof.declare(scope, *labels)
                     pending_units.clear()
-                section_seen_content = True
-            if sec in _SKIP:
-                continue
-            vals = [tr_number(x) for x in c[3:7]]
-            if all(np.isnan(v) for v in vals):
+                if has_num:
+                    section_has_numeric = True
+            if sec in _SKIP or not has_num:
                 continue
             vals += [np.nan] * (4 - len(vals))
             rows.append((sec, i, c[1], c[2], *vals))
-            tbl = _enclosing_table(tr)
             use_default = (
                 not table_default_disabled
                 and table_default_table is not None
