@@ -56,3 +56,27 @@ def test_statement_without_any_unit_evidence_does_not_assume_tl():
 def test_optional_paired_parentheses_do_not_weaken_currency_check(unit, expected):
     value = legacy._unit_multiplier(unit)
     assert np.isnan(value) if expected is None else value == expected
+
+
+@pytest.mark.parametrize(("heading", "section", "label"), [
+    ("Gelir Tablosu", "income", "Satış Gelirleri"),
+    ("Bilanço", "balance", "DÖNEN VARLIKLAR"),  # even a repeated block starts without units
+])
+def test_new_section_requires_its_own_reporting_units(heading, section, label):
+    periods = [None, "Cari Dönem", "Önceki Dönem"]
+    rows = legacy_rows(code="SYNTH")[:3] + [
+        ["Raporlama Birimi", "Bin TL", "Milyon TL"],
+        ["TOPLAM VARLIKLAR", 2, 3],
+        [heading],
+        periods,
+        [label, 5, 7],  # no reporting-unit row anywhere in this block
+        ["Nakit Akış Tablosu"],
+        periods,
+        ["Raporlama Birimi", "Milyon TL", "TL"],
+        ["Ödenen Temettüler", -11, -13],
+    ]
+    long = legacy.parse_bytes(xlsx_bytes(rows), "MT_SYNTH.xls")
+    amounts = long.set_index(["section", "label"])[["current", "previous"]]
+    assert amounts.loc[("balance", "TOPLAM VARLIKLAR")].tolist() == [2_000, 3_000_000]
+    assert amounts.loc[("cashflow", "Ödenen Temettüler")].tolist() == [-11_000_000, -13]
+    assert amounts.loc[(section, label)].isna().tolist() == [True, True]

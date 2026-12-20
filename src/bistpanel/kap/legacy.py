@@ -85,6 +85,7 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
             if rx.match(label) and all(pd.isna(x) or str(x).strip() == "" for x in v.iloc[i, 1:4]):
                 sec = nm
                 ccur = cprev = None
+                mult = prev_mult = np.nan
                 break
         if sec in _SKIP:
             continue
