@@ -94,16 +94,6 @@ def _field(tables, key):
     return values[0] if len(values) == 1 else ""
 
 
-def _revision_info(tables):
-    flags = [_key(v) for v in _fields(tables, REVISED)]
-    # An explicit yes is never downgraded, including if a conflicting duplicate exists.
-    # Only a unique negative can pass. Neither a reason nor an update flag can release a hold.
-    flag = "Evet" if "evet" in flags else "Hayır" if flags == ["hayir"] else ""
-    # Retain distinct visible reasons, in source order, only in the private review frame.
-    reasons = dict.fromkeys(v for v in _fields(tables, CORRECTION_REASON) if v)
-    return flag, "\n".join(reasons)
-
-
 def _cell_label_fragments(element):
     """Visible text of a label, without any nested table's own content."""
     if element.text:
@@ -113,6 +103,38 @@ def _cell_label_fragments(element):
             yield from _cell_label_fragments(child)
         if child.tail:
             yield child.tail
+
+
+def _revision_info(doc):
+    """Scan original metadata cells: financial table shape checks must never erase a yes."""
+    flags, reasons = [], {}
+    for row in doc.xpath("//tr"):
+        cells = row.xpath("./th|./td")
+        for i, cell in enumerate(cells):
+            parts = list(_cell_label_fragments(cell))
+            keys = {_key(" ".join(parts)), _key("".join(parts))}
+            nxt = cells[i + 1] if i + 1 < len(cells) else None
+            if CORRECTION_REASON in keys and nxt is not None:
+                reason = " ".join(" ".join(_cell_label_fragments(nxt)).split())
+                if reason:
+                    reasons[reason] = None
+            if REVISED not in keys:
+                # A compact label + yes on its own is sufficient to HOLD, never to pass.
+                if any(k.startswith(REVISED + " ") for k in keys):
+                    flags.append("evet" if REVISED + " evet" in keys else "")
+                continue
+            # Check for a visible yes even in a nonstandard value cell. A merged,
+            # nested, or non-pair row can hold a record but cannot establish a no.
+            values = [] if nxt is None else list(nxt.itertext())
+            value_keys = {_key(" ".join(values)), _key("".join(values))}
+            pair = len(cells) == 2 and i == 0 and not row.xpath(
+                ".//table|./*[self::td or self::th][(@colspan and @colspan!='1') or (@rowspan and @rowspan!='1')]"
+            )
+            flags.append("evet" if "evet" in value_keys else "hayir" if pair and "hayir" in value_keys else "")
+    # A single explicit no in standard markup is the only path past this gate;
+    # a conflicting duplicate never overrides a yes. Reasons never release a hold.
+    flag = "Evet" if "evet" in flags else "Hayır" if flags == ["hayir"] else ""
+    return flag, "\n".join(reasons)
 
 
 def _has_prohibited_capital_label(doc):
@@ -328,7 +350,7 @@ def read_action_html(path, *, kap_id: str, code: str, isin: str, security_id: st
     visible_titles = {_key(str(s)) for s in doc.xpath("//text()[not(ancestor::script) and not(ancestor::style)]")} & titles
     if visible_titles != {expected}:
         raise ValueError("notification type conflicts with extracted table or is missing")
-    flag, correction_reason = _revision_info(tables)
+    flag, correction_reason = _revision_info(doc)
     base = dict.fromkeys((*COLUMNS, "share_isin", "installment", "reason", "is_correction_flag", "correction_reason"))
     base.update(code=code, security_id=security_id, kind=kind, kap_id=kap_id, share_isin=isin,
                 status="ok", source_url=f"https://www.kap.org.tr/tr/Bildirim/{kap_id}",

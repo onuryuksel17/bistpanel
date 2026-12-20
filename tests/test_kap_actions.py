@@ -361,3 +361,29 @@ def test_unallocated_per_share_gross_total_cannot_be_verified_across_classes(tmp
                      ["TOPLAM", "TOPLAM", "7,30"]])
     dates = table([[PAY, FINAL], ["Peşin", "17.03.2020"]])
     assert read(tmp_path, doc(CASH_TITLE, amounts + dates)).status.tolist() == ["ambiguous"]
+
+
+@pytest.mark.parametrize("extra", [
+    '<tr><td>Yapılan Açıklama Düzeltme mi ?</td><td colspan="2">Evet</td></tr>',
+    '<tr><td>Yapılan Açıklama Düzeltme mi ?</td><td>Evet</td><td>Temsili dipnot</td></tr>',
+    '<tr><th>Yapılan Açıklama Düzeltme mi ?</th><td><table><tr><td>Evet</td></tr></table></td></tr>',
+    '<tr><td>Yapılan Açıklama Düzeltme mi ? <em>Evet</em></td></tr>',
+])
+def test_nonstandard_flag_layout_cannot_hide_explicit_yes_behind_a_clean_no(tmp_path, extra):
+    body = cap_tables() + "<table>" + extra + "</table>"
+    rows = read(tmp_path, doc(CAPITAL_TITLE, body, flag="Hayır"))
+    assert (rows.status[0], rows.is_correction_flag[0]) == ("revised", "Evet")
+    assert rows.ratio.isna().all()
+
+
+@pytest.mark.parametrize("flag", ["Hayır", "Bilinmiyor", ""])
+def test_uninterpretable_or_merged_negative_flag_cannot_authorize_the_event(tmp_path, flag):
+    extra = "<table><tr><td>Yapılan Açıklama Düzeltme mi ?</td><td colspan='2'>" + flag + "</td></tr></table>"
+    rows = read(tmp_path, doc(CAPITAL_TITLE, cap_tables() + extra, flag="Hayır"))
+    assert (rows.status[0], rows.is_correction_flag[0]) == ("ambiguous", "")
+
+
+def test_visible_correction_reason_survives_merged_value_cell(tmp_path):
+    reason = "<table><tr><th>Düzeltme Nedeni</th><td colspan='2'>Temsili <b>inceleme</b> notu</td></tr></table>"
+    rows = read(tmp_path, doc(CAPITAL_TITLE, cap_tables() + reason, flag="Evet"))
+    assert (rows.status[0], rows.correction_reason[0]) == ("revised", "Temsili inceleme notu")
