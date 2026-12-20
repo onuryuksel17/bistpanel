@@ -6,7 +6,9 @@ Each workbook starts with a header line such as::
 
 which carries the period and the real publication timestamp. Sections (balance sheet, income
 statement, cash flow, ...) follow, each with "Cari Dönem" (current) and "Önceki Dönem" (previous)
-columns and a "Raporlama Birimi" (reporting unit) row. Values are converted to TL.
+columns and a "Raporlama Birimi" (reporting unit) row. The original numeric columns retain their
+historical conversion rules. The additional verified TL columns use the explicit unit of each
+period column in each statement; ambiguous/absent currency declarations do not establish TL.
 """
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ import numpy as np
 import pandas as pd
 
 from .._text import tr_number
+from ._units import EVIDENCE_COLUMNS, DeclaredUnits, add_evidence
 
 SECTIONS = [
     ("balance", re.compile(r"^(Bilanço|Finansal Durum Tablosu)", re.I)),
@@ -34,7 +37,7 @@ PERIOD_TO_QUARTER = {"3 Aylık": 1, "6 Aylık": 2, "9 Aylık": 3, "Yıllık": 4}
 
 #: Output columns of :func:`parse_bytes`.
 COLUMNS = ["section", "row", "label", "current", "previous", "name", "code", "year", "period", "quarter",
-           "published", "statement_type", "source_file"]
+           "published", "statement_type", "source_file", *EVIDENCE_COLUMNS]
 
 
 def _unit_multiplier(u: str) -> float:
@@ -67,7 +70,9 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     sec = None
     ccur = cprev = None
     stype = None
-    seen: set = set()
+    proof = DeclaredUnits()
+    scope = 0  # legacy Raporlama Birimi belongs to each table and period column
+    raw = []
     mult = 1.0
     for i in range(1, len(v)):
         label = lab.iloc[i]
@@ -75,6 +80,7 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
             if rx.match(label) and all(pd.isna(x) or str(x).strip() == "" for x in v.iloc[i, 1:4]):
                 sec = nm
                 ccur = cprev = None
+                scope += 1
                 break
         if sec in _SKIP:
             continue
@@ -88,17 +94,18 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
             continue
         if label == "Raporlama Birimi" and ccur is not None:
             mult = _unit_multiplier(cells[ccur])
+            proof.declare((scope, "current"), cells[ccur])
+            proof.declare((scope, "previous"), cells[cprev] if cprev is not None else "")
             continue
         if label in ("Dönem", "") or ccur is None:
             continue
-        cur = tr_number(v.iat[i, ccur]) * mult
-        prv = (tr_number(v.iat[i, cprev]) if cprev is not None else np.nan) * mult
-        key = (sec, label)
-        if np.isnan(cur) and np.isnan(prv) and key in seen:
-            continue
+        raw_cur = tr_number(v.iat[i, ccur])
+        raw_prev = tr_number(v.iat[i, cprev]) if cprev is not None else np.nan
+        cur, prv = raw_cur * mult, raw_prev * mult
+        raw.append((raw_cur, raw_prev, proof.ref((scope, "current")), proof.ref((scope, "previous"))))
         rows.append((sec, i, label, cur, prv))
-        seen.add(key)
     d = pd.DataFrame(rows, columns=["section", "row", "label", "current", "previous"])
+    add_evidence(d, raw, proof, deduplicated=True)
     # the same line can appear in repeated empty template blocks: keep the filled one
     filled_mask = d[["current", "previous"]].notna().any(axis=1)
     filled = set(zip(d.section[filled_mask], d.label[filled_mask]))

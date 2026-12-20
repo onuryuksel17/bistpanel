@@ -131,7 +131,7 @@ def _firm(d: pd.DataFrame) -> pd.DataFrame:
     a["quarter"] = a.index % 4 + 1
     # a cash-flow statement without a dividend line means no dividend was paid
     a["ytd_dividends_paid"] = a.ytd_dividends_paid.where(a.ytd_dividends_paid.notna() | a.ytd_depreciation.isna(), 0)
-    q = {c: a[c] - a[c].shift(1).where(a.quarter > 1, 0.0) for c in FLOWS}
+    q = {c: a[c] - a[c].shift(1).where(a.quarter > 1, 0.0) for c in FLOWS if c in a}
 
     # working capital from the balance sheet: fallback when the cash-flow statement lacks the line
     wc_bs = (a.current_assets - a.cash.fillna(0)) - (a.current_liabilities - a.st_debt.fillna(0) - a.tax_payable.fillna(0))

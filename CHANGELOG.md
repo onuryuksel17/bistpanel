@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `kap.items.from_legacy` and `from_html` also return signed YTD operating profit (`ytd_operating_profit`) and operating cash flow (`ytd_cfo`) for recognized statement totals. These two items use separately verified TL units per statement (and per period column for legacy). Reparse saved long tables to supply the added unit evidence; absent, foreign or ambiguous declarations yield missing values, not guessed TL. The 0.4 raw numeric columns and other standard items retain their prior unit behavior. Missing or unrecognized labels remain missing, not zero; conflicting reported totals warn and stay missing. Existing quarterly-panel output columns are unchanged. Coverage of sector-specific templates is not implied.
+
 ## [0.4.0](https://pypi.org/project/bistpanel/0.4.0/) — 2026-12-19
 
 ### Upgrade notes

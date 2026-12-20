@@ -1,0 +1,269 @@
+"""All rows, issuer symbols, periods and amounts in these tests are invented."""
+
+import unicodedata
+from html import escape
+
+import pandas as pd
+import pytest
+
+from bistpanel import panel
+from bistpanel.kap import html, items, legacy
+
+from .conftest import xlsx_bytes
+
+FIELDS = ["ytd_operating_profit", "ytd_cfo"]
+SPELLINGS = [
+    ("ESAS FAALİYET KARI (ZARARI)", "İŞLETME FAALİYETLERİNDEN NAKİT AKIŞLARI"),
+    ("Faaliyet Karı/Zararı", "İşletme Faaliyetlerinden Kaynaklanan Net Nakit"),
+    ("Esas Faaliyet Kârı (Zararı)", "A. İşletme Faaliyetlerinden Nakit Akışları"),
+    ("Faaliyet Karı / Zararı", "İşletme Faaliyetlerinden Sağlanan Net Nakit"),
+    (unicodedata.normalize("NFD", "ESAS FAALİYET KÂRI (ZARARI)"), "isletme faaliyetlerinden nakit akislari"),
+]
+
+
+def item_rows(format_, sections, currency=None):
+    """Pass actual workbook/HTML bytes through the two supported parsers."""
+    if format_ == "legacy":
+        rows = [["ÖRNEK / SYNTH , 2009/3 Aylık [Konsolide] 30.04.2009 18:00:00"]]
+        for section, data in sections:
+            rows += [[section], [None, "Cari Dönem", "Önceki Dönem"], ["Raporlama Birimi", currency or "Bin TL", currency or "Bin TL"]]
+            rows += list(data)
+        parsed = legacy.parse_bytes(xlsx_bytes(rows), "MT_SYNTH.xls")
+        return items.from_legacy(parsed)
+    rows = [["Sunum Para Birimi", currency or "1.000 TL"]]
+    for section, data in sections:
+        rows.append(["", section])
+        # In HTML the last two numbers are single-quarter, not YTD.
+        rows += [["", label, "", current, previous, 19, 23] for label, current, previous in data]
+    table = "".join("<tr>" + "".join(f"<td>{escape(str(v)) if v is not None else ''}</td>" for v in row) + "</tr>" for row in rows)
+    return items.from_html(html.parse_bytes(f"<table>{table}</table>".encode(), "SYNTH_101_2019_1.xls"))
+
+
+@pytest.mark.parametrize("format_", ["html", "legacy"])
+@pytest.mark.parametrize("profit,cfo", SPELLINGS)
+def test_exact_reported_totals_are_signed_ytd_in_tl(format_, profit, cfo):
+    records = item_rows(format_, [
+        ("Finansal Durum Tablosu", [("TOPLAM VARLIKLAR", 100, 90), ("UZUN VADELİ YÜKÜMLÜLÜKLER", 18, 17),
+                                    (profit, 921, 919), (cfo, 920, 918)]),
+        ("Kar veya Zarar Tablosu", [(cfo, 819, 817), (profit, -6, 0)]),
+        ("Nakit Akış Tablosu", [(profit, 719, 717), (cfo, 0, -4), (cfo, 0, -4)]),
+    ])
+    assert records.iloc[0][FIELDS].tolist() == [-6000, 0]
+    if format_ == "legacy":
+        # Q1 previous YTD flows must not escape into the extra 2008 Q4 *stock* row.
+        assert records.iloc[2][FIELDS].tolist() == [0, -4000]
+        assert records.iloc[1][FIELDS].isna().all()
+
+
+@pytest.mark.parametrize("format_", ["html", "legacy"])
+def test_unreported_totals_not_guessed_from_subtotals(format_):
+    records = item_rows(format_, [
+        ("Finansal Durum Tablosu", [(SPELLINGS[0][0], 70, 71), (SPELLINGS[0][1], 80, 81)]),
+        ("Kar veya Zarar Tablosu", [("FİNANSMAN GİDERİ ÖNCESİ FAALİYET KARI (ZARARI)", 20, 21),
+                                   ("Esas Faaliyetlerden Diğer Gelirler", 22, 23)]),
+        ("Nakit Akış Tablosu", [("Faaliyetlerden Elde Edilen Nakit Akışları", 30, 31),
+                                ("Yatırım Faaliyetlerinden Nakit Akışları", 32, 33),
+                                ("- İşletme Faaliyetlerinden Nakit Akışları", 34, 35)]),
+    ])
+    assert records[FIELDS].isna().all().all()
+
+
+@pytest.mark.parametrize("format_", ["html", "legacy"])
+def test_conflict_is_reported_for_only_the_ambiguous_item(format_):
+    sections = [
+        ("Kar veya Zarar Tablosu", [(SPELLINGS[0][0], 10, 8), (SPELLINGS[1][0], 12, 8)]),
+        ("Nakit Akış Tablosu", [(SPELLINGS[0][1], 7, 6), (SPELLINGS[1][1], 7, 6)]),
+    ]
+    with pytest.warns(UserWarning, match="ytd_operating_profit"):
+        records = item_rows(format_, sections)
+    assert pd.isna(records.iloc[0].ytd_operating_profit) and records.iloc[0].ytd_cfo == 7000
+    if format_ == "legacy":
+        assert records.iloc[2][FIELDS].tolist() == [8000, 6000]
+
+
+def test_legacy_standalone_and_combined_income_templates():
+    profit, cfo = SPELLINGS[0]
+    records = item_rows("legacy", [
+        ("Kar veya Zarar Tablosu", [(profit, 3, 4)]),
+        ("Kapsamlı Gelir Tablosu", [(profit, 11, 12)]),
+        ("Nakit Akış Tablosu", [(cfo, 1, 2)]),
+    ])
+    assert records.iloc[0].ytd_operating_profit == 3000  # separate OCI statement cannot override P&L
+    combined = item_rows("legacy", [("Kapsamlı Gelir Tablosu", [(profit, 5, 6)])])
+    assert combined.iloc[0].ytd_operating_profit == 5000
+
+
+@pytest.mark.parametrize("format_", ["html", "legacy"])
+def test_unknown_currency_does_not_create_tl_flows(format_):
+    profit, cfo = SPELLINGS[0]
+    with pytest.warns(UserWarning, match="unverified unit"):
+        records = item_rows(format_, [
+            ("Kar veya Zarar Tablosu", [(profit, 9, 8)]),
+            ("Nakit Akış Tablosu", [(cfo, 7, 6)]),
+        ], currency="USD")
+    assert records[FIELDS].isna().all().all()
+
+
+def test_log_identifies_conflicting_html_filing_without_values():
+    profit, cfo = SPELLINGS[0]
+    with pytest.warns(UserWarning, match=r"ytd_cfo \(codes=SYNTH, notification_id=101\)"):
+        records = item_rows("html", [
+            ("Kar veya Zarar Tablosu", [(profit, 3, 4)]),
+            ("Nakit Akış Tablosu", [(cfo, 7, 6), (cfo, 2, 6)]),
+        ])
+    assert records.iloc[0].ytd_operating_profit == 3000 and pd.isna(records.iloc[0].ytd_cfo)
+
+
+def test_historical_item_schema_remains_accepted(html_statement):
+    # Older persisted extracts do not contain the new fields; existing public panel output must not break.
+    modern = items.from_html(html.parse_bytes(html_statement, "SYNTH_102_2019_1.xls"))
+    old = modern.drop(columns=FIELDS)
+    pd.testing.assert_frame_equal(panel.quarterly_panel(old), panel.quarterly_panel(modern))
+
+
+@pytest.mark.parametrize("format_", ["html", "legacy"])
+@pytest.mark.parametrize("unit,scale", [("Bin TL", 1000), ("1.000 TL", 1000), ("Milyon Türk Lirası", 1_000_000),
+                                         ("1.000.000 TRY", 1_000_000), ("TL", 1), ("1 TRY", 1)])
+def test_explicit_tl_sign_and_scale_only(format_, unit, scale):
+    profit, cfo = SPELLINGS[0]
+    rows = item_rows(format_, [("Kar veya Zarar Tablosu", [(profit, -3, 5)]), ("Nakit Akış Tablosu", [(cfo, 2, 6)])], currency=unit)
+    assert rows.iloc[0][FIELDS].tolist() == [-3 * scale, 2 * scale]
+    if format_ == "legacy":
+        assert rows.iloc[2][FIELDS].tolist() == [5 * scale, 6 * scale]
+
+
+@pytest.mark.parametrize("format_", ["html", "legacy"])
+@pytest.mark.parametrize("unit", ["Bin USD", "Milyon EUR", "Bin TL / USD", "0 TL", "1,000 TL"])
+def test_foreign_or_ambiguous_currency_is_not_tl(format_, unit):
+    profit, cfo = SPELLINGS[0]
+    with pytest.warns(UserWarning, match="unverified unit"):
+        rows = item_rows(format_, [("Kar veya Zarar Tablosu", [(profit, 2, 5)]), ("Nakit Akış Tablosu", [(cfo, 2, 6)])], currency=unit)
+    assert rows[FIELDS].isna().all().all()
+
+
+def test_legacy_units_must_be_declared_per_section_and_period():
+    profit, cfo = SPELLINGS[0]
+    book = [
+        ["ÖRNEK / SYNTH , 2009/3 Aylık [Konsolide] 30.04.2009 18:00:00"],
+        ["Bilanço"], ["", "Cari Dönem", "Önceki Dönem"], ["Raporlama Birimi", "Bin TL", "Bin TL"], ["TOPLAM VARLIKLAR", 15, 14],
+        ["Gelir Tablosu"], ["", "Cari Dönem", "Önceki Dönem"], ["Raporlama Birimi", "1.000 TL", "Bin USD"], [profit, 2, 2],
+        ["Nakit Akış Tablosu"], ["", "Cari Dönem", "Önceki Dönem"], [cfo, 2, 2],
+    ]
+    raw = legacy.parse_bytes(xlsx_bytes(book), "MT_SYNTH.xls")
+    with pytest.warns(UserWarning, match="unverified unit"):
+        frame = items.from_legacy(raw)
+    assert frame.iloc[0].ytd_operating_profit == 2000  # legacy 1.000 TL (not 2)
+    assert pd.isna(frame.iloc[2].ytd_operating_profit) and frame.ytd_cfo.isna().all()
+    # The 0.4 numeric columns retain their previous behavior; they are NOT evidence for the new items.
+    assert raw[raw.label.eq(profit)].current.item() == 2
+
+
+def test_legacy_repeated_section_declaration_conflict_invalidates_even_earlier_rows():
+    profit = SPELLINGS[0][0]
+    rows = [
+        ["ÖRNEK / SYNTH , 2009/3 Aylık [Konsolide] 30.04.2009 18:00:00"],
+        ["Gelir Tablosu"], ["", "Cari Dönem", "Önceki Dönem"], ["Raporlama Birimi", "TL", "Bin TL"],
+        [profit, 2, 2], ["Raporlama Birimi", "Bin TL", "Bin TL"], [profit, 2, 2],
+    ]
+    with pytest.warns(UserWarning, match="unverified unit"):
+        frame = items.from_legacy(legacy.parse_bytes(xlsx_bytes(rows), "MT_SYNTH.xls"))
+    assert pd.isna(frame.iloc[0].ytd_operating_profit) and frame.iloc[2].ytd_operating_profit == 2000
+
+
+def test_html_no_implicit_tl_no_leak_across_statements_or_later_headers():
+    profit, cfo = SPELLINGS[0]
+    # Mid-section late unit header after data rows must not backfill or validate either row.
+    mid = [
+        ["", "Kar veya Zarar Tablosu"], ["", profit, "", "2", "3"],
+        ["Sunum Para Birimi", "TL"], ["", "Hasılat", "", "5", "6"],
+        ["", "Nakit Akış Tablosu"], ["", cfo, "", "2", "3"],
+    ]
+    mid_table = "".join("<tr>" + "".join(f"<td>{s}</td>" for s in cells) + "</tr>" for cells in mid)
+    long_mid = html.parse_bytes(f"<table>{mid_table}</table>".encode(), "SYNTH_102_2019_1.xls")
+    assert long_mid.current.tolist() == [2, 5, 2]  # old API is unchanged
+    with pytest.warns(UserWarning, match="unverified unit"):
+        assert items.from_html(long_mid)[FIELDS].isna().all().all()
+
+    # A local unit declared inside one statement does not leak to a following undeclared statement.
+    scoped = [
+        ["", "Kar veya Zarar Tablosu"], ["Sunum Para Birimi", "TL"], ["", profit, "", "2", "3"],
+        ["", "Nakit Akış Tablosu"], ["", cfo, "", "4", "5"],
+    ]
+    scoped_table = "".join("<tr>" + "".join(f"<td>{s}</td>" for s in cells) + "</tr>" for cells in scoped)
+    long_scoped = html.parse_bytes(f"<table>{scoped_table}</table>".encode(), "SYNTH_102_2019_1.xls")
+    with pytest.warns(UserWarning, match="ytd_cfo"):
+        frame = items.from_html(long_scoped)
+    assert frame.iloc[0].ytd_operating_profit == 2 and pd.isna(frame.iloc[0].ytd_cfo)
+
+
+def test_html_real_kap_preamble_units_scope_to_following_statement():
+    profit, cfo = SPELLINGS[0]
+    # Real KAP HTML places "Sunum Para Birimi" before each statement title, including
+    # skipped comprehensive-income and trailing equity-changes sections.
+    rows = [
+        ["Sunum Para Birimi", "TL"], ["Finansal Tablo Niteliği", "Konsolide"],
+        ["", "Finansal Durum Tablosu"], ["", "TOPLAM VARLIKLAR", "", "100", "90"],
+        ["Sunum Para Birimi", "1.000 TL"], ["Finansal Tablo Niteliği", "Konsolide"],
+        ["", "Kar veya Zarar Tablosu"], ["", profit, "", "5", "4"],
+        ["Sunum Para Birimi", "TL"], ["Finansal Tablo Niteliği", "Konsolide"],
+        ["", "Diğer Kapsamlı Gelir Tablosu"], ["", "Diğer", "", "1", "1"],
+        ["Sunum Para Birimi", "USD"], ["Finansal Tablo Niteliği", "Konsolide"],
+        ["", "Nakit Akış Tablosu"], ["", cfo, "", "7", "6"],
+        ["Sunum Para Birimi", "TL"], ["Finansal Tablo Niteliği", "Konsolide"],
+        ["Özkaynaklar Değişim Tablosu"],
+    ]
+    table = "".join("<tr>" + "".join(f"<td>{s}</td>" for s in cells) + "</tr>" for cells in rows)
+    long = html.parse_bytes(f"<table>{table}</table>".encode(), "SYNTH_103_2022_4.xls")
+    with pytest.warns(UserWarning, match="ytd_cfo"):
+        frame = items.from_html(long)
+    # Income uses its own preceding 1.000 TL (not poisoned by USD cashflow or TL balance);
+    # USD cashflow stays unverified rather than falling back to TL balance/equity headers.
+    assert frame.iloc[0].ytd_operating_profit == 5000
+    assert pd.isna(frame.iloc[0].ytd_cfo)
+
+
+def test_html_preamble_unit_does_not_backfill_prior_undeclared_statement():
+    profit, cfo = SPELLINGS[0]
+    rows = [
+        ["", "Kar veya Zarar Tablosu"], ["", profit, "", "2", "3"],
+        ["Sunum Para Birimi", "1.000 TL"],
+        ["", "Nakit Akış Tablosu"], ["", cfo, "", "4", "5"],
+    ]
+    table = "".join("<tr>" + "".join(f"<td>{s}</td>" for s in cells) + "</tr>" for cells in rows)
+    long = html.parse_bytes(f"<table>{table}</table>".encode(), "SYNTH_104_2022_4.xls")
+    with pytest.warns(UserWarning, match="ytd_operating_profit"):
+        frame = items.from_html(long)
+    assert pd.isna(frame.iloc[0].ytd_operating_profit) and frame.iloc[0].ytd_cfo == 4000
+
+
+def test_html_conflicting_preamble_and_post_title_units_invalidate_statement():
+    profit = SPELLINGS[0][0]
+    rows = [
+        ["Sunum Para Birimi", "TL"],
+        ["", "Kar veya Zarar Tablosu"],
+        ["Sunum Para Birimi", "1.000 TL"],
+        ["", profit, "", "3", "4"],
+    ]
+    table = "".join("<tr>" + "".join(f"<td>{s}</td>" for s in cells) + "</tr>" for cells in rows)
+    long = html.parse_bytes(f"<table>{table}</table>".encode(), "SYNTH_105_2022_4.xls")
+    with pytest.warns(UserWarning, match="ytd_operating_profit"):
+        frame = items.from_html(long)
+    assert pd.isna(frame.iloc[0].ytd_operating_profit)
+
+
+def test_html_document_unit_and_section_override_are_scoped():
+    profit, cfo = SPELLINGS[0]
+    table = f"""<table>
+        <tr><td>Sunum Para Birimi</td><td>Bin TL</td></tr>
+        <tr><td></td><td>Kar veya Zarar Tablosu</td></tr>
+        <tr><td></td><td>{profit}</td><td></td><td>3</td><td>5</td></tr>
+        <tr><td></td><td>Nakit Akış Tablosu</td></tr>
+        <tr><td>Sunum Para Birimi</td><td>Milyon TL</td></tr>
+        <tr><td></td><td>{cfo}</td><td></td><td>2</td><td>6</td></tr>
+        </table>"""
+    long = html.parse_bytes(table.encode(), "SYNTH_102_2019_1.xls")
+    assert items.from_html(long).iloc[0][FIELDS].tolist() == [3000, 2_000_000]
+    # Prior saved long tables can still be read, but do not establish units for these two new outputs.
+    old = long.drop(columns=["verified_current_tl", "current_tl_status", "verified_previous_tl", "previous_tl_status"])
+    with pytest.warns(UserWarning, match="reparse"):
+        assert items.from_html(old)[FIELDS].isna().all().all()
