@@ -4,8 +4,8 @@ KAP bulk downloads name these files ``<CODES>_<notificationId>_<YYYY>_<Q>.xls`` 
 tables. Data rows look like ``['', label, note, current, previous, (current 3m, previous 3m)]``;
 section titles are rows with two cells. The "Sunum Para Birimi" row gives the unit.
 The established numeric columns retain their original conversion rules. The additional verified TL
-columns require an explicit, unambiguous currency/scale declaration. A document-wide declaration
-applies until a statement specifies its own; a statement declaration does not leak to the next one.
+columns require an explicit, unambiguous currency/scale declaration; see the topology in
+:func:`parse_bytes`. The legacy numeric columns are not proof of TL units.
 """
 from __future__ import annotations
 
@@ -52,8 +52,39 @@ def _enclosing_table(tr):
     return parent
 
 
+def _cells(tr):
+    return [re.sub(r"\s+", " ", x.text_content()).strip() for x in tr.xpath("./td|./th")]
+
+
+def _adjacent_unit_preamble(table):
+    """The only cross-table edge: an adjacent sibling containing just one unit row."""
+    prev = table.getprevious()
+    if prev is None or prev.tag != "table" or (prev.tail or "").strip():
+        return None
+    rows = prev.xpath(".//tr")
+    if len(rows) != 1 or prev.xpath(".//table"):
+        return None
+    # A caption, note or other text outside the row also makes this a mixed table.
+    content = [s.strip() for s in prev.itertext() if s.strip()]
+    if content != [s.strip() for s in rows[0].itertext() if s.strip()]:
+        return None
+    c = _cells(rows[0])
+    return tuple(c[1:]) if len(c) > 1 and c[0] == "Sunum Para Birimi" else None
+
+
 def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
-    """Parse one KAP HTML statement. ``file_name`` must follow the bulk-download naming scheme."""
+    """Parse a bulk-named KAP HTML filing; strict TL evidence follows physical tables.
+
+    A unit may precede a recognized title in the same table (no intervening data),
+    or follow that title before numeric rows. The sole cross-table exception is a
+    separate, unit-row-only, immediately preceding sibling table: its declaration
+    belongs to the first title only, never past data, another section or table.
+    A leading scope-0 default across sections is allowed only in a single-table
+    filing. After numeric rows, a same-table declaration must lead to a new title;
+    further numeric rows in that section instead make its unit ambiguous. Blank
+    numeric placeholders are not data. Headingless tables cannot verify amounts.
+    These rules govern the added TL evidence, not the historical numeric columns.
+    """
     import lxml.html
 
     m = FILE_NAME.match(file_name)
@@ -69,40 +100,37 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
     stype = None
     proof = DeclaredUnits()
     scope = 0  # 0 = before the first statement
-    section_table = None
+    tables = doc.xpath("//table")
+    allow_default = len(tables) == 1
+    adjacent = {t: labels for t in tables if (labels := _adjacent_unit_preamble(t)) is not None}
+    active_table = section_table = None
     section_has_numeric = False
-    pending_units: list[tuple[object, tuple[str, ...], bool]] = []
-    table_default_table = None
-    table_default_disabled = False
+    pending: list[tuple[str, ...]] = []
     raw = []
     rows = []
     for i, tr in enumerate(doc.xpath("//tr")):
-        c = [re.sub(r"\s+", " ", x.text_content()).strip() for x in tr.xpath("./td|./th")]
+        tbl = _enclosing_table(tr)
+        if tbl is not active_table:
+            # Drop evidence even when the new table has no title. The only permitted
+            # external preamble is consumed once; revisiting a nested table cannot replay it.
+            active_table, section_table = tbl, None
+            section_has_numeric = False
+            pending.clear()
+            if tbl in adjacent:
+                pending.append(adjacent.pop(tbl))
+        c = _cells(tr)
         if not c:
             continue
-        tbl = _enclosing_table(tr)
         if c[0] == "Sunum Para Birimi" and len(c) > 1:
             mult = _unit_multiplier(c[1])
-            labels = tuple(c[1:])
-            if scope == 0:
-                if table_default_table is None:
-                    table_default_table = tbl
-                elif table_default_table is not tbl:
-                    table_default_disabled = True
-                if not table_default_disabled and tbl is not None:
-                    proof.declare(0, *labels)
-                pending_units.append((tbl, labels, False))
-            elif tbl is section_table and not section_has_numeric:
-                # Same physical table as current section, before any numeric data row:
-                # attaches directly to this section (even after empty/dash rows).
-                proof.declare(scope, *labels)
-            else:
-                # Either a new physical table (preamble for the next section) or after numeric
-                # rows in the current section. If inside section_table, mark ownership so an
-                # orphaned trailing unit cannot cross into a different physical <table>.
-                table_default_disabled = True
-                owned_by_prev = tbl is section_table and tbl is not None
-                pending_units.append((tbl, labels, owned_by_prev))
+            if tbl is not None:
+                labels = tuple(c[1:])
+                if tbl is section_table and not section_has_numeric:
+                    proof.declare(scope, *labels)
+                else:
+                    pending.append(labels)
+                    if scope:
+                        allow_default = False
             continue
         if c[0] == "Finansal Tablo Niteliği" and len(c) > 1:
             stype = c[1]
@@ -114,11 +142,11 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
                     scope += 1
                     section_table = tbl
                     section_has_numeric = False
-                    for u_tbl, labels, owned_by_prev in pending_units:
-                        if owned_by_prev and u_tbl is not tbl:
-                            continue
+                    for labels in pending:
                         proof.declare(scope, *labels)
-                    pending_units.clear()
+                        if scope == 1 and allow_default:
+                            proof.declare(0, *labels)
+                    pending.clear()
                     break
             continue
         if len(c) >= 5 and c[0] == "" and any(x.startswith("Cari Dönem") for x in c[1:]):
@@ -126,28 +154,22 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
         if len(c) >= 5 and c[0] == "" and c[1]:
             vals = [tr_number(x) for x in c[3:7]]
             has_num = not all(np.isnan(v) for v in vals)
-            if scope > 0:
-                if pending_units:
-                    if section_has_numeric:
-                        # A unit declaration mid-section after numeric data rows is ambiguous.
+            local = tbl is not None and tbl is section_table
+            if has_num:
+                if local:
+                    if pending:
+                        # Two numeric runs with a declaration between them, but no new title.
                         proof.scales[scope] = None
-                    elif has_num:
-                        for u_tbl, labels, owned_by_prev in pending_units:
-                            if not (owned_by_prev and u_tbl is not tbl):
-                                proof.declare(scope, *labels)
-                    pending_units.clear()
-                if has_num:
                     section_has_numeric = True
+                elif scope == 0:
+                    allow_default = False
+                # A pre-title numeric row is a barrier even when legacy parsing skips it.
+                pending.clear()
             if sec in _SKIP or not has_num:
                 continue
             vals += [np.nan] * (4 - len(vals))
             rows.append((sec, i, c[1], c[2], *vals))
-            use_default = (
-                not table_default_disabled
-                and table_default_table is not None
-                and tbl is table_default_table
-            )
-            ref = proof.ref(scope, fallback=0 if use_default else None)
+            ref = proof.ref(scope, fallback=0 if allow_default else None) if local else None
             raw.append((vals[0], vals[1], ref, ref))
     d = pd.DataFrame(rows, columns=COLUMNS[:8])
     add_evidence(d, raw, proof)
