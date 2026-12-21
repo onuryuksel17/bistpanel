@@ -43,6 +43,7 @@ _SCOPE_NAMES = {
     "KONSOLIDE OLMAYAN": "STANDALONE", "SOLO": "STANDALONE",
     "STANDALONE": "STANDALONE", "NON-CONSOLIDATED": "STANDALONE",
 }
+_SCOPE_HEADERS = {"FINANSAL TABLO TURU", "FINANSAL TABLO TURU:", "FINANSAL TABLO TURU :"}
 PERIOD_TO_QUARTER = {"3 Aylık": 1, "6 Aylık": 2, "9 Aylık": 3, "Yıllık": 4}
 
 #: Output columns of :func:`parse_bytes`.
@@ -96,13 +97,30 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     previous_scopes: set[str] = set()
     if h and (key := _SCOPE_NAMES.get(_header_key(h["scope"]))):
         current_scopes.add(key)
+
+    def apply_scope(scope_cells):
+        nonlocal stype
+        # A spacer may hold the row label, but declarations must stay in the named period cells.
+        tokens = [_header_key(x) for x in scope_cells]
+        tags = [col for col, text in enumerate(tokens) if text in _SCOPE_HEADERS]
+        period_cols = {col for col in (ccur, cprev) if col is not None}
+        if (len(tags) != 1 or tags[0] >= min(period_cols)
+                or any(text for col, text in enumerate(tokens) if col not in period_cols and col != tags[0])):
+            raise ValueError("ambiguous legacy statement scope layout; unbound declaration or label")
+        for col, evidence in ((ccur, current_scopes), (cprev, previous_scopes)):
+            if col is not None and (declared := tokens[col]):
+                evidence.add(_SCOPE_NAMES.get(declared, declared))
+        if len(current_scopes) > 1:
+            raise ValueError("conflicting legacy statement scopes in the current period; one extract cannot represent multiple scopes")
+        stype = stype or scope_cells[ccur]
+
     # Track only contradictions in the *same physical period column*. Scales and
     # conversion still come exclusively from A0's mult/prev_mult, never a second parser.
     declarations = {}
     conflicts = set()
     observations = []
     cur_scope = prev_scope = None
-    pending = None
+    pending = pending_scope = None
     preheader_clear = True
     invalid_periods = set()
     filed_year = meta["year"]
@@ -110,13 +128,14 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     mult = prev_mult = np.nan
     for i in range(1, len(v)):
         previous_unit, pending = pending, None  # exactly adjacent rows, never across a blank or a section
+        before_scope, pending_scope = pending_scope, None
         label = lab.iloc[i]
         for nm, rx in SECTIONS:
             if rx.match(label) and all(pd.isna(x) or str(x).strip() == "" for x in v.iloc[i, 1:4]):
                 sec = nm
                 ccur = cprev = None
                 cur_scope = prev_scope = None
-                previous_unit = None
+                previous_unit = before_scope = None
                 preheader_clear = True
                 mult = prev_mult = np.nan
                 break
@@ -125,6 +144,8 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         cells = [str(x).strip() if pd.notna(x) else "" for x in v.iloc[i].tolist()]
         key = _header_key(label)
         role = [_header_key(x) for x in cells]
+        if before_scope is not None and "CARI DONEM" not in role:
+            raise ValueError("unbound legacy statement scope; expected an immediately adjacent period header")
         if role.count("CARI DONEM") > 1 or role.count("ONCEKI DONEM") > 1:
             raise ValueError("ambiguous legacy period header: repeated current or previous period columns")
         if "CARI DONEM" not in role and "ONCEKI DONEM" in role[1:]:
@@ -141,26 +162,21 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
                 prev_mult = np.nan
             ccur, cprev = new_cur, new_prev
             preheader_clear = False
+            if before_scope is not None:
+                apply_scope(before_scope)
             if previous_unit is None:
                 continue
             # This first period header names the physical cells of the immediately preceding declaration.
             # A declaration in an already active layout may never be rebound on a moved header.
             key, cells = "RAPORLAMA BIRIMI", previous_unit
 
-        if "FINANSAL TABLO TURU" in role and ccur is not None:
-            # The label may occupy the spacer/Dipnot cell, but the declarations must
-            # remain attached to the two physical columns named by the period header.
-            tag = role.index("FINANSAL TABLO TURU")
-            period_cols = {c for c in (ccur, cprev) if c is not None}
-            if (role.count("FINANSAL TABLO TURU") != 1 or tag >= min(period_cols)
-                    or any(text for col, text in enumerate(role) if col != tag and col not in period_cols)):
-                raise ValueError("ambiguous legacy statement scope layout; unbound declaration or label")
-            for col, evidence in ((ccur, current_scopes), (cprev, previous_scopes)):
-                if col is not None and (declared := _header_key(cells[col])):
-                    evidence.add(_SCOPE_NAMES.get(declared, declared))
-            if len(current_scopes) > 1:
-                raise ValueError("conflicting legacy statement scopes in the current period; one extract cannot represent multiple scopes")
-            stype = stype or cells[ccur]
+        if any(value in _SCOPE_HEADERS for value in role):
+            if ccur is None:
+                if not preheader_clear:
+                    raise ValueError("unbound legacy statement scope before a period header")
+                pending_scope = cells
+            else:
+                apply_scope(cells)
             continue
         if key == "RAPORLAMA BIRIMI" and ccur is None:
             if previous_unit is not None:
