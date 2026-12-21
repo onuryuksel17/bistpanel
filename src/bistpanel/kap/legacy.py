@@ -40,14 +40,17 @@ HEADER = re.compile(
 )
 # The issuer field may contain punctuation and slashes. Only inspect a code list
 # immediately before a filing period, never the filename or free-form scope.
-_TITLE_BEFORE_PERIOD = re.compile(r"^(.*),\s*\d{4}\s*/\s*(?:\d+\s+AYLIK|YILLIK)\s*\[")
+_TITLE_BEFORE_PERIOD = re.compile(r"^(.*),\s*\d{4}\s*/\s*(?:\d+\s+AYLIK|YILLIK)\s*\[", re.I)
 _CODE = r"[A-Z0-9]+(?:-[A-Z0-9]+)*"
 _CODE_SEP = r"(?:\s*[,;/+|&_]\s*|\s+-\s+|\s+)"
 _MULTI_CODE_TAIL = re.compile(rf"/\s*{_CODE}(?:{_CODE_SEP}{_CODE})+\s*$")
 
 
 def _check_codes(label):
-    if (title := _TITLE_BEFORE_PERIOD.match(_header_key(label))) and _MULTI_CODE_TAIL.search(title[1]):
+    # The reporting-period words are case-insensitive, but ticker tokens are
+    # native ASCII capitals. Folding an issuer such as “Taahhüt” creates a fake ticker.
+    raw_title = " ".join(unicodedata.normalize("NFC", label).split())
+    if (title := _TITLE_BEFORE_PERIOD.match(raw_title)) and _MULTI_CODE_TAIL.search(title[1]):
         raise ValueError("multiple_codes: legacy statements with more than one share code are not supported")
 
 
@@ -222,9 +225,9 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         v = pd.read_excel(io.BytesIO(b), header=None, dtype=object, keep_default_na=False)
     lab = v[0].map(lambda x: str(x).strip() if pd.notna(x) else "")
     h = HEADER.match(lab.iloc[0]) if len(lab) else None
-    # Even unsupported workbooks with a displaced identity row must not
-    # silently turn an explicit list of codes into a filename identity.
-    for possible_title in lab.iloc[:1] if h else lab[lab.str.contains("/", regex=False)]:
+    # Check displaced or repeated filing titles, not just a previously valid first
+    # one. An explicit code list must never become the filename or first issuer.
+    for possible_title in lab[lab.str.contains("/", regex=False) & lab.str.contains("[", regex=False)]:
         _check_codes(possible_title)
     base = os.path.basename(file_name.split("::")[-1])
     meta = dict(

@@ -156,3 +156,24 @@ def test_moved_explicit_multi_code_identity_never_falls_back_to_filename(ahead):
                                 *_section("Bilanço", ["TOPLAM VARLIKLAR", 100, 90])]
     with pytest.raises(ValueError, match="multiple_codes"):
         _parse(frame, title="BOŞ İLK SAYFA")
+
+@pytest.mark.parametrize("word", ["Taahhüt", "Otomotiv", "ÇİMENTO"])
+def test_issuer_component_does_not_become_an_ascii_share_code(word):
+    title = DEFAULT_TITLE.replace("KURGU / FICT", f"Deneme / {word} / FICT")
+    frame = _parse(_section("Bilanço", ["TOPLAM VARLIKLAR", 100, 90]), title=title)
+    assert frame.code.tolist() == ["FICT"] and frame.current.tolist() == [100]
+
+
+@pytest.mark.parametrize("codes", ["FICTA, FICTB", "FICTA / FICTB"])
+def test_repeated_title_does_not_hide_explicit_multiple_codes(codes):
+    first = _section("Bilanço", ["TOPLAM VARLIKLAR", 100, 90])
+    later = DEFAULT_TITLE.replace("KURGU / FICT", f"İkinci / {codes}")
+    with pytest.raises(ValueError, match="multiple_codes"):
+        _parse(first + [[later]] + _section("Gelir Tablosu", ["Hasılat", 51, 45]))
+
+
+def test_later_plain_comment_with_slashes_is_not_a_filing_title():
+    frame = _parse(_section("Bilanço", ["TOPLAM VARLIKLAR", 100, 90], ["AÇIKLAMA / ALFA / BETA"]))
+    assert frame.code.unique().tolist() == ["FICT"]
+    assert frame.loc[frame.label.eq("TOPLAM VARLIKLAR"), "current"].tolist() == [100]
+
