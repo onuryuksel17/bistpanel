@@ -3,7 +3,7 @@ import pytest
 
 from bistpanel import bulletin
 
-from .conftest import zip_bytes
+from .conftest import CSV_BULLETIN, zip_bytes
 
 
 def test_parse_csv_bulletin(csv_bulletin_zip):
@@ -42,7 +42,7 @@ def test_download_resumes_and_records_holidays(tmp_path):
         calls.append(url)
         if "20200101" in url:  # holiday: 404 for both sessions
             return None
-        return zip_bytes("synthetic.csv", b"fictional payload")
+        return zip_bytes("synthetic.csv", CSV_BULLETIN.encode())
 
     out = bulletin.download("2020-01-01", "2020-01-02", tmp_path, min_wait=0, max_wait=0, fetch=fake_fetch)
     assert out == {"downloaded": 1, "missing": 1, "skipped": 0, "failed": 0}
