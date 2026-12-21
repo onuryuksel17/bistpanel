@@ -8,7 +8,7 @@ import pytest
 
 from bistpanel import bulletin
 
-from .conftest import CSV_BULLETIN, zip_bytes
+from .conftest import CSV_BULLETIN, xlsx_bytes, zip_bytes
 
 DAY = "2020-01-02"
 KEY = "20200102"
@@ -154,3 +154,42 @@ def test_valid_excel_is_cached_and_parsed_unchanged(tmp_path, excel_bulletin_zip
     assert (dest / "thb202001021.zip").read_bytes() == body
     rows, bad = bulletin.parse_dir(dest)
     assert not bad and rows.code.tolist() == ["CCCCC.E"] and rows.close.tolist() == [2.55]
+
+@pytest.mark.parametrize("kind", ["blank-workbook", "header-only-csv", "damaged-csv-rows"])
+def test_readable_container_with_no_usable_bulletin_remains_retryable(tmp_path, caplog, kind):
+    header = "İŞLEM KODU;KAPANIŞ FİYATI\nTRADE CODE;CLOSE\n"
+    if kind == "blank-workbook":
+        body = zip_bytes("sheet.xlsx", xlsx_bytes([[]]))
+    else:
+        text = header + ('"unfinished CSV field' if kind == "damaged-csv-rows" else "")
+        body = zip_bytes("quotes.csv", text.encode())
+    assert _once(tmp_path, lambda _: body)["failed"] == 1
+    assert KEY in caplog.text and not list(tmp_path.iterdir())
+    assert _once(tmp_path, lambda _: ZIP)["downloaded"] == 1
+
+
+def test_dictionary_csv_before_real_bulletin_is_not_cached_as_the_bulletin(tmp_path):
+    body = _archive([("dictionary.csv", b"field;description\ncode;instrument code\n"),
+                     ("sample.CSV", CSV_BULLETIN.encode())])
+    assert _once(tmp_path, lambda _: body)["downloaded"] == 1
+    rows, bad = bulletin.parse_dir(tmp_path)
+    assert not bad and rows.close.tolist() == [10.4, 4.9, 1.0]
+
+
+@pytest.mark.parametrize("healthy_already_cached", [False, True])
+def test_unusable_old_sibling_does_not_block_parsing_the_good_other_session(tmp_path, healthy_already_cached):
+    damaged = tmp_path / "thb202001021.zip"
+    original = _archive([])
+    damaged.write_bytes(original)
+    other = tmp_path / "thb202001022.zip"
+    if healthy_already_cached:
+        other.write_bytes(ZIP)
+        assert _once(tmp_path, lambda _: pytest.fail("healthy second session is already cached"))["skipped"] == 1
+    else:
+        replies = iter([None, ZIP])
+        assert _once(tmp_path, lambda _: next(replies))["downloaded"] == 1
+    assert other.read_bytes() == ZIP and not (tmp_path / "missing.txt").exists()
+    rows, bad = bulletin.parse_dir(tmp_path)
+    assert not bad and rows.close.tolist() == [10.4, 4.9, 1.0]
+    backups = list(tmp_path.glob("thb202001021.zip.invalid-*"))
+    assert len(backups) == 1 and backups[0].read_bytes() == original
