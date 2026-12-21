@@ -120,3 +120,28 @@ def test_shifted_scope_label_with_stable_current_suppresses_all_incompatible_com
 def test_shifted_scope_label_with_matching_scopes_preserves_valid_comparatives():
     raw = legacy.parse_bytes(_shifted_scope_fixture([None, "FİNANSAL TABLO TÜRÜ", "KONSOLİDE", "KONSOLİDE"]), "MT_SYNTH.xls")
     assert raw.current.tolist() == [163, 7_000] and raw.previous.tolist() == [128, 5_000]
+
+
+@pytest.mark.parametrize("mode", ["trailing-colon", "immediately-before-header"])
+@pytest.mark.parametrize("current,previous", [("Solo", "Konsolide"), ("Konsolide", "Solo"), ("Konsolide", "Konsolide")])
+def test_exact_scope_label_variants_keep_physical_ownership(mode, current, previous):
+    h = [None, "Dipnot", "Cari Dönem", "Önceki Dönem"]
+    st = ["Finansal Tablo Türü" + (":" if mode == "trailing-colon" else ""), None, current, previous]
+    pair = [st, h] if mode == "immediately-before-header" else [h, st]
+    rows = [
+        ["ÖRNEK / SYNTH , 2009/3 Aylık [Konsolide] 30.04.2009 18:01:02"], ["Bilanço"], h,
+        ["Finansal Tablo Türü", None, "Konsolide", "Konsolide"], ["Raporlama Birimi", None, "TL", "TL"],
+        ["TOPLAM VARLIKLAR", None, 163, 128], ["Gelir Tablosu"], *pair,
+        ["Raporlama Birimi", None, "BinTL", "BinTL"], ["Satış Gelirleri", None, 7, 5],
+    ]
+    if current == "Solo":
+        with pytest.raises(ValueError, match="scope"):
+            legacy.parse_bytes(xlsx_bytes(rows), "MT_SYNTH.xls")
+    elif previous == "Solo":
+        with pytest.warns(UserWarning, match="previous.*scope"):
+            raw = legacy.parse_bytes(xlsx_bytes(rows), "MT_SYNTH.xls")
+        assert raw.current.tolist() == [163, 7_000] and raw.previous.isna().all()
+        assert raw.previous_tl_status.eq("unverified_scope").all()
+    else:
+        raw = legacy.parse_bytes(xlsx_bytes(rows), "MT_SYNTH.xls")
+        assert raw.current.tolist() == [163, 7_000] and raw.previous.tolist() == [128, 5_000]
