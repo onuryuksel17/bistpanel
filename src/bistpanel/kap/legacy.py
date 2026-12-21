@@ -50,11 +50,15 @@ COLUMNS = ["section", "row", "label", "current", "previous", "name", "code", "ye
            "published", "statement_type", "source_file", *_EVIDENCE]
 
 
+_THOUSAND_TL_SPELLINGS = frozenset({"Bin TL", "BinTL", "BİN TL", "Bin T.L.", "TL (Bin)", "1.000 TL"})
 _TL_UNIT = re.compile(r"(?:(BIN|MILYON|1\.000\.000|1\.000|1000000|1000|1) )?(?:TL|TRY|TURK LIRASI)")
 
 
 def _unit_multiplier(u: str) -> float:
     """Scale only a complete, unambiguous TL declaration; never convert FX."""
+    # New compact/punctuated spellings are literal: no fuzzy punctuation, case or currency expansion.
+    if isinstance(u, str) and u.strip() in _THOUSAND_TL_SPELLINGS:
+        return 1_000.0
     unit = _header_key(u)
     if unit.startswith("(") and unit.endswith(")"):
         unit = unit[1:-1].strip()
@@ -88,9 +92,10 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     sec = None
     ccur = cprev = None
     stype = None
-    scopes: set[str] = set()
+    current_scopes: set[str] = set()
+    previous_scopes: set[str] = set()
     if h and (key := _SCOPE_NAMES.get(ascii_upper(h["scope"]))):
-        scopes.add(key)
+        current_scopes.add(key)
     # Track only contradictions in the *same physical period column*. Scales and
     # conversion still come exclusively from A0's mult/prev_mult, never a second parser.
     declarations = {}
@@ -143,11 +148,11 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
             key, cells = "RAPORLAMA BIRIMI", previous_unit
 
         if key == "FINANSAL TABLO TURU" and ccur is not None:
-            for col in (ccur, cprev):
+            for col, evidence in ((ccur, current_scopes), (cprev, previous_scopes)):
                 if col is not None and (declared := ascii_upper(cells[col])):
-                    scopes.add(_SCOPE_NAMES.get(declared, declared))
-            if len(scopes) > 1:
-                raise ValueError("conflicting legacy statement scopes; one extract cannot represent multiple scopes")
+                    evidence.add(_SCOPE_NAMES.get(declared, declared))
+            if len(current_scopes) > 1:
+                raise ValueError("conflicting legacy statement scopes in the current period; one extract cannot represent multiple scopes")
             stype = stype or cells[ccur]
             continue
         if key == "RAPORLAMA BIRIMI" and ccur is None:
@@ -199,6 +204,14 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
             d.loc[conflict, [amount, status]] = [np.nan, "conflict"]
             d.loc[uncertain & counts.eq(0), status] = "unverified_unit"
             d.loc[bad_period & counts.eq(0), status] = "unverified_period"
+    # The long table and the historical 2008 backfill carry the current filing's single scope.
+    # Mixed or incompatible comparative declarations cannot be attached to that identity.
+    if previous_scopes and previous_scopes != current_scopes:
+        warnings.warn("previous statement scope is incompatible or mixed; comparative amounts left missing",
+                      UserWarning, stacklevel=2)
+        d["previous"] = np.nan
+        d["verified_previous_tl"] = np.nan
+        d.loc[[not np.isnan(record[1][0]) for record in observations], "previous_tl_status"] = "unverified_scope"
     # the same line can appear in repeated empty template blocks: keep the filled one
     filled_mask = d[["current", "previous"]].notna().any(axis=1)
     filled = set(zip(d.section[filled_mask], d.label[filled_mask]))
