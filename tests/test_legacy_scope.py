@@ -161,3 +161,85 @@ def test_scope_text_in_the_note_column_of_an_ordinary_row_is_not_a_declaration(l
     assert raw.statement_type.eq("Konsolide").all() and raw.loc[raw.label.eq("TOPLAM VARLIKLAR"), "current"].item() == 163
     if label == "Satış Gelirleri":
         assert raw.loc[raw.label.eq(label), ["current", "previous"]].iloc[0].tolist() == [11, 9]
+
+
+def _extended_scope_filing(header, scope, label="Satış Gelirleri"):
+    width = len(header)
+    values = [None] * width
+    values[0] = label
+    values[2] = 120
+    previous = next((i for i, value in enumerate(header) if str(value).startswith("Önceki Dönem")), None)
+    if previous is not None:
+        values[previous] = 110
+    unit = [None] * width
+    unit[0] = "Raporlama Birimi"
+    for i in range(2, width):
+        unit[i] = "TL"
+    return xlsx_bytes([
+        ["ÖRNEK / SYNTH , 2097/9 Aylık [Konsolide] 30.10.2097 18:01:02"],
+        ["Gelir Tablosu"], header, scope, unit, values,
+    ])
+
+
+def test_four_period_income_scope_accepts_repeated_consistent_declarations():
+    header = [None, "Dipnot Referansları", "Cari Dönem", "Önceki Dönem", "Cari Dönem 3 Aylık", "Önceki Dönem 3 Aylık"]
+    scope = ["Finansal Tablo Türü", None, "Konsolide", "Konsolide", "Konsolide", "Konsolide"]
+    raw = legacy.parse_bytes(_extended_scope_filing(header, scope), "MT_SYNTH.xls")
+    row = raw.loc[raw.label.eq("Satış Gelirleri")].iloc[0]
+    assert row.current == row.verified_current_tl == 120
+    assert row.previous == row.verified_previous_tl == 110
+    assert row.statement_type == "Konsolide"
+
+
+def test_four_period_income_scope_still_rejects_a_current_contradiction():
+    header = [None, "Dipnot Referansları", "Cari Dönem", "Önceki Dönem", "Cari Dönem 3 Aylık", "Önceki Dönem 3 Aylık"]
+    scope = ["Finansal Tablo Türü", None, "Konsolide", "Konsolide", "Solo", "Konsolide"]
+    with pytest.raises(ValueError, match="conflicting legacy statement scopes in the current period"):
+        legacy.parse_bytes(_extended_scope_filing(header, scope), "MT_SYNTH.xls")
+
+
+def test_bank_total_tp_yp_layout_binds_scope_to_total_columns():
+    header = [None, "Dipnot Referansları", "Cari Dönem Toplam", "Cari Dönem TP", "Cari Dönem YP",
+              "Önceki Dönem Toplam", "Önceki Dönem  TP", "Önceki Dönem YP"]
+    scope = ["Finansal Tablo Türü", None, "Konsolide", None, None, "Konsolide", None, None]
+    raw = legacy.parse_bytes(_extended_scope_filing(header, scope, "TOPLAM VARLIKLAR"), "MT_SYNTH.xls")
+    row = raw.loc[raw.label.eq("TOPLAM VARLIKLAR")].iloc[0]
+    assert row.current == row.verified_current_tl == 120
+    assert row.previous == row.verified_previous_tl == 110
+    assert row.statement_type == "Konsolide"
+
+
+def test_bank_layout_rejects_scope_contradiction_in_an_auxiliary_current_column():
+    header = [None, "Dipnot Referansları", "Cari Dönem Toplam", "Cari Dönem TP", "Cari Dönem YP",
+              "Önceki Dönem Toplam", "Önceki Dönem TP", "Önceki Dönem YP"]
+    scope = ["Finansal Tablo Türü", None, "Konsolide", "Solo", None, "Konsolide", None, None]
+    with pytest.raises(ValueError, match="conflicting legacy statement scopes in the current period"):
+        legacy.parse_bytes(_extended_scope_filing(header, scope), "MT_SYNTH.xls")
+
+
+@pytest.mark.parametrize("period", ["GG.AA.YYYY", "2097", "30.09.97"])
+def test_incomplete_period_spelling_requires_and_uses_matching_legacy_title(period):
+    rows = [
+        ["ÖRNEK / SYNTH , 2097/9 Aylık [Konsolide] 30.10.2097 18:01:02"],
+        ["Gelir Tablosu"], [None, "Cari Dönem", "Önceki Dönem"],
+        ["Raporlama Birimi", "TL", "TL"], ["Dönem", period, "30.09.96"],
+        ["Satış Gelirleri", 120, 110],
+    ]
+    raw = legacy.parse_bytes(xlsx_bytes(rows), "MT_SYNTH.xls")
+    row = raw.loc[raw.label.eq("Satış Gelirleri")].iloc[0]
+    assert row.current == row.verified_current_tl == 120
+    assert row.previous == row.verified_previous_tl == 110
+
+
+@pytest.mark.parametrize("period", ["2096", "30.09.96", "31.06.97"])
+def test_incomplete_or_invalid_period_spelling_cannot_overrule_legacy_title(period):
+    rows = [
+        ["ÖRNEK / SYNTH , 2097/9 Aylık [Konsolide] 30.10.2097 18:01:02"],
+        ["Gelir Tablosu"], [None, "Cari Dönem", "Önceki Dönem"],
+        ["Raporlama Birimi", "TL", "TL"], ["Dönem", period, "30.09.96"],
+        ["Satış Gelirleri", 120, 110],
+    ]
+    raw = legacy.parse_bytes(xlsx_bytes(rows), "MT_SYNTH.xls")
+    row = raw.loc[raw.label.eq("Satış Gelirleri")].iloc[0]
+    assert pd.isna(row.current) and pd.isna(row.verified_current_tl)
+    assert row.current_tl_status == "unverified_period"

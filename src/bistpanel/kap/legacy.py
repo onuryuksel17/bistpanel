@@ -16,6 +16,7 @@ import io
 import os
 import re
 import warnings
+from calendar import monthrange
 
 import numpy as np
 import pandas as pd
@@ -44,7 +45,58 @@ _SCOPE_NAMES = {
     "STANDALONE": "STANDALONE", "NON-CONSOLIDATED": "STANDALONE",
 }
 _SCOPE_HEADERS = {"FINANSAL TABLO TURU", "FINANSAL TABLO TURU:", "FINANSAL TABLO TURU :"}
+_PERIOD_HEADER = re.compile(r"(CARI|ONCEKI) DONEM(?: (3 AYLIK|TOPLAM|TP|YP))?")
 PERIOD_TO_QUARTER = {"3 Aylık": 1, "6 Aylık": 2, "9 Aylık": 3, "Yıllık": 4}
+
+
+def _period_layout(role):
+    """Return primary YTD columns and every physical column bound to each period."""
+    declarations = []
+    for col, text in enumerate(role):
+        match = _PERIOD_HEADER.fullmatch(text)
+        if match:
+            declarations.append((col, match[1], match[2] or ""))
+    if not declarations:
+        return None
+    primary = {}
+    columns = {"CARI": set(), "ONCEKI": set()}
+    styles = {}
+    for period in ("CARI", "ONCEKI"):
+        own = [record for record in declarations if record[1] == period]
+        columns[period] = {record[0] for record in own}
+        totals = [record for record in own if record[2] in {"", "TOPLAM"}]
+        if len(totals) > 1 or (own and not totals):
+            raise ValueError("ambiguous legacy period header: repeated or auxiliary-only current/previous period columns")
+        if not totals:
+            continue
+        col, _, style = totals[0]
+        primary[period] = col
+        styles[period] = style
+        allowed = {"", "3 AYLIK"} if not style else {"TOPLAM", "TP", "YP"}
+        if any(record[2] not in allowed for record in own):
+            raise ValueError("ambiguous legacy period header: incompatible period/currency columns")
+    if "ONCEKI" in primary and "CARI" not in primary:
+        raise ValueError("unsupported legacy period header without current column")
+    if len(set(styles.values())) > 1:
+        raise ValueError("ambiguous legacy period header: mixed current and previous layouts")
+    return primary.get("CARI"), primary.get("ONCEKI"), columns
+
+
+def _title_completed_period(value, year, quarter):
+    """Complete only explicitly incomplete legacy cells from a matching title period."""
+    text = _header_key(value)
+    if not year or not quarter or not 1 <= quarter <= 4:
+        return text
+    end = f"{monthrange(year, 3 * quarter)[1]:02d}.{3 * quarter:02d}.{year:04d}"
+    if text in {"GG.AA.YYYY", "GG/AA/YYYY", "GG-AA-YYYY"} or text == f"{year:04d}":
+        return end
+    match = re.fullmatch(r"(\d{1,2})\s*[./-]\s*(\d{1,2})\s*[./-]\s*(\d{2})", text)
+    if match and int(match[3]) == year % 100:
+        candidate = f"{int(match[1]):02d}.{int(match[2]):02d}.{year:04d}"
+        if candidate == end:
+            return end
+    return text
+
 
 #: Output columns of :func:`parse_bytes`.
 COLUMNS = ["section", "row", "label", "current", "previous", "name", "code", "year", "period", "quarter",
@@ -92,6 +144,7 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     rows = []
     sec = None
     ccur = cprev = None
+    scope_columns = {"CARI": set(), "ONCEKI": set()}
     stype = None
     current_scopes: set[str] = set()
     previous_scopes: set[str] = set()
@@ -103,16 +156,17 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         # A spacer may hold the row label, but declarations must stay in the named period cells.
         tokens = [_header_key(x) for x in scope_cells]
         tags = [col for col, text in enumerate(tokens) if text in _SCOPE_HEADERS]
-        period_cols = {col for col in (ccur, cprev) if col is not None}
+        period_cols = scope_columns["CARI"] | scope_columns["ONCEKI"]
         if (len(tags) != 1 or tags[0] >= min(period_cols)
                 or any(text for col, text in enumerate(tokens) if col not in period_cols and col != tags[0])):
             raise ValueError("ambiguous legacy statement scope layout; unbound declaration or label")
-        for col, evidence in ((ccur, current_scopes), (cprev, previous_scopes)):
-            if col is not None and (declared := tokens[col]):
-                evidence.add(_SCOPE_NAMES.get(declared, declared))
+        for period, evidence in (("CARI", current_scopes), ("ONCEKI", previous_scopes)):
+            for col in scope_columns[period]:
+                if declared := tokens[col]:
+                    evidence.add(_SCOPE_NAMES.get(declared, declared))
         if len(current_scopes) > 1:
             raise ValueError("conflicting legacy statement scopes in the current period; one extract cannot represent multiple scopes")
-        stype = stype or scope_cells[ccur]
+        stype = stype or next((scope_cells[col] for col in sorted(scope_columns["CARI"]) if scope_cells[col]), "")
 
     # Track only contradictions in the *same physical period column*. Scales and
     # conversion still come exclusively from A0's mult/prev_mult, never a second parser.
@@ -134,6 +188,7 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
             if rx.match(label) and all(pd.isna(x) or str(x).strip() == "" for x in v.iloc[i, 1:4]):
                 sec = nm
                 ccur = cprev = None
+                scope_columns = {"CARI": set(), "ONCEKI": set()}
                 cur_scope = prev_scope = None
                 previous_unit = before_scope = None
                 preheader_clear = True
@@ -144,15 +199,11 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         cells = [str(x).strip() if pd.notna(x) else "" for x in v.iloc[i].tolist()]
         key = _header_key(label)
         role = [_header_key(x) for x in cells]
-        if before_scope is not None and "CARI DONEM" not in role:
+        layout = _period_layout(role)
+        if before_scope is not None and (layout is None or layout[0] is None):
             raise ValueError("unbound legacy statement scope; expected an immediately adjacent period header")
-        if role.count("CARI DONEM") > 1 or role.count("ONCEKI DONEM") > 1:
-            raise ValueError("ambiguous legacy period header: repeated current or previous period columns")
-        if "CARI DONEM" not in role and "ONCEKI DONEM" in role[1:]:
-            raise ValueError("unsupported legacy period header without current column")
-        if "CARI DONEM" in role:
-            new_cur = role.index("CARI DONEM")
-            new_prev = role.index("ONCEKI DONEM") if "ONCEKI DONEM" in role else None
+        if layout is not None:
+            new_cur, new_prev, new_scope_columns = layout
             # A declaration belongs to this period at this physical column.
             if new_cur != ccur:
                 cur_scope = (i, "current")
@@ -161,6 +212,7 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
                 prev_scope = (i, "previous")
                 prev_mult = np.nan
             ccur, cprev = new_cur, new_prev
+            scope_columns = new_scope_columns
             preheader_clear = False
             if before_scope is not None:
                 apply_scope(before_scope)
@@ -197,7 +249,8 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         if key == "DONEM" and ccur is not None and sec in {"income", "cashflow", "comprehensive"}:
             for col, scope, prefix, year in ((ccur, cur_scope, "CARI", filed_year), (cprev, prev_scope, "ONCEKI", (filed_year or 0) - 1)):
                 if col is not None and cells[col]:
-                    period_label = f"{prefix} DONEM {_header_key(cells[col])}"
+                    period_text = _title_completed_period(cells[col], year, filed_quarter)
+                    period_label = f"{prefix} DONEM {period_text}"
                     if not _flow_window(period_label, prefix, year, filed_quarter)[0]:
                         invalid_periods.add(scope)
             continue
