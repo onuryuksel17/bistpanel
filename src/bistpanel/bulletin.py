@@ -1,12 +1,12 @@
 """Borsa Istanbul daily equity market bulletins ("thb" archive).
 
-The exchange publishes one zip per trading day. Up to about 2016 the bulletin is an Excel workbook
-(one sheet per market segment, sometimes two sessions per day); later it is a ``;``-separated CSV
+Before 30 November 2015 the bulletin is an Excel workbook per trading session
+(one sheet per market segment, up to two sessions per day); later it is a ``;``-separated CSV
 with a Turkish header line followed by an English header line.
 
 :func:`download` mirrors the archive politely (serial requests, random waits, back-off on
-429/5xx, on-disk cache, remembered holidays). :func:`parse_zip` / :func:`parse_dir` turn the
-files into one long table with one row per instrument and day.
+429/5xx, on-disk cache, remembered holidays). :func:`parse_zip` reads one file, which may
+cover just one session. Use :func:`parse_dir` for one row per instrument and trading day.
 
 Prices in the bulletins are **raw**: they are not adjusted for splits, bonus issues or dividends.
 See :mod:`bistpanel.actions` for building adjusted return series.
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import http.client
 import io
+import json
 import logging
 import os
 import random
@@ -26,7 +27,8 @@ import urllib.request
 import warnings
 import zipfile
 from collections.abc import Callable, Iterable
-from datetime import date
+from datetime import date, timedelta
+from itertools import groupby
 from pathlib import Path
 
 import numpy as np
@@ -41,8 +43,20 @@ USER_AGENT = "bistpanel (academic research; low request rate)"
 
 #: Output columns of the parser. ``ca``, ``ref``, ``b100`` and ``mkt`` exist only in the CSV era.
 COLUMNS = ["code", "date", "prev", "open", "low", "high", "close", "vwap", "value", "volume", "ca", "ref", "b100", "mkt"]
-_NUMERIC = ["prev", "open", "low", "high", "close", "vwap", "value", "volume", "ref"]
+COLUMNS += ["zero_close", "session_issue"]
+_NUMERIC = ["prev", "open", "low", "high", "close", "vwap", "daily_vwap", "value", "volume", "ref"]
 _CODE = re.compile(r"^[A-Z0-9]{3,6}\.[A-Z]{1,2}$")
+_CSV_START = "20151130"
+_CACHE = ".thb-validated-v1.json"
+_NO_SECOND = "notice: second session cancelled"
+
+
+class _SessionNotice(ValueError):
+    """An explicit single-cell second-session cancellation notice."""
+
+
+class _SheetConflict(ValueError):
+    """Two workbook sheets supply contradictory observations."""
 
 
 # --------------------------------------------------------------------------- download
@@ -60,6 +74,8 @@ def _read_bulletin_member(archive: zipfile.ZipFile) -> pd.DataFrame:
             kind = "CSV" if lower.endswith(".csv") else "workbook"
             try:
                 rows = _parse_csv(body, require_header=True) if kind == "CSV" else _parse_excel(body)
+            except (_SheetConflict, _SessionNotice):
+                raise
             except Exception as exc:  # CSV/Excel engines use different exceptions for malformed input
                 raise ValueError(f"unreadable bulletin {kind} ({type(exc).__name__})") from exc
             # A summary/footer is not evidence of an instrument. Keep original rows unchanged,
@@ -69,8 +85,12 @@ def _read_bulletin_member(archive: zipfile.ZipFile) -> pd.DataFrame:
             if not any(code not in totals for code in codes):
                 raise ValueError(f"empty or unrecognized bulletin {kind}: no instrument rows")
             return rows
+        except _SheetConflict:
+            raise
         except Exception as exc:  # a damaged member or workbook need not be the only candidate
             reasons.append(str(exc))
+    if reasons == [_NO_SECOND]:
+        raise _SessionNotice(_NO_SECOND)
     raise ValueError("; ".join(dict.fromkeys(reasons)) or "no bulletin member (expected CSV, XLS or XLSX)")
 
 
@@ -85,6 +105,8 @@ def _zip_problem(value: object) -> str | None:
     try:
         with zipfile.ZipFile(source) as archive:
             _read_bulletin_member(archive)
+    except _SessionNotice:
+        return _NO_SECOND
     except (PermissionError, IsADirectoryError, FileNotFoundError):
         raise  # an inaccessible local path is not evidence of a damaged archive
     except Exception as exc:
@@ -92,17 +114,52 @@ def _zip_problem(value: object) -> str | None:
     return None
 
 
-def _inspect_cache(dest: Path, key: str) -> tuple[bool, list[Path]]:
-    healthy, invalid = False, []
+def _load_cache(dest: Path) -> dict:
+    try:
+        entries = json.loads((dest / _CACHE).read_text(encoding="utf-8"))
+        if isinstance(entries, dict):
+            return entries
+    except FileNotFoundError:
+        return {}
+    except (ValueError, OSError):
+        pass
+    log.warning("Ignoring unreadable bulletin validation cache in %s", dest)
+    return {}
+
+
+def _write_text(path: Path, text: str) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        staged = Path(tmp.name)
+    try:
+        staged.write_text(text, encoding="utf-8")
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _stamp(path: Path, *, single: bool = False) -> list:
+    stat = path.stat()
+    return [stat.st_size, stat.st_mtime_ns, single]
+
+
+def _inspect_cache(dest: Path, key: str, entries: dict) -> tuple[dict[int, Path], list[Path]]:
+    healthy, invalid = {}, []
     for session in (1, 2):
         path = dest / f"thb{key}{session}.zip"
-        if path.exists():
+        try:
+            stamp = _stamp(path)
+        except FileNotFoundError:
+            entries.pop(path.name, None)
+            continue
+        if entries.get(path.name) not in (stamp, [*stamp[:2], True]):
             reason = _zip_problem(path)
-            if reason is None:
-                healthy = True
-            else:
+            if reason is not None:
+                entries.pop(path.name, None)
                 log.warning("Ignoring invalid cached bulletin %s: %s", path.name, reason)
                 invalid.append(path)
+                continue
+            entries[path.name] = stamp
+        healthy[session] = path
     return healthy, invalid
 
 
@@ -135,6 +192,8 @@ def _fetch(url: str, timeout: float = 60, tries: int = 4) -> bytes | None | str:
             reason = _zip_problem(b)
             if reason is None:
                 return b
+            if reason == _NO_SECOND and url.endswith("2.zip"):
+                return _NO_SECOND
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 return None
