@@ -13,13 +13,13 @@ See :mod:`bistpanel.actions` for building adjusted return series.
 """
 from __future__ import annotations
 
-import csv
 import http.client
 import io
 import logging
 import os
 import random
 import re
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -46,19 +46,32 @@ _CODE = re.compile(r"^[A-Z0-9]{3,6}\.[A-Z]{1,2}$")
 
 
 # --------------------------------------------------------------------------- download
-def _read_bulletin_member(archive: zipfile.ZipFile) -> tuple[str, bytes]:
-    """Read the first supported non-directory member completely (including its CRC)."""
+def _read_bulletin_member(archive: zipfile.ZipFile) -> pd.DataFrame:
+    """Return the first readable bulletin, not a directory, companion or empty document."""
+    reasons = []
     for member in archive.infolist():
-        if not member.is_dir() and member.filename.lower().endswith((".csv", ".xls", ".xlsx")):
-            body = archive.read(member)
+        lower = member.filename.lower()
+        if member.is_dir() or not lower.endswith((".csv", ".xls", ".xlsx")):
+            continue
+        try:
+            body = archive.read(member)  # read to EOF: validates the member's CRC
             if not body:
                 raise ValueError("empty bulletin member")
-            return member.filename, body
-    raise ValueError("no bulletin member (expected CSV, XLS or XLSX)")
+            kind = "CSV" if lower.endswith(".csv") else "workbook"
+            try:
+                rows = _parse_csv(body, require_header=True) if kind == "CSV" else _parse_excel(body)
+            except Exception as exc:  # CSV/Excel engines use different exceptions for malformed input
+                raise ValueError(f"unreadable bulletin {kind} ({type(exc).__name__})") from exc
+            if rows.empty or not rows["code"].dropna().astype(str).str.strip().ne("").any():
+                raise ValueError(f"empty or unrecognized bulletin {kind}: no instrument rows")
+            return rows
+        except Exception as exc:  # a damaged member or workbook need not be the only candidate
+            reasons.append(str(exc))
+    raise ValueError("; ".join(dict.fromkeys(reasons)) or "no bulletin member (expected CSV, XLS or XLSX)")
 
 
 def _zip_problem(value: object) -> str | None:
-    """None for a readable bulletin container, otherwise a diagnostic; never infer absence."""
+    """None for a readable bulletin, otherwise a diagnostic; never infer absence."""
     if isinstance(value, Path):
         source = value
     elif isinstance(value, bytes) and value.startswith(b"PK"):
@@ -67,35 +80,40 @@ def _zip_problem(value: object) -> str | None:
         return "response is not a ZIP"
     try:
         with zipfile.ZipFile(source) as archive:
-            name, body = _read_bulletin_member(archive)
-        if name.lower().endswith(".csv"):
-            # Match the CSV reader's identifier, not a vendor-specific basename or trading date.
-            header = io.BytesIO(body).readline().decode("utf-8-sig", errors="replace")
-            columns = next(csv.reader([header], delimiter=";"), [])
-            if "ISLEM KODU" not in {ascii_upper(c) for c in columns}:
-                return "unrecognized bulletin CSV header"
-        else:
-            # Let pandas detect BIFF/OOXML from content (historic .xls can contain either).
-            try:
-                with pd.ExcelFile(io.BytesIO(body)) as book:
-                    if not book.sheet_names:
-                        return "bulletin workbook has no sheets"
-            except Exception as exc:  # pandas dispatches to different workbook engines
-                return f"unreadable bulletin workbook ({type(exc).__name__})"
-    except Exception as exc:  # malformed ZIP directory, compressed stream or failed local read
+            _read_bulletin_member(archive)
+    except (PermissionError, IsADirectoryError, FileNotFoundError):
+        raise  # an inaccessible local path is not evidence of a damaged archive
+    except Exception as exc:
         return f"unreadable bulletin ZIP: {exc}"
     return None
 
 
-def _has_cached_bulletin(dest: Path, key: str) -> bool:
+def _inspect_cache(dest: Path, key: str) -> tuple[bool, list[Path]]:
+    healthy, invalid = False, []
     for session in (1, 2):
         path = dest / f"thb{key}{session}.zip"
         if path.exists():
             reason = _zip_problem(path)
             if reason is None:
-                return True
-            log.warning("Ignoring invalid cached bulletin %s: %s", path.name, reason)
-    return False
+                healthy = True
+            else:
+                log.warning("Ignoring invalid cached bulletin %s: %s", path.name, reason)
+                invalid.append(path)
+    return healthy, invalid
+
+
+def _retire_invalid_siblings(invalid: list[Path], replaced: Path | None = None) -> None:
+    """Only after a good session is available, preserve stale siblings outside parse_dir's ZIP glob."""
+    for path in invalid:
+        if path != replaced:
+            fd, backup = tempfile.mkstemp(prefix=path.name + ".invalid-", dir=path.parent)
+            os.close(fd)
+            try:
+                path.replace(backup)
+            except OSError:
+                Path(backup).unlink()
+                raise
+            log.warning("Kept invalid session %s as %s", path.name, Path(backup).name)
 
 
 def _fetch(url: str, timeout: float = 60, tries: int = 4) -> bytes | None | str:
@@ -142,7 +160,9 @@ def download(
     success, None only for confirmed absence, or 'FAIL' for uncertain retrieval.
     The default fetcher recognizes HTTP 404 as absence; unrecognized response bodies,
     network errors and other HTTP statuses are not negative-cached. Both session
-    variants must be confirmed absent. Please keep the waits: the archive is a public service.
+    variants must be confirmed absent. If an old invalid session has a usable sibling,
+    its bytes are preserved in a distinct ``.invalid-*`` file outside the parser glob.
+    Please keep the waits: the archive is a public service.
 
     Returns a summary dict with counts of ``downloaded``, ``missing``, ``skipped`` and ``failed`` days.
     """
@@ -153,7 +173,12 @@ def download(
     out = {"downloaded": 0, "missing": 0, "skipped": 0, "failed": 0}
     for t in pd.bdate_range(start, end):
         key = t.strftime("%Y%m%d")
-        if key in missing or _has_cached_bulletin(dest, key):
+        if key in missing:
+            out["skipped"] += 1
+            continue
+        healthy, invalid = _inspect_cache(dest, key)
+        if healthy:
+            _retire_invalid_siblings(invalid)
             out["skipped"] += 1
             continue
         got: bool | None = False
@@ -175,7 +200,9 @@ def download(
                 log.warning("Bulletin %s session %s: %s", key, s, reason)
                 got = None
                 break
-            (dest / f"thb{key}{s}.zip").write_bytes(b)
+            target = dest / f"thb{key}{s}.zip"
+            target.write_bytes(b)
+            _retire_invalid_siblings(invalid, replaced=target)
             got = True
             break
         if got is True:
@@ -241,12 +268,14 @@ def _parse_excel(b: bytes) -> pd.DataFrame:
     return pd.concat(out, ignore_index=True) if out else pd.DataFrame()
 
 
-def _parse_csv(b: bytes) -> pd.DataFrame:
+def _parse_csv(b: bytes, *, require_header: bool = False) -> pd.DataFrame:
     txt = b[3:].decode("utf-8") if b[:3] == b"\xef\xbb\xbf" else b.decode("utf-8", errors="replace")
     lines = txt.splitlines()
     # line 0: Turkish header, line 1: English header, then data
     d = pd.read_csv(io.StringIO("\n".join([lines[0]] + lines[2:])), sep=";", dtype=str)
     d.columns = [ascii_upper(c) for c in d.columns]
+    if require_header and not {"ISLEM KODU", "KAPANIS FIYATI"}.issubset(d.columns):
+        raise ValueError("unrecognized bulletin CSV header")
 
     def g(c: str):
         return d[c] if c in d else np.nan
@@ -264,6 +293,10 @@ def _parse_csv(b: bytes) -> pd.DataFrame:
 def parse_bytes(b: bytes, member_name: str, date: pd.Timestamp | str) -> pd.DataFrame:
     """Parse one bulletin file (the content of the zip) into the long format."""
     d = _parse_csv(b) if member_name.lower().endswith(".csv") else _parse_excel(b)
+    return _with_date_and_numbers(d, date)
+
+
+def _with_date_and_numbers(d: pd.DataFrame, date: pd.Timestamp | str) -> pd.DataFrame:
     if d.empty:
         return d
     d["code"] = d["code"].astype(str).str.strip()
@@ -279,8 +312,8 @@ def parse_zip(path: str | os.PathLike) -> pd.DataFrame:
     path = Path(path)
     date = pd.Timestamp(path.name[3:11])
     with zipfile.ZipFile(path) as z:
-        name, b = _read_bulletin_member(z)
-    return parse_bytes(b, name, date)
+        rows = _read_bulletin_member(z)
+    return _with_date_and_numbers(rows, date)
 
 
 def parse_dir(
