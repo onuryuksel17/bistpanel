@@ -62,7 +62,11 @@ def _read_bulletin_member(archive: zipfile.ZipFile) -> pd.DataFrame:
                 rows = _parse_csv(body, require_header=True) if kind == "CSV" else _parse_excel(body)
             except Exception as exc:  # CSV/Excel engines use different exceptions for malformed input
                 raise ValueError(f"unreadable bulletin {kind} ({type(exc).__name__})") from exc
-            if rows.empty or not rows["code"].dropna().astype(str).str.strip().ne("").any():
+            # A summary/footer is not evidence of an instrument. Keep original rows unchanged,
+            # and do not require equity-only codes or a nonmissing trade/price.
+            totals = {"", "TOPLAM", "ARA TOPLAM", "GENEL TOPLAM", "TOTAL", "SUBTOTAL", "GRAND TOTAL"}
+            codes = rows["code"].dropna().map(ascii_upper).str.rstrip(" :") if not rows.empty else ()
+            if not any(code not in totals for code in codes):
                 raise ValueError(f"empty or unrecognized bulletin {kind}: no instrument rows")
             return rows
         except Exception as exc:  # a damaged member or workbook need not be the only candidate
