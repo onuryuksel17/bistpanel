@@ -170,7 +170,8 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
             # A declaration in an already active layout may never be rebound on a moved header.
             key, cells = "RAPORLAMA BIRIMI", previous_unit
 
-        if any(value in _SCOPE_HEADERS for value in role):
+        # Only a row label declares scope. The same words inside an ordinary item's Dipnot cell do not.
+        if next((value for value in role if value), "") in _SCOPE_HEADERS:
             if ccur is None:
                 if not preheader_clear:
                     raise ValueError("unbound legacy statement scope before a period header")
