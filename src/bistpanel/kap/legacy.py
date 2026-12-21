@@ -20,7 +20,7 @@ import warnings
 import numpy as np
 import pandas as pd
 
-from .._text import ascii_upper, tr_number
+from .._text import tr_number
 from .items import _EVIDENCE, _flow_window, _header_key, _tl_observation
 
 SECTIONS = [
@@ -43,6 +43,7 @@ _SCOPE_NAMES = {
     "KONSOLIDE OLMAYAN": "STANDALONE", "SOLO": "STANDALONE",
     "STANDALONE": "STANDALONE", "NON-CONSOLIDATED": "STANDALONE",
 }
+_SCOPE_HEADERS = {"FINANSAL TABLO TURU", "FINANSAL TABLO TURU:", "FINANSAL TABLO TURU :"}
 PERIOD_TO_QUARTER = {"3 Aylık": 1, "6 Aylık": 2, "9 Aylık": 3, "Yıllık": 4}
 
 #: Output columns of :func:`parse_bytes`.
@@ -50,11 +51,15 @@ COLUMNS = ["section", "row", "label", "current", "previous", "name", "code", "ye
            "published", "statement_type", "source_file", *_EVIDENCE]
 
 
+_THOUSAND_TL_SPELLINGS = frozenset({"Bin TL", "BinTL", "BİN TL", "Bin T.L.", "TL (Bin)", "1.000 TL"})
 _TL_UNIT = re.compile(r"(?:(BIN|MILYON|1\.000\.000|1\.000|1000000|1000|1) )?(?:TL|TRY|TURK LIRASI)")
 
 
 def _unit_multiplier(u: str) -> float:
     """Scale only a complete, unambiguous TL declaration; never convert FX."""
+    # New compact/punctuated spellings are literal: no fuzzy punctuation, case or currency expansion.
+    if isinstance(u, str) and u.strip() in _THOUSAND_TL_SPELLINGS:
+        return 1_000.0
     unit = _header_key(u)
     if unit.startswith("(") and unit.endswith(")"):
         unit = unit[1:-1].strip()
@@ -88,16 +93,34 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     sec = None
     ccur = cprev = None
     stype = None
-    scopes: set[str] = set()
-    if h and (key := _SCOPE_NAMES.get(ascii_upper(h["scope"]))):
-        scopes.add(key)
+    current_scopes: set[str] = set()
+    previous_scopes: set[str] = set()
+    if h and (key := _SCOPE_NAMES.get(_header_key(h["scope"]))):
+        current_scopes.add(key)
+
+    def apply_scope(scope_cells):
+        nonlocal stype
+        # A spacer may hold the row label, but declarations must stay in the named period cells.
+        tokens = [_header_key(x) for x in scope_cells]
+        tags = [col for col, text in enumerate(tokens) if text in _SCOPE_HEADERS]
+        period_cols = {col for col in (ccur, cprev) if col is not None}
+        if (len(tags) != 1 or tags[0] >= min(period_cols)
+                or any(text for col, text in enumerate(tokens) if col not in period_cols and col != tags[0])):
+            raise ValueError("ambiguous legacy statement scope layout; unbound declaration or label")
+        for col, evidence in ((ccur, current_scopes), (cprev, previous_scopes)):
+            if col is not None and (declared := tokens[col]):
+                evidence.add(_SCOPE_NAMES.get(declared, declared))
+        if len(current_scopes) > 1:
+            raise ValueError("conflicting legacy statement scopes in the current period; one extract cannot represent multiple scopes")
+        stype = stype or scope_cells[ccur]
+
     # Track only contradictions in the *same physical period column*. Scales and
     # conversion still come exclusively from A0's mult/prev_mult, never a second parser.
     declarations = {}
     conflicts = set()
     observations = []
     cur_scope = prev_scope = None
-    pending = None
+    pending = pending_scope = None
     preheader_clear = True
     invalid_periods = set()
     filed_year = meta["year"]
@@ -105,13 +128,14 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     mult = prev_mult = np.nan
     for i in range(1, len(v)):
         previous_unit, pending = pending, None  # exactly adjacent rows, never across a blank or a section
+        before_scope, pending_scope = pending_scope, None
         label = lab.iloc[i]
         for nm, rx in SECTIONS:
             if rx.match(label) and all(pd.isna(x) or str(x).strip() == "" for x in v.iloc[i, 1:4]):
                 sec = nm
                 ccur = cprev = None
                 cur_scope = prev_scope = None
-                previous_unit = None
+                previous_unit = before_scope = None
                 preheader_clear = True
                 mult = prev_mult = np.nan
                 break
@@ -120,6 +144,8 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         cells = [str(x).strip() if pd.notna(x) else "" for x in v.iloc[i].tolist()]
         key = _header_key(label)
         role = [_header_key(x) for x in cells]
+        if before_scope is not None and "CARI DONEM" not in role:
+            raise ValueError("unbound legacy statement scope; expected an immediately adjacent period header")
         if role.count("CARI DONEM") > 1 or role.count("ONCEKI DONEM") > 1:
             raise ValueError("ambiguous legacy period header: repeated current or previous period columns")
         if "CARI DONEM" not in role and "ONCEKI DONEM" in role[1:]:
@@ -136,19 +162,22 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
                 prev_mult = np.nan
             ccur, cprev = new_cur, new_prev
             preheader_clear = False
+            if before_scope is not None:
+                apply_scope(before_scope)
             if previous_unit is None:
                 continue
             # This first period header names the physical cells of the immediately preceding declaration.
             # A declaration in an already active layout may never be rebound on a moved header.
             key, cells = "RAPORLAMA BIRIMI", previous_unit
 
-        if key == "FINANSAL TABLO TURU" and ccur is not None:
-            for col in (ccur, cprev):
-                if col is not None and (declared := ascii_upper(cells[col])):
-                    scopes.add(_SCOPE_NAMES.get(declared, declared))
-            if len(scopes) > 1:
-                raise ValueError("conflicting legacy statement scopes; one extract cannot represent multiple scopes")
-            stype = stype or cells[ccur]
+        # Only a row label declares scope. The same words inside an ordinary item's Dipnot cell do not.
+        if next((value for value in role if value), "") in _SCOPE_HEADERS:
+            if ccur is None:
+                if not preheader_clear:
+                    raise ValueError("unbound legacy statement scope before a period header")
+                pending_scope = cells
+            else:
+                apply_scope(cells)
             continue
         if key == "RAPORLAMA BIRIMI" and ccur is None:
             if previous_unit is not None:
@@ -199,6 +228,14 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
             d.loc[conflict, [amount, status]] = [np.nan, "conflict"]
             d.loc[uncertain & counts.eq(0), status] = "unverified_unit"
             d.loc[bad_period & counts.eq(0), status] = "unverified_period"
+    # The long table and the historical 2008 backfill carry the current filing's single scope.
+    # Mixed or incompatible comparative declarations cannot be attached to that identity.
+    if previous_scopes and previous_scopes != current_scopes:
+        warnings.warn("previous statement scope is incompatible or mixed; comparative amounts left missing",
+                      UserWarning, stacklevel=2)
+        d["previous"] = np.nan
+        d["verified_previous_tl"] = np.nan
+        d.loc[[not np.isnan(record[1][0]) for record in observations], "previous_tl_status"] = "unverified_scope"
     # the same line can appear in repeated empty template blocks: keep the filled one
     filled_mask = d[["current", "previous"]].notna().any(axis=1)
     filled = set(zip(d.section[filled_mask], d.label[filled_mask]))
