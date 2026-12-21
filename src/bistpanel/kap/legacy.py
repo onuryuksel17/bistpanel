@@ -103,6 +103,10 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         if sec in _SKIP:
             continue
         cells = [str(x).strip() if pd.notna(x) else "" for x in v.iloc[i].tolist()]
+        if cells.count("Cari Dönem") > 1 or cells.count("Önceki Dönem") > 1:
+            raise ValueError("ambiguous legacy period header: repeated current or previous period columns")
+        if "Cari Dönem" not in cells and "Önceki Dönem" in cells[1:]:
+            raise ValueError("unsupported legacy period header without current column")
         if "Cari Dönem" in cells:
             new_cur = cells.index("Cari Dönem")
             new_prev = cells.index("Önceki Dönem") if "Önceki Dönem" in cells else None

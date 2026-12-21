@@ -125,3 +125,23 @@ def test_previous_period_reappearing_after_absence_needs_new_declaration():
     assert out.loc["TEKRAR İKİ DÖNEM", "current"] == 11_000
     assert pd.isna(out.loc["TEKRAR İKİ DÖNEM", "previous"])
     assert out.loc["YENİ BEYAN", ["current", "previous"]].tolist() == [17_000, 19]
+
+
+@pytest.mark.parametrize(("head", "units", "values"), [
+    ([None, "Cari Dönem", "Cari Dönem", "Önceki Dönem"], ["TL", "Bin TL", "TL"], [2, 9, 1]),
+    ([None, "Cari Dönem", "Önceki Dönem", "Önceki Dönem"], ["TL", "Bin TL", "TL"], [2, 9, 1]),
+    ([None, "Önceki Dönem", "Önceki Dönem"], ["Bin TL", "TL"], [9, 1]),
+])
+def test_duplicate_logical_period_in_one_header_is_not_arbitrarily_selected(head, units, values):
+    rows = legacy_rows(code="SYNTH")[:2] + [head, ["Raporlama Birimi", *units], ["TOPLAM VARLIKLAR", *values]]
+    with pytest.raises(ValueError, match="ambiguous legacy period header"):
+        legacy.parse_bytes(xlsx_bytes(rows), "MT_SYNTH.xls")
+
+
+def test_previous_only_header_does_not_leave_old_current_column_active():
+    rows = legacy_rows(code="SYNTH")[:3] + [
+        ["Raporlama Birimi", "Bin TL", "Milyon TL"], ["TOPLAM VARLIKLAR", 2, 3],
+        [None, None, "Önceki Dönem"], ["DÖNEN VARLIKLAR", 5, 7],
+    ]
+    with pytest.raises(ValueError, match="legacy period header without current"):
+        legacy.parse_bytes(xlsx_bytes(rows), "MT_SYNTH.xls")
