@@ -252,10 +252,10 @@ _SUP_NOTE = r"[¹²³⁴⁵⁶⁷⁸⁹][⁰¹²³⁴⁵⁶⁷⁸⁹]{0,2}"
 _OP_NOTE = rf"(?: +{_NOTE_NO}| *\[ *{_NOTE_NO} *\]| *\( *{_NOTE_NO} *\)| *{_SUP_NOTE})"
 # HTML flattens <sup>3</sup> to a separate token; a workbook may retain ³.
 # Match only one 1–3 digit marker after a colon, never a year or a qualifier.
-_OP_END = rf"(?:{_OP_NOTE}? *:?| *:(?: +{_NOTE_DIGITS}| *{_SUP_NOTE}))"
+_OP_END = rf"(?:{_OP_NOTE}? *:?| *:{_OP_NOTE})"
 _OPERATING_PROFIT = re.compile(
     rf"ESAS FAALIYET (?:KARI(?:{_BIPOLAR})?|(?P<loss_only>ZARARI)){_OP_END}"
-    rf"|FAALIYET KARI{_BIPOLAR}"  # preserve the old bipolar spelling; no new legacy aliases
+    rf"|FAALIYET KARI{_BIPOLAR}{_OP_END}"
 )
 _CFO = re.compile(r"(?:A[.)] *)?ISLETME FAALIYETLERINDEN (?:NAKIT AKISLARI|(?:KAYNAKLANAN|SAGLANAN) NET NAKIT)")
 
@@ -278,7 +278,9 @@ def _reported_total(section, pattern, col, item):
     if verified not in matched or status not in matched:
         reason = "no explicit TL-unit evidence; reparse original statement"
     else:
-        if not matched[status].isin(["ok", "missing"]).all():
+        if matched[status].eq("unparseable").any():
+            reason = "unparseable nonempty reported total; cannot exclude conflicting evidence"
+        elif not matched[status].isin(["ok", "missing"]).all():
             reason = "unverified unit or period, or conflicting/nonfinite reported total"
         else:
             ok_rows = matched[matched[status].eq("ok")]
@@ -308,6 +310,66 @@ def _reported_total(section, pattern, col, item):
 def _rowpos(d, rx):
     m = d[d.k.str.contains(rx, regex=True)]
     return m.row.iloc[0] if len(m) else None
+
+
+# Work with the physical sequence: the same ownership labels occur again under OCI.
+# An unrelated item/header ends the allocation block; a statement's name alone proves nothing.
+_PARENT_BLOCK = re.compile(
+    r"DONEM (?:NET )?KAR(?:I|ININ)(?: *\( *ZARAR(?:I|ININ) *\)| */ *ZARAR(?:I|ININ)| VEYA ZARAR(?:I|ININ))? DAGILIMI"
+)
+_NET_TOTAL = re.compile(r"(?:NET DONEM|DONEM(?: NET)?) KARI(?: *\( *ZARARI *\)| */ *ZARARI| VEYA ZARARI)?")
+_PARENT_MEMBER = "ANA ORTAKLIK PAYLARI"
+_MINORITY_MEMBERS = {"AZINLIK PAYLARI", "KONTROL GUCU OLMAYAN PAYLAR", "ANA ORTAKLIK DISI PAYLAR"}
+
+
+def _allocation_key(label):
+    return _header_key(norm_label(label)).replace("Â", "A").rstrip(":").rstrip()
+
+
+def _parent_income(gel, col):
+    """Select parent income inside a P&L distribution only, separately for each value column."""
+    blocks = []
+    net_values = set()
+    active = None
+    prev_scope = None
+    has_region = "distribution_region" in gel
+    regions = gel["distribution_region"] if has_region else [0] * len(gel)
+    for section, region, label, amount in zip(gel.section, regions, gel.k, gel[col]):
+        key = _allocation_key(label)
+        if has_region and pd.isna(region):
+            active = prev_scope = None
+            continue  # a broken physical layout cannot open or supply a block
+        scope = section, region
+        if scope != prev_scope:
+            active = None
+        prev_scope = scope
+        value = float(amount) if isinstance(amount, Real) and not isinstance(amount, (bool, np.bool_)) and np.isfinite(amount) else None
+        if _NET_TOTAL.fullmatch(key) and value is not None:
+            net_values.add(value)
+        if _PARENT_BLOCK.fullmatch(key):
+            active = ([], [])
+            blocks.append(active)
+        elif active is not None and key == _PARENT_MEMBER:
+            active[0].append(value)
+        elif active is not None and key in _MINORITY_MEMBERS:
+            active[1].append(value)
+        else:
+            active = None
+
+    candidates = {v for parents, _ in blocks for v in parents}
+    if not candidates or candidates == {None}:
+        return np.nan
+    if len(candidates) != 1:
+        warnings.warn(f"ytd_net_income_parent: ambiguous parent distributions ({col}); left missing", UserWarning, stacklevel=3)
+        return np.nan
+    value = candidates.pop()
+    # A reported zero is possible, e.g. 100% of a nonzero result attributed to NCI.
+    # Evidence for that explanation must come from the very same allocation block.
+    if value == 0 and any(net != 0 for net in net_values):
+        if len(net_values) != 1 or any(set(minority) != net_values for parents, minority in blocks if parents):
+            warnings.warn(f"ytd_net_income_parent: unexplained zero in profit allocation ({col}); left missing", UserWarning, stacklevel=3)
+            return np.nan
+    return value
 
 
 def _extract_short(bil: pd.DataFrame, gel: pd.DataFrame, nak: pd.DataFrame, col: str) -> dict:
@@ -360,15 +422,13 @@ def _extract_short(bil: pd.DataFrame, gel: pd.DataFrame, nak: pd.DataFrame, col:
     o["c_op"] = _reported_total(pnl if not pnl.empty else gel, _OPERATING_PROFIT, col, "ytd_operating_profit")
     o["c_cfo"] = _reported_total(nak, _CFO, col, "ytd_cfo")
     # income statement (YTD)
-    o["c_sat"] = _first(gel, _REVENUE, col)
+    o["c_sat"] = _first(pnl, _REVENUE, col)
     o["c_bk"] = _first(gel, r"^BRÜT KAR", col)
     if np.isnan(o["c_bk"]):
         o["c_bk"] = _first(gel, r"^Ticari Faaliyetlerden Brüt Kar|^TİCARİ FAALİYETLERDEN BRÜT KAR", col)
     o["c_pt"] = _first(gel, r"^SÜRDÜRÜLEN FAALİYETLER VERGİ ÖNCESİ", col)
     o["c_nkt"] = _first(gel, r"^DÖNEM KARI", col)
-    pdag = _rowpos(pnl, r"^Dönem Kar(ı|ının).*Dağılımı")
-    # OCI's "Toplam Kapsamlı Gelirin Dağılımı" is a different measure, never a fallback for P&L parent income.
-    o["c_nk"] = _first(pnl, r"^Ana Ortaklık Payları$", col, after=pdag)
+    o["c_nk"] = _parent_income(gel, col)
     o["c_fi"] = _first(gel, r"^(Esas Faaliyet Dışı Finansal Gelirler|Finansman Gelirleri|Finansal Gelirler|Finansman Geliri)( \(\+\))?$", col)
     o["c_fe"] = _first(gel, r"^(Esas Faaliyet Dışı Finansal Giderler|Finansman Giderleri|Finansal Giderler)( \(-\))?$", col)
     # cash flow (YTD)
@@ -457,9 +517,30 @@ def from_legacy(long: pd.DataFrame, include_2008: bool = True) -> pd.DataFrame:
             raise ValueError(f"invalid legacy filing period for {f}")
         base = dict(code=r.code, year=year, quarter=q, source="kap_legacy",
                     published=r.published, statement_type=r.statement_type, source_file=f)
-        if q == 4 and "period" in d and d.period.map(_header_key).isin(["YILLIK", "12 AYLIK"]).all():
-            base.update(period_start=f"{year:04d}-01-01", period_end=f"{year:04d}-12-31")
-        out.append({**base, **extract(d, "current")})
+        current = d
+        if q == 4:
+            # Only a source-local explicit interval can certify a calendar FY. In particular,
+            # an annual workbook title, a year-end point date or a sibling's dates are not proof.
+            expected = f"{year:04d}-01-01/{year:04d}-12-31"
+            base.update(fy_income_interval=None, fy_cashflow_interval=None)
+            current = d.copy()
+            intervals = d.get("current_flow_interval", pd.Series(index=d.index, dtype=object))
+            for section in ("income", "comprehensive", "cashflow"):
+                use = d.section.eq(section) & d.current.notna()
+                if not use.any():
+                    continue
+                if intervals[use].fillna("").eq(expected).all():
+                    target = "cashflow" if section == "cashflow" else "income"
+                    base[f"fy_{target}_interval"] = expected
+                else:
+                    # Never blend unsupported amounts with a proved table or promote old long
+                    # extracts (no interval column). Stocks and comparative columns are unchanged.
+                    current.loc[use, "current"] = np.nan
+                    if "verified_current_tl" in current:
+                        current.loc[use, "verified_current_tl"] = np.nan
+                    if "current_tl_status" in current:
+                        current.loc[use, "current_tl_status"] = "unverified_period"
+        out.append({**base, **extract(current, "current")})
         if include_2008 and int(r.year) == 2009 and int(r.quarter) == 1:
             prev = extract(d, "previous")
             bal = {k: v for k, v in prev.items() if not k.startswith("ytd_")}
