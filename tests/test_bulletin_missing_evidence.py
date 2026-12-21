@@ -193,3 +193,14 @@ def test_unusable_old_sibling_does_not_block_parsing_the_good_other_session(tmp_
     assert not bad and rows.close.tolist() == [10.4, 4.9, 1.0]
     backups = list(tmp_path.glob("thb202001021.zip.invalid-*"))
     assert len(backups) == 1 and backups[0].read_bytes() == original
+
+def test_totals_only_csv_is_not_a_bulletin_but_non_equity_without_a_close_is(tmp_path):
+    header = "İŞLEM KODU;KAPANIŞ FİYATI\nTRADE CODE;CLOSE\n"
+    summaries = "TOPLAM;0\ngenel toplam:;0\n"
+    first = zip_bytes("quotes.csv", (header + summaries).encode())
+    assert _once(tmp_path, lambda _: first)["failed"] == 1 and not list(tmp_path.iterdir())
+    # No equity-suffix, positive-price or nonmissing-close rule is being introduced.
+    good = zip_bytes("quotes.csv", (header + "SYNTH.F1;\n" + summaries).encode())
+    assert _once(tmp_path, lambda _: good)["downloaded"] == 1
+    rows, bad = bulletin.parse_dir(tmp_path)
+    assert not bad and rows.iloc[0].code == "SYNTH.F1" and rows.close.isna().iloc[0]
