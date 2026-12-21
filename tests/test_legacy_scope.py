@@ -243,3 +243,16 @@ def test_incomplete_or_invalid_period_spelling_cannot_overrule_legacy_title(peri
     row = raw.loc[raw.label.eq("Satış Gelirleri")].iloc[0]
     assert pd.isna(row.current) and pd.isna(row.verified_current_tl)
     assert row.current_tl_status == "unverified_period"
+
+
+def test_vertical_previous_period_label_in_label_column_is_not_a_column_layout():
+    rows = [
+        ["ÖRNEK / SYNTH , 2097/9 Aylık [Konsolide] 30.10.2097 18:01:02"],
+        ["Bilanço"], [None, "Cari Dönem", "Önceki Dönem"],
+        ["Raporlama Birimi", "TL", "TL"], ["TOPLAM VARLIKLAR", 120, 110],
+        ["Nakit Akış Tablosu"], ["Cari Dönem"], ["Önceki Dönem"],
+    ]
+    raw = legacy.parse_bytes(xlsx_bytes(rows), "MT_SYNTH.xls")
+    row = raw.loc[raw.label.eq("TOPLAM VARLIKLAR")].iloc[0]
+    assert row.current == row.verified_current_tl == 120
+    assert row.previous == row.verified_previous_tl == 110
