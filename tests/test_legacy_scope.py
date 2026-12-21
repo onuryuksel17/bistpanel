@@ -145,3 +145,19 @@ def test_exact_scope_label_variants_keep_physical_ownership(mode, current, previ
     else:
         raw = legacy.parse_bytes(xlsx_bytes(rows), "MT_SYNTH.xls")
         assert raw.current.tolist() == [163, 7_000] and raw.previous.tolist() == [128, 5_000]
+
+
+@pytest.mark.parametrize("label,cur,prev", [("Diğer Açıklama", "Solo", "Solo"), ("Satış Gelirleri", 11, 9)])
+def test_scope_text_in_the_note_column_of_an_ordinary_row_is_not_a_declaration(label, cur, prev):
+    rows = [
+        ["ÖRNEK / SYNTH , 2009/3 Aylık [Konsolide] 30.04.2009 18:01:02"],
+        ["Bilanço"], [None, "Dipnot", "Cari Dönem", "Önceki Dönem"],
+        ["Finansal Tablo Türü", None, "Konsolide", "Konsolide"], ["Raporlama Birimi", None, "TL", "TL"],
+        ["TOPLAM VARLIKLAR", None, 163, 128], ["Gelir Tablosu"], [None, "Dipnot", "Cari Dönem", "Önceki Dönem"],
+        [None, "Finansal Tablo Türü", "Konsolide", "Konsolide"], ["Raporlama Birimi", None, "TL", "TL"],
+        [label, "Finansal Tablo Türü", cur, prev],
+    ]
+    raw = legacy.parse_bytes(xlsx_bytes(rows), "MT_SYNTH.xls")
+    assert raw.statement_type.eq("Konsolide").all() and raw.loc[raw.label.eq("TOPLAM VARLIKLAR"), "current"].item() == 163
+    if label == "Satış Gelirleri":
+        assert raw.loc[raw.label.eq(label), ["current", "previous"]].iloc[0].tolist() == [11, 9]
