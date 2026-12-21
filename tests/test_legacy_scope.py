@@ -72,3 +72,51 @@ def test_one_current_scope_kept_without_mislabeling_previous_filing(scopes):
 def test_known_matching_scope_in_both_columns_preserves_comparatives():
     raw = legacy.parse_bytes(_filing([("Solo", "Konsolide Olmayan"), ("SOLO", "Standalone")]), "MT_SYNTH.xls")
     assert raw.previous.tolist() == [90, 5] and raw.previous_tl_status.eq("ok").all()
+
+@pytest.mark.parametrize("decomposed", ["header", "current", "previous"])
+def test_canonically_identical_turkish_scope_never_creates_a_second_scope(decomposed):
+    # U+0130 and I + U+0307 are the same Unicode text, not different filing perimeters.
+    nfd = "KONSOLI\u0307DE"
+    cur = nfd if decomposed == "current" else "Konsolide"
+    prev = nfd if decomposed == "previous" else "Konsolide"
+    bracket = nfd if decomposed == "header" else "Konsolide"
+    raw = legacy.parse_bytes(_filing([(cur, prev), ("KONSOLİDE", "KONSOLİDE")], bracket=bracket), "MT_SYNTH.xls")
+    assert raw.current.tolist() == [100, 7] and raw.previous.tolist() == [90, 5]
+    # Even a decomposed header remains evidence against a genuinely conflicting solo perimeter.
+    with pytest.raises(ValueError, match="conflicting legacy statement scopes"):
+        legacy.parse_bytes(_filing([("Solo", "Solo"), None], bracket=nfd), "MT_SYNTH.xls")
+
+def _shifted_scope_fixture(scope_line):
+    return xlsx_bytes([
+        ["ÖRNEK / SYNTH , 2009/3 Aylık [Konsolide] 30.04.2009 18:01:02"],
+        ["Bilanço"], [None, "Dipnot", "Cari Dönem", "Önceki Dönem"],
+        ["Finansal Tablo Türü", None, "Konsolide", "Konsolide"], ["Raporlama Birimi", None, "TL", "TL"],
+        ["TOPLAM VARLIKLAR", None, 163, 128],
+        ["Gelir Tablosu"], [None, "Dipnot", "Cari Dönem", "Önceki Dönem"], scope_line,
+        ["Raporlama Birimi", None, "BinTL", "BinTL"], ["Satış Gelirleri", None, 7, 5],
+    ])
+
+
+@pytest.mark.parametrize("line", [
+    [None, "FİNANSAL TABLO TÜRÜ", "Solo", "Konsolide"],  # mixed current scopes
+    [None, "FİNANSAL TABLO TÜRÜ", None, "Konsolide", "Solo"],  # unbound third scope cell
+    ["Finansal Tablo Türü", "Konsolide", "Solo", None],  # displaced declarations cannot rebind columns
+    [None, None, "FİNANSAL TABLO TÜRÜ", "Solo"],  # label occupies the current value column
+])
+def test_shifted_scope_or_unbound_declaration_never_creates_a_mixed_current_filing(line):
+    with pytest.raises(ValueError, match="scope"):
+        legacy.parse_bytes(_shifted_scope_fixture(line), "MT_SYNTH.xls")
+
+
+def test_shifted_scope_label_with_stable_current_suppresses_all_incompatible_comparatives():
+    with pytest.warns(UserWarning, match="previous.*scope"):
+        raw = legacy.parse_bytes(_shifted_scope_fixture([None, "FİNANSAL TABLO TÜRÜ", "Konsolide", "Solo"]), "MT_SYNTH.xls")
+    assert raw.current.tolist() == [163, 7_000] and raw.previous.isna().all()
+    assert raw.verified_previous_tl.isna().all() and raw.previous_tl_status.eq("unverified_scope").all()
+    out = items.from_legacy(raw)
+    assert out.loc[out.year.eq(2008), ["total_assets", "ytd_revenue"]].isna().all().all()
+
+
+def test_shifted_scope_label_with_matching_scopes_preserves_valid_comparatives():
+    raw = legacy.parse_bytes(_shifted_scope_fixture([None, "FİNANSAL TABLO TÜRÜ", "KONSOLİDE", "KONSOLİDE"]), "MT_SYNTH.xls")
+    assert raw.current.tolist() == [163, 7_000] and raw.previous.tolist() == [128, 5_000]
