@@ -103,7 +103,7 @@ def _title_completed_period(value, year, quarter):
 
 #: Output columns of :func:`parse_bytes`.
 COLUMNS = ["section", "row", "label", "current", "previous", "name", "code", "year", "period", "quarter",
-           "published", "statement_type", "source_file", *_EVIDENCE]
+           "published", "statement_type", "source_file", *_EVIDENCE, "current_flow_interval", "previous_flow_interval"]
 
 
 _THOUSAND_TL_SPELLINGS = frozenset({"Bin TL", "BinTL", "BİN TL", "Bin T.L.", "TL (Bin)", "1.000 TL"})
@@ -133,7 +133,7 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     """Parse one legacy ``MT_*.xls`` workbook into a long table (one row per statement line)."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        v = pd.read_excel(io.BytesIO(b), header=None, dtype=object)
+        v = pd.read_excel(io.BytesIO(b), header=None, dtype=object, keep_default_na=False)
     lab = v[0].map(lambda x: str(x).strip() if pd.notna(x) else "")
     h = HEADER.match(lab.iloc[0]) if len(lab) else None
     base = os.path.basename(file_name.split("::")[-1])
@@ -144,6 +144,7 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         period=h.group(4) if h else None,
         published=((h["date"] or "") + " " + (h["time"] or "")).strip() if h else "",
     )
+    allocation = 0
     rows = []
     sec = None
     ccur = cprev = None
@@ -180,6 +181,8 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     pending = pending_scope = None
     preheader_clear = True
     invalid_periods = set()
+    # Never infer a duration from the document title or another statement/physical column.
+    explicit_windows = {}
     filed_year = meta["year"]
     filed_quarter = PERIOD_TO_QUARTER.get(meta["period"])
     mult = prev_mult = np.nan
@@ -190,6 +193,7 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         for nm, rx in SECTIONS:
             if rx.match(label) and all(pd.isna(x) or str(x).strip() == "" for x in v.iloc[i, 1:4]):
                 sec = nm
+                allocation = 0
                 ccur = cprev = None
                 scope_columns = {"CARI": set(), "ONCEKI": set()}
                 cur_scope = prev_scope = None
@@ -200,7 +204,7 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         if sec in _SKIP:
             continue
         cells = [str(x).strip() if pd.notna(x) else "" for x in v.iloc[i].tolist()]
-        key = _header_key(label)
+        key = _header_key(label).removesuffix(":").rstrip()
         role = [_header_key(x) for x in cells]
         layout = _period_layout(role)
         if before_scope is not None and (layout is None or layout[0] is None):
@@ -256,33 +260,44 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
                     period_label = f"{prefix} DONEM {period_text}"
                     if not _flow_window(period_label, prefix, year, filed_quarter)[0]:
                         invalid_periods.add(scope)
+                    elif window := _flow_window(period_label, prefix, year, filed_quarter)[1]:
+                        explicit_windows[scope] = window
             continue
         if key in ("DONEM", "") or ccur is None:
             if ccur is None and any(not np.isnan(tr_number(x)) for x in cells[1:]):
                 preheader_clear = False
             continue
-        raw = (tr_number(v.iat[i, ccur]), tr_number(v.iat[i, cprev]) if cprev is not None else np.nan)
+        # A P&L distribution and an OCI distribution can contain exactly the
+        # same parent label and amounts without being the same source row.
+        if sec in {"income", "comprehensive"} and "DAGILIM" in key:
+            allocation = i
+        tokens = (v.iat[i, ccur], v.iat[i, cprev] if cprev is not None else None)
+        raw = tuple(tr_number(token) for token in tokens)
         normalized = (raw[0] * mult, raw[1] * prev_mult)
-        rows.append((sec, i, label, *normalized))
-        observations.append(((raw[0], normalized[0], mult, cur_scope), (raw[1], normalized[1], prev_mult, prev_scope)))
-    d = pd.DataFrame(rows, columns=["section", "row", "label", "current", "previous"])
+        rows.append((sec, allocation, i, label, *normalized))
+        observations.append(((raw[0], normalized[0], mult, cur_scope, tokens[0]), (raw[1], normalized[1], prev_mult, prev_scope, tokens[1])))
+    d = pd.DataFrame(rows, columns=["section", "_allocation", "row", "label", "current", "previous"])
     for j, (amount, status) in enumerate(zip(_EVIDENCE[::2], _EVIDENCE[1::2])):
         invalid = [r[j][3] in invalid_periods for r in observations]
-        d.loc[invalid, ("current", "previous")[j]] = np.nan
+        side = ("current", "previous")[j]
+        d.loc[invalid, side] = np.nan
+        d[f"{side}_flow_interval"] = [None if bad else explicit_windows.get(record[j][3]) for record, bad in zip(observations, invalid)]
         checked = [(np.nan, "unverified_period") if scope in invalid_periods and not np.isnan(raw) else
-                   _tl_observation(raw, value, np.isfinite(scale) and scope not in conflicts)
-                   for record in observations for raw, value, scale, scope in (record[j],)]
+                   _tl_observation(raw, value, np.isfinite(scale) and scope not in conflicts, token=token)
+                   for record in observations for raw, value, scale, scope, token in (record[j],)]
         d[amount] = [value for value, _ in checked]
         d[status] = pd.Series([state for _, state in checked], index=d.index, dtype="object")
         if len(d):
             # Mark all ambiguous copies before the historical template dedup drops empty rows.
-            by = [d.section, d.label]
+            by = [d.section, d["_allocation"], d.label]
             counts = d[amount].groupby(by).transform("nunique")
             uncertain = (~d[status].isin(["ok", "missing"])).groupby(by).transform("any")
             bad_period = d[status].eq("unverified_period").groupby(by).transform("any")
+            malformed = d[status].eq("unparseable").groupby(by).transform("any")
             conflict = counts.gt(1) | (counts.gt(0) & uncertain)
             d.loc[conflict, [amount, status]] = [np.nan, "conflict"]
             d.loc[uncertain & counts.eq(0), status] = "unverified_unit"
+            d.loc[malformed & counts.eq(0), status] = "unparseable"
             d.loc[bad_period & counts.eq(0), status] = "unverified_period"
     # The long table and the historical 2008 backfill carry the current filing's single scope.
     # Mixed or incompatible comparative declarations cannot be attached to that identity.
@@ -294,9 +309,12 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         d.loc[[not np.isnan(record[1][0]) for record in observations], "previous_tl_status"] = "unverified_scope"
     # the same line can appear in repeated empty template blocks: keep the filled one
     filled_mask = d[["current", "previous"]].notna().any(axis=1)
-    filled = set(zip(d.section[filled_mask], d.label[filled_mask]))
-    keep = filled_mask | ~pd.Series([(s, k) in filled for s, k in zip(d.section, d.label)], index=d.index)
-    d = d[keep].drop_duplicates(["section", "label", "current", "previous"]).sort_values(["section", "row"])
+    # Once a distribution opens, even a blank nonmember row can end it.
+    # Deduping across those rows could attach an OCI amount to P&L.
+    d["_dedup_group"] = d["_allocation"].where(d["_allocation"].eq(0), d.row)
+    identity = ["section", "_dedup_group", "label"]
+    has_filled = filled_mask.groupby([d[col] for col in identity]).transform("any")
+    d = d.loc[filled_mask | ~has_filled].drop_duplicates([*identity, "current", "previous"]).sort_values(["section", "row"])
     for k, x in meta.items():
         d[k] = x
     d["quarter"] = PERIOD_TO_QUARTER.get(meta["period"]) if meta["period"] else None
