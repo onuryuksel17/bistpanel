@@ -91,8 +91,14 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
             continue
         cells = [str(x).strip() if pd.notna(x) else "" for x in v.iloc[i].tolist()]
         if "Cari Dönem" in cells:
-            ccur = cells.index("Cari Dönem")
-            cprev = cells.index("Önceki Dönem") if "Önceki Dönem" in cells else None
+            new_cur = cells.index("Cari Dönem")
+            new_prev = cells.index("Önceki Dönem") if "Önceki Dönem" in cells else None
+            # A declaration belongs to this period at this physical column.
+            if new_cur != ccur:
+                mult = np.nan
+            if new_prev != cprev:
+                prev_mult = np.nan
+            ccur, cprev = new_cur, new_prev
             continue
         if label == "Finansal Tablo Türü" and ccur is not None:
             stype = stype or cells[ccur]

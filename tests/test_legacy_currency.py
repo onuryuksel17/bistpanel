@@ -80,3 +80,48 @@ def test_new_section_requires_its_own_reporting_units(heading, section, label):
     assert amounts.loc[("balance", "TOPLAM VARLIKLAR")].tolist() == [2_000, 3_000_000]
     assert amounts.loc[("cashflow", "Ödenen Temettüler")].tolist() == [-11_000_000, -13]
     assert amounts.loc[(section, label)].isna().tolist() == [True, True]
+
+
+@pytest.mark.parametrize(("cur_col", "prev_col", "cur_known", "prev_known"), [
+    (1, 2, True, True),    # an identical header does not discard valid declarations
+    (3, 4, False, False),  # both values move to previously undeclared columns
+    (2, 1, False, False),  # both physical cells were declared for the other period
+    (1, 3, True, False),   # the unchanged current column keeps its own evidence
+    (3, 2, False, True),   # the unchanged previous column keeps its own evidence
+])
+def test_repeated_period_headers_keep_only_same_column_evidence(cur_col, prev_col, cur_known, prev_known):
+    def at_columns(label, current, previous):
+        row = [label, None, None, None, None]
+        row[cur_col], row[prev_col] = current, previous
+        return row
+
+    rows = legacy_rows(code="SYNTH")[:3] + [
+        ["Raporlama Birimi", "Bin TL", "Milyon TL"], ["TOPLAM VARLIKLAR", 2, 3],
+        at_columns(None, "Cari Dönem", "Önceki Dönem"),
+        at_columns("DÖNEN VARLIKLAR", 5, 7), at_columns("SIFIR SATIRI", 0, 0),
+        at_columns("Raporlama Birimi", "TL", "Bin TL"), at_columns("YENİ BEYAN", 11, 13),
+    ]
+    out = legacy.parse_bytes(xlsx_bytes(rows), "MT_SYNTH.xls").set_index("label")
+    assert out.loc["TOPLAM VARLIKLAR", ["current", "previous"]].tolist() == [2_000, 3_000_000]
+    cur, prev = out.loc["DÖNEN VARLIKLAR", ["current", "previous"]]
+    assert cur == 5_000 if cur_known else pd.isna(cur)
+    assert prev == 7_000_000 if prev_known else pd.isna(prev)
+    zcur, zprev = out.loc["SIFIR SATIRI", ["current", "previous"]]
+    assert zcur == 0 if cur_known else pd.isna(zcur)
+    assert zprev == 0 if prev_known else pd.isna(zprev)
+    assert out.loc["YENİ BEYAN", ["current", "previous"]].tolist() == [11, 13_000]
+
+
+def test_previous_period_reappearing_after_absence_needs_new_declaration():
+    rows = legacy_rows(code="SYNTH")[:3] + [
+        ["Raporlama Birimi", "Bin TL", "Milyon TL"], ["TOPLAM VARLIKLAR", 2, 3],
+        [None, "Cari Dönem"], ["CARİ TEK", 5, 7],
+        [None, "Cari Dönem", "Önceki Dönem"], ["TEKRAR İKİ DÖNEM", 11, 13],
+        ["Raporlama Birimi", "Bin TL", "TL"], ["YENİ BEYAN", 17, 19],
+    ]
+    out = legacy.parse_bytes(xlsx_bytes(rows), "MT_SYNTH.xls").set_index("label")
+    assert out.loc["CARİ TEK", "current"] == 5_000
+    assert pd.isna(out.loc["CARİ TEK", "previous"])
+    assert out.loc["TEKRAR İKİ DÖNEM", "current"] == 11_000
+    assert pd.isna(out.loc["TEKRAR İKİ DÖNEM", "previous"])
+    assert out.loc["YENİ BEYAN", ["current", "previous"]].tolist() == [17_000, 19]
