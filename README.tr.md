@@ -1,6 +1,6 @@
 # bistpanel
 
-> **⚠️ 0.4.0 kullanıcı uyarısı (21 Aralık 2026):** Bazı KAP HTML/legacy girdilerinde birim ve para birimi yanlış aktarılabilir; `quarterly_panel` farklı bildirimlerin hücrelerini karıştırabilir ve karşılaştırma kanıtı olmayan Q/TTM hesapları üretebilir. Sentetik bir örnekte 2.000 TL yerine 2.000.000 TL elde edildi; gerçek dosyalardaki yaygınlık bilinmiyor. Bu yollardan türetilmiş mevcut çıktıları finansal analiz için kullanmadan önce özgün kaynağı, para birimini, ölçeği, kapsamı, dönemi ve ölçüm bazını bağımsız doğrulayın. Önceden oluşturulmuş Parquet çıktısını yeniden açmak kaybolan kanıtı geri getirmez. **`0.3.0` doğrulanmış güvenli bir geri dönüş değildir** (HTML ve legacy ayrıştırıcıları `0.4.0` ile aynıdır). Dar bir bakım sürümü hazırlanıyor; henüz yayımlanmadı.
+> **⚠️ 0.4.0 kullanıcı uyarısı (21 Aralık 2026):** Bazı KAP HTML/legacy girdilerinde birim ve para birimi yanlış aktarılabilir; `quarterly_panel` farklı bildirimlerin hücrelerini karıştırabilir ve karşılaştırma kanıtı olmayan Q/TTM hesapları üretebilir. Sentetik bir örnekte 2.000 TL yerine 2.000.000 TL elde edildi; gerçek dosyalardaki yaygınlık bilinmiyor. Bu yollardan türetilmiş mevcut çıktıları finansal analiz için kullanmadan önce özgün kaynağı, para birimini, ölçeği, kapsamı, dönemi ve ölçüm bazını bağımsız doğrulayın. Önceden oluşturulmuş Parquet çıktısını yeniden açmak kaybolan kanıtı geri getirmez. **`0.3.0` doğrulanmış güvenli bir geri dönüş değildir** (HTML ve legacy ayrıştırıcıları `0.4.0` ile aynıdır). Geliştirme dalındaki bu korumalar yayımlanmış 0.4.0 paketine dahil değildir.
 
 🤝 **Yeni katkıcılara açık:** [başlangıç görevleri (good first issue)](https://github.com/onuryuksel17/bistpanel/labels/good%20first%20issue)
 
@@ -133,7 +133,10 @@ Ayrıştırıcılar (parser), daha önce çalışmada denetlenmiş olan orijinal
 
 Orijinal çalışma ayrıca hayatta kalan şirketlerin yeniden oluşturulan getiri serilerini veri sağlayıcıların düzelttiği fiyatlarla doğrulamıştır: aylık ortanca (medyan) fark 0 olarak bulunmuştur.
 
-**Bilinen kısıtlamalar** (katkılar memnuniyetle karşılanır):
+## Bilinen sınırlamalar
+
+- **Birimler ve tanınmayan girdiler.** Geliştirme dalında birim bilinmiyorsa veya TL değilse ilgili TL tutarı boş kalır. Çelişkili kapsam ya da sütun rolleri bildirimin reddedilmesine yol açabilir. CLI bir dosyayı ayrıştıramazsa kısmi tablo yayımlamaz. Eksik tutarı sıfırla doldurmayın. Bu korumalar yayımlanmış 0.4.0 paketinde **yoktur**.
+- **Enflasyon muhasebesi (TMS 29).** 2023 ve sonrasındaki bildirimlerde iki TL tutarı farklı tarihlerdeki satın alma gücüyle ifade edilmiş olabilir. Çeyrek veya son on iki ay (TTM) hesabından önce her bildirimin muhasebe politikasını, kapsamını ve karşılaştırma bazını kontrol edin. Tarih ya da para birimi tek başına karşılaştırılabilirlik kanıtı değildir. [0.4 → 0.5 geçiş notu taslağı](docs/upgrade-0.5.md).
 
 - **Tarihsel kapsam garanti edilmez.** Geçmişte gözlenen payları korumak hayatta kalma yanlılığını azaltabilir; ancak eksik dosyalar, fiyatlar, bildirimler, kod geçmişleri ve kottan çıkış ödemeleri sonuçları yanlı kılabilir. Araştırma örnekleminizin pay evrenini ve son elde tutma dönemi getirilerini, işlem durdurmaları ve kottan çıkışlar dahil, ayrıca denetleyin. Örnek dosyaların kontrolü bütün arşivi doğrulamaz.
 - **Bankalar ve sigorta şirketleri** farklı finansal tablo şablonları kullanır; bu şirketler için çoğu kalem boş kalır.

@@ -3,7 +3,7 @@
 [![tests](https://github.com/onuryuksel17/bistpanel/actions/workflows/tests.yml/badge.svg)](https://github.com/onuryuksel17/bistpanel/actions/workflows/tests.yml)
 [![PyPI](https://img.shields.io/pypi/v/bistpanel.svg)](https://pypi.org/project/bistpanel/)
 
-> **⚠️ 0.4.0 accuracy notice (2026-12-21):** Certain KAP HTML/legacy inputs can carry the wrong currency or unit multiplier; `quarterly_panel` can mix cells from different filings and compute Q/TTM figures without a verified common measurement basis. In a synthetic example, 2,000 TL became 2,000,000 TL (real-world frequency is unknown). Independently verify source filing, currency, scale, scope, period and measurement basis before relying on existing outputs for financial analysis. Reopening saved Parquet outputs cannot recover missing provenance. **`0.3.0` is not a verified safe fallback** (its HTML and legacy parsers match `0.4.0`). A narrow maintenance release is being prepared and has not been published yet.
+> **⚠️ 0.4.0 accuracy notice (2026-12-21):** Certain KAP HTML/legacy inputs can carry the wrong currency or unit multiplier; `quarterly_panel` can mix cells from different filings and compute Q/TTM figures without a verified common measurement basis. In a synthetic example, 2,000 TL became 2,000,000 TL (real-world frequency is unknown). Independently verify source filing, currency, scale, scope, period and measurement basis before relying on existing outputs for financial analysis. Reopening saved Parquet outputs cannot recover missing provenance. **`0.3.0` is not a verified safe fallback** (its HTML and legacy parsers match `0.4.0`). The safeguards on the development branch are not part of the published 0.4.0 package.
 
 [Türkçe Dokümantasyon (README.tr.md)](https://github.com/onuryuksel17/bistpanel/blob/main/README.tr.md) · 🤝 **New contributors welcome:** [good first issues](https://github.com/onuryuksel17/bistpanel/labels/good%20first%20issue)
 
@@ -194,7 +194,10 @@ The parsers were checked against the original research code, which had been audi
 
 The original study also validated the rebuilt return series of surviving companies against vendor-adjusted prices: the median monthly difference was 0.
 
-**Known limitations** (contributions welcome):
+## Known limitations
+
+- **Units and unrecognized input.** On the development branch, unknown or non-TL reporting units leave affected TL amounts missing; contradictory scope or column roles can reject the filing. A failed CLI parse batch does not publish a partial table. Do not fill a missing amount with zero. These safeguards are **not** in the published 0.4.0 package.
+- **Inflation accounting (TMS 29).** In 2023 and later filings, two amounts labelled TL can be expressed in the purchasing power of different dates. Read each filing’s accounting policy, scope, and comparison basis before deriving a quarter or trailing twelve months (TTM). Neither a date nor a shared currency proves comparability. See the [draft 0.4 → 0.5 migration notes](docs/upgrade-0.5.md).
 
 - **Historical coverage is not guaranteed.** Retaining historically observed shares can reduce survivorship bias, but missing files, missing quotes or filings, incomplete ticker histories and absent delisting proceeds can still bias results. Audit the universe and last holding-period outcomes for your sample, including suspensions and delistings. Parser checks on sampled files do not validate the full archive.
 - **Banks and insurers** use different statement templates; most items stay empty for them.
