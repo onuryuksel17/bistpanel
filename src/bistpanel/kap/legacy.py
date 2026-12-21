@@ -20,7 +20,7 @@ import warnings
 import numpy as np
 import pandas as pd
 
-from .._text import ascii_upper, tr_number
+from .._text import tr_number
 from .items import _EVIDENCE, _flow_window, _header_key, _tl_observation
 
 SECTIONS = [
@@ -94,7 +94,7 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     stype = None
     current_scopes: set[str] = set()
     previous_scopes: set[str] = set()
-    if h and (key := _SCOPE_NAMES.get(ascii_upper(h["scope"]))):
+    if h and (key := _SCOPE_NAMES.get(_header_key(h["scope"]))):
         current_scopes.add(key)
     # Track only contradictions in the *same physical period column*. Scales and
     # conversion still come exclusively from A0's mult/prev_mult, never a second parser.
@@ -147,9 +147,16 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
             # A declaration in an already active layout may never be rebound on a moved header.
             key, cells = "RAPORLAMA BIRIMI", previous_unit
 
-        if key == "FINANSAL TABLO TURU" and ccur is not None:
+        if "FINANSAL TABLO TURU" in role and ccur is not None:
+            # The label may occupy the spacer/Dipnot cell, but the declarations must
+            # remain attached to the two physical columns named by the period header.
+            tag = role.index("FINANSAL TABLO TURU")
+            period_cols = {c for c in (ccur, cprev) if c is not None}
+            if (role.count("FINANSAL TABLO TURU") != 1 or tag >= min(period_cols)
+                    or any(text for col, text in enumerate(role) if col != tag and col not in period_cols)):
+                raise ValueError("ambiguous legacy statement scope layout; unbound declaration or label")
             for col, evidence in ((ccur, current_scopes), (cprev, previous_scopes)):
-                if col is not None and (declared := ascii_upper(cells[col])):
+                if col is not None and (declared := _header_key(cells[col])):
                     evidence.add(_SCOPE_NAMES.get(declared, declared))
             if len(current_scopes) > 1:
                 raise ValueError("conflicting legacy statement scopes in the current period; one extract cannot represent multiple scopes")
