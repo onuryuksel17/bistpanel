@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### KAP statements and quarterly panels
+
+- Legacy amounts now require an explicit TL/TRY currency and recognized scale for each period column in its own statement section. A moved period column needs a new declaration. Foreign, missing or ambiguous units leave amounts missing, including raw zeros. Contradictory explicit statement scopes or duplicate period-role headings are rejected.
+- HTML amounts and their scale now follow the local table, section and declaration, not the last declaration in the file. Missing or ambiguous evidence leaves the affected amounts missing without invalidating an independent filing. A filing with contradictory explicit scopes is withheld. Parsed HTML now also carries optional dates from a local current-three-month column heading.
+- The default quarterly panel selects one complete filing per issuer and period. It does not fill a missing value from another version or scope, use an estimated release date to order competing versions, or silently rescale against a company’s full history. A comparison that cannot identify a single filing is rejected. The historical scale heuristic is explicitly opt-in (`fix_units=True`).
+- Cross-filing quarterly differences and TTM formulas now require comparable fiscal periods, reporting perimeter and measurement basis, and source evidence available by the output filing’s release. Unsupported derived values are missing; directly reported Q1 and full-year amounts remain available. A reported quarterly revenue amount needs evidence for its period. See [the panel input contract](docs/AS_OF_UNITS.md) before comparing new results with older ones.
+- `bistpanel kap-parse` now exits nonzero for missing inputs, unreadable archives, failed or empty statement members and repeated filing identities. It publishes a local output only after all selected inputs and the write succeed. A failed run leaves an earlier output unchanged. Python callers can still explicitly inspect partial results via the default `kap.archive.parse_folder` API.
+
+**Migration.** Reparse the original, authorized inputs to recover unit, scope and column evidence. Older extracts cannot prove what their parser discarded. Expect more missing estimates where there is no comparison evidence. The maintenance changes were tested on synthetic statements, not on a representative historical sample; previous real-file parity counts do not validate these changes.
+
 ## [0.4.0](https://pypi.org/project/bistpanel/0.4.0/) — 2026-12-19
 
 ### Upgrade notes

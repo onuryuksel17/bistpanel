@@ -91,7 +91,7 @@ assert sales.q_revenue.iloc[0] == 29_550_382_000
 ```
 
 Each filing stays separate. A missing three-month figure uses YTD in Q1 only.
-Later quarters stay missing. This separate view leaves `quarterly_panel` and TTM calculations unchanged.
+Later quarters stay missing in this separate view. For the default quarterly panel’s comparison requirements, see [the panel input contract](docs/AS_OF_UNITS.md).
 
 ## Which filing was public at a given time?
 
@@ -179,7 +179,7 @@ groups when available. A difference above 1% of absolute assets flags a mismatch
 default. Missing totals and contradictory figures are flagged separately. Passing
 this check does not validate individual lines or their units.
 
-The parsers were checked against the original research code, which had been audited in the study, on real files:
+The following historical checks compared earlier code with the original research implementation on real files. They were not rerun for the maintenance changes to statement units and quarterly/TTM calculations:
 
 | Component | Check | Result |
 |---|---|---|

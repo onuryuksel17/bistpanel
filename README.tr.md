@@ -73,7 +73,7 @@ Sonuç, şirketin [açıkladığı 29,55 milyar TL’yi](https://cdn.aselsan.com
 
 0.2.0 ve sonraki sürümlerde, ayrıştırılmış KAP HTML satırlarını `items.reported_revenue(html_lines)` çağrısına verin.
 Her bildirim ayrı kalır. `reported_3m` doğrudan açıklanan tutarı, `q1_ytd` ilk çeyrekte kullanılan birikimli değeri,
-`missing` ise eksik veriyi gösterir. Mevcut panel ve son 12 ay hesapları değişmez.
+`missing` ise eksik veriyi gösterir. Varsayılan çeyreklik panelin karşılaştırma koşulları için [panel girdi sözleşmesine](docs/AS_OF_UNITS.md) bakın.
 
 ## O gün hangi rapor yayımlanmıştı?
 
@@ -118,7 +118,7 @@ mutlak değerinin %1’idir. Eksik veri (`missing`), çelişkili toplamlar (`con
 eşik aşımı (`mismatch`) ayrı gösterilir. Tüm sonuçlar için `include_ok=True` kullanın.
 Eski ve yeni şablonları ayrı çalıştırın. Eşitlik kontrolü tek başına birim hatalarını saptayamaz.
 
-Ayrıştırıcılar (parser), daha önce çalışmada denetlenmiş olan orijinal araştırma kodlarıyla gerçek dosyalar üzerinde karşılaştırılmıştır:
+Aşağıdaki tarihsel kontroller, önceki kodu özgün araştırma uygulamasıyla gerçek dosyalar üzerinde karşılaştırmıştır. Tablo birimleri ile çeyreklik/son 12 ay hesaplarındaki bakım değişiklikleri için bu gerçek dosya kontrolleri tekrarlanmamıştır:
 
 | Bileşen | Kontrol Kapsamı | Sonuç |
 |---|---|---|
