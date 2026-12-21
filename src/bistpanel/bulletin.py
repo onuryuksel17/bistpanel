@@ -13,6 +13,7 @@ See :mod:`bistpanel.actions` for building adjusted return series.
 """
 from __future__ import annotations
 
+import csv
 import http.client
 import io
 import logging
@@ -45,8 +46,56 @@ _CODE = re.compile(r"^[A-Z0-9]{3,6}\.[A-Z]{1,2}$")
 
 
 # --------------------------------------------------------------------------- download
-def _is_zip_body(value: object) -> bool:
-    return isinstance(value, bytes) and value.startswith(b"PK") and zipfile.is_zipfile(io.BytesIO(value))
+def _read_bulletin_member(archive: zipfile.ZipFile) -> tuple[str, bytes]:
+    """Read the first supported non-directory member completely (including its CRC)."""
+    for member in archive.infolist():
+        if not member.is_dir() and member.filename.lower().endswith((".csv", ".xls", ".xlsx")):
+            body = archive.read(member)
+            if not body:
+                raise ValueError("empty bulletin member")
+            return member.filename, body
+    raise ValueError("no bulletin member (expected CSV, XLS or XLSX)")
+
+
+def _zip_problem(value: object) -> str | None:
+    """None for a readable bulletin container, otherwise a diagnostic; never infer absence."""
+    if isinstance(value, Path):
+        source = value
+    elif isinstance(value, bytes) and value.startswith(b"PK"):
+        source = io.BytesIO(value)
+    else:
+        return "response is not a ZIP"
+    try:
+        with zipfile.ZipFile(source) as archive:
+            name, body = _read_bulletin_member(archive)
+        if name.lower().endswith(".csv"):
+            # Match the CSV reader's identifier, not a vendor-specific basename or trading date.
+            header = io.BytesIO(body).readline().decode("utf-8-sig", errors="replace")
+            columns = next(csv.reader([header], delimiter=";"), [])
+            if "ISLEM KODU" not in {ascii_upper(c) for c in columns}:
+                return "unrecognized bulletin CSV header"
+        else:
+            # Let pandas detect BIFF/OOXML from content (historic .xls can contain either).
+            try:
+                with pd.ExcelFile(io.BytesIO(body)) as book:
+                    if not book.sheet_names:
+                        return "bulletin workbook has no sheets"
+            except Exception as exc:  # pandas dispatches to different workbook engines
+                return f"unreadable bulletin workbook ({type(exc).__name__})"
+    except Exception as exc:  # malformed ZIP directory, compressed stream or failed local read
+        return f"unreadable bulletin ZIP: {exc}"
+    return None
+
+
+def _has_cached_bulletin(dest: Path, key: str) -> bool:
+    for session in (1, 2):
+        path = dest / f"thb{key}{session}.zip"
+        if path.exists():
+            reason = _zip_problem(path)
+            if reason is None:
+                return True
+            log.warning("Ignoring invalid cached bulletin %s: %s", path.name, reason)
+    return False
 
 
 def _fetch(url: str, timeout: float = 60, tries: int = 4) -> bytes | None | str:
@@ -61,9 +110,9 @@ def _fetch(url: str, timeout: float = 60, tries: int = 4) -> bytes | None | str:
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 b = r.read()
-            if _is_zip_body(b):
+            reason = _zip_problem(b)
+            if reason is None:
                 return b
-            reason = "unrecognized or incomplete ZIP response"
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 return None
@@ -88,8 +137,8 @@ def download(
 ) -> dict:
     """Download daily bulletins for business days in ``[start, end]`` into ``dest``.
 
-    Already downloaded days and known non-trading days (``dest/missing.txt``) are skipped, so the
-    function can be re-run to resume. A custom fetch returns nonempty ZIP bytes on
+    Days with a readable cached bulletin and known non-trading days (``dest/missing.txt``) are skipped, so the
+    function can be re-run to resume. A custom fetch returns a readable bulletin ZIP on
     success, None only for confirmed absence, or 'FAIL' for uncertain retrieval.
     The default fetcher recognizes HTTP 404 as absence; unrecognized response bodies,
     network errors and other HTTP statuses are not negative-cached. Both session
@@ -104,7 +153,7 @@ def download(
     out = {"downloaded": 0, "missing": 0, "skipped": 0, "failed": 0}
     for t in pd.bdate_range(start, end):
         key = t.strftime("%Y%m%d")
-        if key in missing or any((dest / f"thb{key}{s}.zip").exists() for s in (1, 2)):
+        if key in missing or _has_cached_bulletin(dest, key):
             out["skipped"] += 1
             continue
         got: bool | None = False
@@ -120,7 +169,10 @@ def download(
             time.sleep(random.uniform(min_wait, max_wait))
             if b is None:  # only affirmative absence lets us try another session or record the day
                 continue
-            if not _is_zip_body(b):
+            # The default fetcher already checked the member while deciding whether to retry.
+            reason = None if fetch is _fetch and isinstance(b, bytes) else _zip_problem(b)
+            if reason is not None:
+                log.warning("Bulletin %s session %s: %s", key, s, reason)
                 got = None
                 break
             (dest / f"thb{key}{s}.zip").write_bytes(b)
@@ -227,8 +279,7 @@ def parse_zip(path: str | os.PathLike) -> pd.DataFrame:
     path = Path(path)
     date = pd.Timestamp(path.name[3:11])
     with zipfile.ZipFile(path) as z:
-        name = z.namelist()[0]
-        b = z.read(name)
+        name, b = _read_bulletin_member(z)
     return parse_bytes(b, name, date)
 
 
