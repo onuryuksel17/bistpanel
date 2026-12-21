@@ -1,0 +1,51 @@
+"""A legacy extract has one statement_type, so contradictory explicit scopes cannot travel together."""
+import pandas as pd
+import pytest
+
+from bistpanel.kap import items, legacy
+
+from .conftest import xlsx_bytes
+
+
+def _filing(scope_rows, *, bracket="SENTETİK"):
+    rows = [[f"ÖRNEK / SYNTH , 2009/3 Aylık [{bracket}] 30.04.2009 18:01:02"]]
+    for name, scopes, value, label in zip(
+        ["Bilanço", "Gelir Tablosu"], scope_rows, [(100, 90), (7, 5)], ["TOPLAM VARLIKLAR", "Satış Gelirleri"], strict=True,
+    ):
+        rows += [[name], [None, "Cari Dönem", "Önceki Dönem"]]
+        if scopes is not None:
+            rows += [["Finansal Tablo Türü", *scopes]]
+        rows += [["Raporlama Birimi", "TL", "TL"], [label, *value]]
+    return xlsx_bytes(rows)
+
+
+@pytest.mark.parametrize("scope_rows", [
+    [("Konsolide", "Konsolide"), ("Solo", "Solo")],  # cross-section conflict
+    [("Solo", "Solo"), ("Konsolide", "Konsolide")],  # no first/last preference
+    [("Konsolide", "Solo"), None],  # comparative amounts share the one output scope
+    [("Konsolide", ""), ("", "Konsolide Olmayan")],
+    [("Scope A", "Scope A"), ("Scope B", "Scope B")],  # contradictory nonempty labels cannot be reconciled
+])
+def test_conflicting_legacy_scope_is_not_extracted_as_one_filing(scope_rows):
+    with pytest.raises(ValueError, match="conflicting legacy statement scopes"):
+        legacy.parse_bytes(_filing(scope_rows), "MT_SYNTH.xls")
+
+
+@pytest.mark.parametrize(("scope_rows", "bracket", "expected"), [
+    ([("Konsolide", "KONSOLİDE "), (" konsolide ", "Konsolide")], "Konsolide", "Konsolide"),
+    ([("Solo", "Konsolide Olmayan"), ("SOLO", "")], "Solo", "Solo"),
+    ([("Konsolide", ""), None], "SENTETİK", "Konsolide"),
+    ([None, None], "SENTETİK", None),
+    ([None, None], "Konsolide", None),  # do not invent a new output label from the header alone
+])
+def test_consistent_or_absent_legacy_scope_preserves_declared_amounts(scope_rows, bracket, expected):
+    raw = legacy.parse_bytes(_filing(scope_rows, bracket=bracket), "MT_SYNTH.xls")
+    current = items.from_legacy(raw, include_2008=False).iloc[0]
+    assert current.total_assets == 100 and current.ytd_revenue == 7
+    assert pd.isna(current.statement_type) if expected is None else current.statement_type == expected
+    assert current.published == "30.04.2009 18:01:02"
+
+
+def test_recognized_header_and_explicit_scope_row_must_not_contradict():
+    with pytest.raises(ValueError, match="conflicting legacy statement scopes"):
+        legacy.parse_bytes(_filing([("Konsolide", "Konsolide"), None], bracket="Solo"), "MT_SYNTH.xls")

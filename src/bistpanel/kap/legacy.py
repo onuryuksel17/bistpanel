@@ -6,7 +6,9 @@ Each workbook starts with a header line such as::
 
 which carries the period and the real publication timestamp. Sections (balance sheet, income
 statement, cash flow, ...) follow, each with "Cari Dönem" (current) and "Önceki Dönem" (previous)
-columns and a "Raporlama Birimi" (reporting unit) row. Values are converted to TL.
+columns and a "Raporlama Birimi" (reporting unit) row. Values are scaled to TL only for explicitly recognized TL declarations;
+foreign, missing or unclear units stay missing. Current and previous columns
+use their own reporting-unit cell, not each other's currency or scale.
 """
 from __future__ import annotations
 
@@ -18,7 +20,7 @@ import warnings
 import numpy as np
 import pandas as pd
 
-from .._text import tr_number
+from .._text import ascii_upper, tr_number
 
 SECTIONS = [
     ("balance", re.compile(r"^(Bilanço|Finansal Durum Tablosu)", re.I)),
@@ -29,7 +31,17 @@ SECTIONS = [
     ("notes", re.compile(r"^Finansal Tablo Dipnot", re.I)),
 ]
 _SKIP = {None, "equity_changes", "notes"}
-HEADER = re.compile(r"^(.*?)/\s*([A-Z0-9\-]+)\s*,\s*(\d{4})/(\d+ Aylık|Yıllık)\s*\[.*?\]\s*([\d\.]+)?\s*([\d:]+)?")
+HEADER = re.compile(
+    r"^(.*?)/\s*([A-Z0-9\-]+)\s*,\s*(\d{4})/(\d+ Aylık|Yıllık)\s*"
+    r"\[(?P<scope>[^\]]*)\]\s*(?P<date>[\d.]+)?\s*(?P<time>[\d:]+)?"
+)
+# Only established scope names in the free-form bracket are evidence. In a
+# designated scope cell even an unfamiliar nonempty label must agree.
+_SCOPE_NAMES = {
+    "KONSOLIDE": "CONSOLIDATED", "CONSOLIDATED": "CONSOLIDATED",
+    "KONSOLIDE OLMAYAN": "STANDALONE", "SOLO": "STANDALONE",
+    "STANDALONE": "STANDALONE", "NON-CONSOLIDATED": "STANDALONE",
+}
 PERIOD_TO_QUARTER = {"3 Aylık": 1, "6 Aylık": 2, "9 Aylık": 3, "Yıllık": 4}
 
 #: Output columns of :func:`parse_bytes`.
@@ -37,15 +49,23 @@ COLUMNS = ["section", "row", "label", "current", "previous", "name", "code", "ye
            "published", "statement_type", "source_file"]
 
 
+_TL_UNIT = re.compile(r"(?:(BIN|MILYON|1\.000\.000|1\.000|1000000|1000|1) )?(?:TL|TRY|TURK LIRASI)")
+
+
 def _unit_multiplier(u: str) -> float:
-    u = u.upper()
-    if "MİLYON" in u or "MILYON" in u:
+    """Scale only a complete, unambiguous TL declaration; never convert FX."""
+    unit = ascii_upper(u)
+    if unit.startswith("(") and unit.endswith(")"):
+        unit = unit[1:-1].strip()
+    match = _TL_UNIT.fullmatch(unit)
+    if not match:
+        return np.nan
+    scale = match[1]
+    if scale in {"MILYON", "1.000.000", "1000000"}:
         return 1e6
-    if "BİN" in u or "BIN" in u:
+    if scale in {"BIN", "1.000", "1000"}:
         return 1e3
-    if "TL" in u or u == "":
-        return 1.0
-    return np.nan  # foreign-currency report: flag with NaN
+    return 1.0
 
 
 def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
@@ -61,38 +81,58 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         code=h.group(2) if h else base[3:-4],
         year=int(h.group(3)) if h else None,
         period=h.group(4) if h else None,
-        published=((h.group(5) or "") + " " + (h.group(6) or "")).strip() if h else "",
+        published=((h["date"] or "") + " " + (h["time"] or "")).strip() if h else "",
     )
     rows = []
     sec = None
     ccur = cprev = None
     stype = None
+    scopes: set[str] = set()
+    if h and (key := _SCOPE_NAMES.get(ascii_upper(h["scope"]))):
+        scopes.add(key)
     seen: set = set()
-    mult = 1.0
+    mult = prev_mult = np.nan
     for i in range(1, len(v)):
         label = lab.iloc[i]
         for nm, rx in SECTIONS:
             if rx.match(label) and all(pd.isna(x) or str(x).strip() == "" for x in v.iloc[i, 1:4]):
                 sec = nm
                 ccur = cprev = None
+                mult = prev_mult = np.nan
                 break
         if sec in _SKIP:
             continue
         cells = [str(x).strip() if pd.notna(x) else "" for x in v.iloc[i].tolist()]
+        if cells.count("Cari Dönem") > 1 or cells.count("Önceki Dönem") > 1:
+            raise ValueError("ambiguous legacy period header: repeated current or previous period columns")
+        if "Cari Dönem" not in cells and "Önceki Dönem" in cells[1:]:
+            raise ValueError("unsupported legacy period header without current column")
         if "Cari Dönem" in cells:
-            ccur = cells.index("Cari Dönem")
-            cprev = cells.index("Önceki Dönem") if "Önceki Dönem" in cells else None
+            new_cur = cells.index("Cari Dönem")
+            new_prev = cells.index("Önceki Dönem") if "Önceki Dönem" in cells else None
+            # A declaration belongs to this period at this physical column.
+            if new_cur != ccur:
+                mult = np.nan
+            if new_prev != cprev:
+                prev_mult = np.nan
+            ccur, cprev = new_cur, new_prev
             continue
         if label == "Finansal Tablo Türü" and ccur is not None:
+            for col in (ccur, cprev):
+                if col is not None and (declared := ascii_upper(cells[col])):
+                    scopes.add(_SCOPE_NAMES.get(declared, declared))
+            if len(scopes) > 1:
+                raise ValueError("conflicting legacy statement scopes; one extract cannot represent multiple scopes")
             stype = stype or cells[ccur]
             continue
         if label == "Raporlama Birimi" and ccur is not None:
             mult = _unit_multiplier(cells[ccur])
+            prev_mult = _unit_multiplier(cells[cprev]) if cprev is not None else np.nan
             continue
         if label in ("Dönem", "") or ccur is None:
             continue
         cur = tr_number(v.iat[i, ccur]) * mult
-        prv = (tr_number(v.iat[i, cprev]) if cprev is not None else np.nan) * mult
+        prv = (tr_number(v.iat[i, cprev]) if cprev is not None else np.nan) * prev_mult
         key = (sec, label)
         if np.isnan(cur) and np.isnan(prv) and key in seen:
             continue
