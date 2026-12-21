@@ -28,17 +28,19 @@ def _kind(member: str) -> Kind | None:
     return None
 
 
-def scan(folder: str | os.PathLike) -> list[tuple[str, str, Kind]]:
+def scan(folder: str | os.PathLike, *, strict: bool = False) -> list[tuple[str, str, Kind]]:
     """List ``(zip_path, member, kind)`` for every statement file found in the zips of ``folder``.
 
-    Corrupt or non-zip files are skipped.
+    Corrupt archives are skipped by default; strict mode reports them as input errors.
     """
     tasks = []
     for f in sorted(Path(folder).glob("*.zip")):
         try:
             with zipfile.ZipFile(f) as z:
                 names = z.namelist()
-        except zipfile.BadZipFile:
+        except zipfile.BadZipFile as exc:
+            if strict:
+                raise ValueError(f"invalid ZIP archive: {f}") from exc
             continue
         for m in names:
             k = _kind(m)
@@ -60,25 +62,49 @@ def _job(task):
 
 
 def parse_folder(
-    folder: str | os.PathLike, kind: Kind, limit: int | None = None, workers: int = 1
+    folder: str | os.PathLike, kind: Kind, limit: int | None = None, workers: int = 1, *, strict: bool = False
 ) -> tuple[pd.DataFrame, list[tuple[str, str, str]]]:
     """Parse all statements of one ``kind`` found in ``folder``.
 
     Returns ``(long_table, errors)``. Use ``workers > 1`` for multiprocessing (call from a
-    ``if __name__ == "__main__":`` block on Windows).
+    ``if __name__ == "__main__":`` block on Windows). In ``strict`` mode an
+    unreadable ZIP or an empty input selection is an error, and a selected member
+    with no recognizable statement rows is reported alongside other member failures.
+    The same HTML disclosure ID, or legacy source identity within a ZIP, must not repeat.
     """
-    tasks = [t for t in scan(folder) if t[2] == kind][:limit]
+    tasks = [t for t in scan(folder, strict=strict) if t[2] == kind]
+    if strict:
+        # ZIP names can repeat, and overlapping exports can repeat the same disclosure.
+        # Check the identity before limiting: a duplicate name makes zip.read(name)
+        # ambiguous even if the caller selects only its first occurrence.
+        seen = set()
+        for src, member, _ in tasks:
+            base = os.path.basename(member)
+            if kind == "html":
+                identity = int(html.FILE_NAME.fullmatch(base).group(2))
+            else:
+                # Historical issues reuse MT_<code>.xls in different period ZIPs.
+                # It identifies an item source only together with its archive.
+                identity = (src, base)
+            if identity in seen:
+                raise ValueError(f"repeated {kind} filing identity in KAP inputs: {identity}")
+            seen.add(identity)
+    tasks = tasks[:limit]
+    if strict and not tasks:
+        raise ValueError(f"no {kind} statement inputs in {folder}")
     out, bad = [], []
     if workers > 1:
         with ProcessPoolExecutor(workers) as ex:
             results = list(ex.map(_job, tasks, chunksize=10))
     else:
         results = [_job(t) for t in tasks]
-    for d, e in results:
-        if d is not None:
-            out.append(d)
-        else:
+    for (src, member, _), (d, e) in zip(tasks, results):
+        if d is None:
             bad.append(e)
+        elif strict and d.empty:
+            bad.append((src, member, "no recognizable statement rows"))
+        else:
+            out.append(d)
     cols = legacy.COLUMNS if kind == "legacy" else html.COLUMNS
     table = pd.concat(out, ignore_index=True) if out else pd.DataFrame(columns=cols)
     return table, bad

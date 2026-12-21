@@ -3,16 +3,41 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
+import stat
 import sys
+import tempfile
+from pathlib import Path
 
 import pandas as pd
 
 
-def _save(df: pd.DataFrame, path: str) -> None:
-    if path.endswith(".parquet"):
+def _write_table(df: pd.DataFrame, path: str | Path) -> None:
+    if str(path).endswith(".parquet"):
         df.to_parquet(path, index=False)
     else:
         df.to_csv(path, index=False)
+
+
+def _save(df: pd.DataFrame, path: str, *, atomic: bool = False) -> None:
+    if atomic:
+        target = Path(path)
+        # A private directory on the target filesystem keeps staging atomic, uses
+        # normal creation permissions, and lets pandas retain the real member name
+        # when writing a compressed CSV (including an output ending in .csv.zip).
+        with tempfile.TemporaryDirectory(dir=target.parent, prefix=".bistpanel-") as tmp:
+            staged = Path(tmp) / target.name
+            _write_table(df, staged)
+            try:
+                mode = target.lstat().st_mode
+            except FileNotFoundError:
+                pass
+            else:
+                if stat.S_ISREG(mode):
+                    staged.chmod(mode & 0o777)
+            os.replace(staged, target)
+    else:
+        _write_table(df, path)
     print(f"wrote {len(df):,} rows -> {path}")
 
 
@@ -61,10 +86,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{len(bad)} files failed, first: {bad[0]}", file=sys.stderr)
     elif args.cmd == "kap-parse":
         from .kap.archive import parse_folder
-        df, bad = parse_folder(args.folder, args.kind, limit=args.limit, workers=args.workers)
-        _save(df, args.out)
-        if bad:
-            print(f"{len(bad)} files failed, first: {bad[0]}", file=sys.stderr)
+        try:
+            df, bad = parse_folder(args.folder, args.kind, limit=args.limit, workers=args.workers, strict=True)
+            if bad:
+                raise ValueError(f"{len(bad)} input(s) failed, first: {bad[0]}")
+            _save(df, args.out, atomic=True)
+        except Exception as exc:  # CLI boundary: incomplete KAP batches are not successful output
+            print(f"bistpanel kap-parse: {exc}", file=sys.stderr)
+            return 1
     elif args.cmd == "kap-items":
         from .kap import items
         long = pd.read_parquet(args.long_table)
