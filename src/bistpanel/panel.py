@@ -168,7 +168,9 @@ def _actual_release(row):
     explicit = row.get("published_at")
     if pd.notna(explicit):
         release = _istanbul_time(explicit)
-        if legacy is not None and release.floor("s") != legacy:
+        # Exact timezone-equivalent instants can include fractional seconds. A
+        # legacy rendered second is also consistent with a finer instant inside it.
+        if legacy is not None and release != legacy and release.floor("s") != legacy:
             raise ValueError("contradictory filing publication timestamps")
         return release
     return legacy

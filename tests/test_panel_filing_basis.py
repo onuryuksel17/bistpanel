@@ -387,3 +387,16 @@ def test_scope_spelling_does_not_split_revisions_or_mix_solo_with_group(alias):
     assert panel.quarterly_panel_as_of(pd.DataFrame([{**b, "statement_type": "SOLO"}]), times, times[12]).q_revenue.item() == 90
     with pytest.raises(ValueError, match="statement_type"):
         panel.quarterly_panel_as_of(pd.DataFrame([{**b, "statement_type": "SOLO"}, a]), times, times[12])
+
+
+@pytest.mark.parametrize("fraction", ["125000", "000001", "999999"])
+def test_equivalent_fractional_source_and_embedded_timestamps_preserve_the_exact_cutoff(fraction):
+    local = f"2024-04-20T15:30:00.{fraction}+03:00"
+    utc = f"2024-04-20T12:30:00.{fraction}Z"
+    a = _a6_filing(2024, 1, 71, 74., "2024-04-20T15:30:00", published=local, published_at=utc)
+    df = pd.DataFrame([a])
+    assert panel.filings_as_of(df, {71: utc}, pd.Timestamp(utc) - pd.Timedelta(microseconds=1)).empty
+    assert panel.quarterly_panel_as_of(df, {71: utc}, local).q_revenue.item() == 74
+    # Native evidence at two materially different instants must not be silently identified.
+    with pytest.raises(ValueError, match="contradictory"):
+        panel.filings_as_of(df.assign(published_at=pd.Timestamp(utc) - pd.Timedelta(seconds=1)), {71: utc}, local)
