@@ -13,12 +13,38 @@ from __future__ import annotations
 import re
 import unicodedata
 import warnings
+from calendar import monthrange
 from numbers import Integral, Real
 
 import numpy as np
 import pandas as pd
 
 from .._text import ascii_upper, norm_label
+
+
+def _header_key(value):
+    """Compare supported Turkish template labels without case/composition artifacts."""
+    return ascii_upper(unicodedata.normalize("NFC", str(value)))
+
+
+_DATE = r"(\d{2}\.\d{2}\.\d{4})"
+_FLOW_PERIOD = re.compile(rf"(CARI|ONCEKI) DONEM(?: {_DATE}(?:\s*[-–—]\s*{_DATE})?)?")
+
+
+def _flow_window(label, role, year, quarter):
+    """Return (not contradictory, explicit interval) for one calendar YTD column."""
+    m = _FLOW_PERIOD.fullmatch(label)
+    if not m or m[1] != role or not year or not quarter or not 1 <= quarter <= 4 or not 1 <= year <= 9999:
+        return False, None
+    if not m[2]:
+        return True, None  # ordinal template header: no evidence of a twelve-month span
+    day = monthrange(year, 3 * quarter)[1]
+    end = f"{day:02d}.{3 * quarter:02d}.{year:04d}"
+    if m[3] is None:
+        return m[2] == end, None
+    ok = m[2] == f"01.01.{year:04d}" and m[3] == end
+    return ok, f"{year:04d}-01-01/{year:04d}-{3 * quarter:02d}-{day:02d}" if ok else None
+
 
 # Additional evidence for strict reported totals, not a second currency converter.
 _EVIDENCE = ["verified_current_tl", "current_tl_status", "verified_previous_tl", "previous_tl_status"]
@@ -365,6 +391,8 @@ def from_legacy(long: pd.DataFrame, include_2008: bool = True) -> pd.DataFrame:
             raise ValueError(f"invalid legacy filing period for {f}")
         base = dict(code=r.code, year=year, quarter=q, source="kap_legacy",
                     published=r.published, statement_type=r.statement_type, source_file=f)
+        if q == 4 and "period" in d and d.period.map(_header_key).isin(["YILLIK", "12 AYLIK"]).all():
+            base.update(period_start=f"{year:04d}-01-01", period_end=f"{year:04d}-12-31")
         out.append({**base, **extract(d, "current")})
         if include_2008 and int(r.year) == 2009 and int(r.quarter) == 1:
             prev = extract(d, "previous")
@@ -395,12 +423,18 @@ def from_html(long: pd.DataFrame) -> pd.DataFrame:
     if long[keys].drop_duplicates().duplicated("notification_id").any():
         raise ValueError("one HTML notification has conflicting company or period")
     for (codes, nid, y, q), d in long.groupby(keys, sort=False):
-        if d.statement_type.nunique(dropna=False) != 1:
+        if d.statement_type.map(lambda v: _header_key(v) if isinstance(v, str) else v).nunique(dropna=False) != 1:
             raise ValueError(f"mixed statement_type within HTML notification {nid}")
         _unique_rows(d)
         base = dict(code=codes, year=int(y), quarter=int(q), source="kap_html", published="",
                     statement_type=d.statement_type.iloc[0], source_file=f"{codes}_{nid}", notification_id=int(nid))
         fields = extract(d.reset_index(drop=True), "current")
+        if q == 4 and "current_flow_interval" in d:
+            # A dated income statement cannot certify an undated cash-flow statement or vice versa.
+            for section in ("income", "cashflow"):
+                used = d.loc[d.section.eq(section) & d.current.notna(), "current_flow_interval"]
+                expected = f"{y:04d}-01-01/{y:04d}-12-31"
+                base[f"fy_{section}_interval"] = expected if len(used) and used.fillna("").eq(expected).all() else None
         # current_3m without its actual table/section header dates is not a verified
         # interval. Pass the two dates together with a unique, directly reported amount.
         income = d.loc[d.section.eq("income")]

@@ -119,7 +119,7 @@ def test_a1_cannot_certify_a0_amount_with_ignored_currency_or_reversed_period_un
 
 @pytest.mark.parametrize("header,raw,status", [
     (["RAPORLAMA BİRİMİ", "USD", "USD"], [P, 7, 6], "unverified_unit"),
-    (["", "ÖNCEKİ DÖNEM", "CARİ DÖNEM"], [P, 10, 160], "unverified_period"),
+    (["", "ÖNCEKİ DÖNEM", "CARİ DÖNEM"], [P, 10, 160], "unverified_unit"),  # roles now parsed; moved columns need fresh units
 ])
 def test_legacy_does_not_mark_ignored_unit_or_period_header_as_verified(header, raw, status):
     d = legacy.parse_bytes(xlsx_bytes([BOOK, ["Gelir Tablosu"], HEAD, ["Raporlama Birimi", "Bin TL", "TL"],

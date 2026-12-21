@@ -5,8 +5,9 @@ from html import escape
 import pandas as pd
 import pytest
 
+from bistpanel import panel
 from bistpanel.cli import main
-from bistpanel.kap import html
+from bistpanel.kap import html, items
 
 AMOUNTS = ["current", "previous", "current_3m", "previous_3m"]
 BAL = ("", "Finansal Durum Tablosu")
@@ -243,3 +244,125 @@ def test_physically_blank_label_header_can_still_identify_the_exact_amount_colum
     header = ("", "", *EXACT[2:])
     f = parse(table(INC, unit("TL"), header, B))
     assert f.loc[0, WINDOW].tolist() == ["2024-04-01", "2024-06-30"]
+
+
+# A4 synthetic full-filing oracles (5847f8a); not an import from the separate red-team branch.
+_A6_ASSETS = ("", "TOPLAM VARLIKLAR", "", "10", "8")
+_A6_SALES = ("", "Hasılat", "", "7", "6")
+
+
+def _a6_parse(*parts, quarter=1):
+    return html.parse_bytes(document(*parts), f"FICT_701_2023_{quarter}.xls")
+
+
+def test_uppercase_foreign_declaration_cancels_a_leading_tl_default():
+    # Only the casing of the second local label differs; the amounts are explicitly USD.
+    t = table(("Sunum Para Birimi", "Bin TL"), BAL, _A6_ASSETS, INC, ("SUNUM PARA BİRİMİ", "USD"), _A6_SALES)
+    try:
+        f = _a6_parse(t).set_index("label")
+    except ValueError:
+        return  # a clearly rejected statement is safer than reporting USD as TL
+    assert f.loc["TOPLAM VARLIKLAR", "current"] == 10_000
+    assert f.loc["Hasılat", ["unit", "current", "previous"]].isna().all()
+
+
+def test_explicit_previous_column_cannot_be_published_as_current_assets():
+    hdr = ("", "Kalem", "Dipnot", "Önceki Dönem 31.12.2022", "Cari Dönem 31.03.2023")
+    r = ("", "TOPLAM VARLIKLAR", "", "10", "160")
+    t = table(("Sunum Para Birimi", "TL"), BAL, hdr, r)
+    try:
+        f = panel.quarterly_panel(items.from_html(_a6_parse(t)))
+    except ValueError:
+        return  # explicit rejection of unsupported geometry is also financially safe
+    assert f.empty or pd.isna(f.total_assets.item()) or f.total_assets.item() == 160
+
+
+def test_explicit_six_month_interval_is_not_a_twelve_month_fy():
+    hdr = ("", "Kalem", "Dipnot", "Cari Dönem 01.07.2023 - 31.12.2023", "Önceki Dönem 01.07.2022 - 31.12.2022")
+    six_months = ("", "Hasılat", "", "150", "120")
+    t = table(("Sunum Para Birimi", "TL"), BAL, _A6_ASSETS, INC, hdr, six_months)
+    try:
+        f = panel.quarterly_panel(items.from_html(_a6_parse(t, quarter=4)))
+    except ValueError:
+        return
+    assert f.empty or pd.isna(f.ttm_revenue.item())
+
+
+def test_identical_unit_repeated_inside_section_does_not_erase_valid_rows():
+    cash = ("", "Nakit ve Benzerleri", "", "3", "2")
+    t = table(BAL, ("Sunum Para Birimi", "Bin TL"), _A6_ASSETS, ("Sunum Para Birimi", "Bin TL"), cash)
+    f = _a6_parse(t).set_index("label")
+    assert f.loc[["TOPLAM VARLIKLAR", "Nakit ve Benzerleri"], "current"].tolist() == [10_000, 3_000]
+
+
+def test_unambiguous_fy_and_current_assets_survive_end_to_end():
+    bal = ("", "Kalem", "Dipnot", "Cari Dönem 31.12.2023", "Önceki Dönem 31.12.2022")
+    inc = ("", "Kalem", "Dipnot", "Cari Dönem 01.01.2023 - 31.12.2023", "Önceki Dönem 01.01.2022 - 31.12.2022")
+    t = table(("Sunum Para Birimi", "TL"), BAL, bal, ("", "TOPLAM VARLIKLAR", "", "160", "10"), INC, inc, ("", "Hasılat", "", "491", "83"))
+    f = panel.quarterly_panel(items.from_html(_a6_parse(t, quarter=4)))
+    assert (f.total_assets.item(), f.ttm_revenue.item()) == (160, 491)
+
+
+@pytest.mark.parametrize("marker", ["SUNUM PARA BİRİMİ", "sunum para birimi", "SUNUM PARA BI\u0307RI\u0307MI\u0307"])
+@pytest.mark.parametrize("currency,expected", [("USD", None), ("(Bin TRY)", 7000)])
+def test_shifted_casefolded_unit_header_keeps_foreign_and_tl_separate(marker, currency, expected):
+    op = ("", "Esas Faaliyet Karı (Zararı)", "", "7", "6")
+    df = _a6_parse(table(unit("Milyon TL"), BAL, _A6_ASSETS, INC, ("", marker, currency), op))
+    line = df.loc[df.label.eq(op[1])].iloc[0]
+    if expected is None:
+        assert line[["current", "previous", "unit", "verified_current_tl"]].isna().all() and line.current_tl_status == "unverified_unit"
+    else:
+        assert line.current == line.verified_current_tl == expected and line.current_tl_status == "ok"
+    assert df.loc[df.label.eq(_A6_ASSETS[1]), "current"].item() == 10_000_000
+
+
+def test_short_colspan_period_header_cannot_hide_explicit_previous_first_role():
+    bad = "<tr><th colspan='2'>Kalem</th><th>Dipnot</th><th>Önceki Dönem</th><th>Cari Dönem</th></tr>"
+    good = ("", "Kalem", "Dipnot", "Cari Dönem", "Önceki Dönem")
+    body = ("", "Hasılat", "", "160", "10")
+    f = _a6_parse("<table>" + row(BAL) + row(unit("TL")) + bad + row(_A6_ASSETS) + "</table>", table(INC, unit("TL"), good, body))
+    assert f.loc[f.label.eq(_A6_ASSETS[1]), ["current", "previous", "verified_current_tl"]].isna().all().all()
+    assert f.loc[f.label.eq("Hasılat"), ["current", "previous"]].iloc[0].tolist() == [160, 10]
+
+
+def test_shifted_scope_marker_must_agree_across_physical_tables():
+    a = table(("Finansal Tablo Niteliği", "Konsolide"), INC, unit("TL"), ("", "Esas Faaliyet Karı (Zararı)", "", "81", "3"))
+    cf = ("", "İşletme Faaliyetlerinden Nakit Akışları", "", "42", "7")
+    with pytest.warns(UserWarning, match="conflicting statement types"):
+        d = _a6_parse(a, table(("", "FİNANSAL TABLO NİTELİĞİ", "Solo"), CF, unit("TL"), cf))
+    assert d[["current", "verified_current_tl", "unit", "statement_type"]].isna().all().all()
+    agree = _a6_parse(a, table(("", "FİNANSAL TABLO NİTELİĞİ", "KONSOLİDE"), CF, unit("TL"), cf))
+    assert items.from_html(agree).iloc[0][["ytd_operating_profit", "ytd_cfo"]].tolist() == [81, 42]
+
+
+@pytest.mark.parametrize("income,cf,rev,cap", [
+    ("01.01.2023 - 31.12.2023", "", 491., None), ("", "01.01.2023 - 31.12.2023", None, -31.),
+    ("31.12.2023", "01.07.2023 - 31.12.2023", None, None),
+    ("01.01.2023 - 31.12.2023", "01.01.2023 - 31.12.2023", 491., -31.),
+])
+def test_fy_evidence_is_positive_and_statement_local_not_a_q4_filename(income, cf, rev, cap):
+    def hdr(window):
+        return ("", "Kalem", "Dipnot", ("Cari Dönem " + window).strip(), "Önceki Dönem")
+    d = _a6_parse(table(BAL, unit("TL"), _A6_ASSETS),
+                  table(INC, unit("TL"), hdr(income), ("", "Hasılat", "", "491", "83")),
+                  table(CF, unit("TL"), hdr(cf), ("", "Maddi ve maddi olmayan duran varlıkların alımları", "", "(31)", "(3)")), quarter=4)
+    out = panel.quarterly_panel(items.from_html(d)).iloc[0]
+    assert pd.isna(out.ttm_revenue) if rev is None else out.ttm_revenue == rev
+    assert pd.isna(out.ttm_capex) if cap is None else out.ttm_capex == cap
+
+
+def test_same_scale_alias_repeated_after_data_preserves_zero_but_not_a_conflicting_run():
+    a = ("", "Nakit ve Benzerleri", "", "0", "3")
+    for u, expected in [("1.000 TRY", 0), ("Milyon TL", None), ("USD", None)]:
+        d = _a6_parse(table(BAL, unit("Bin TL"), _A6_ASSETS, unit(u), a))
+        if expected is None:
+            assert d[["unit", "current", "previous"]].isna().all().all()
+        else:
+            assert d.current.tolist() == [10_000, 0] and d.previous.tolist() == [8000, 3000]
+
+
+@pytest.mark.parametrize("marker", [("SUNUM PARA BİRİMİ:", "USD"), ("", "Sunum Para Birimi: USD"), ("Sunum Para Birimi (USD)",)])
+def test_inline_or_punctuated_currency_header_does_not_resurrect_a_tl_default(marker):
+    f = _a6_parse(table(unit("Bin TL"), BAL, _A6_ASSETS, INC, marker, _A6_SALES))
+    assert f.loc[f.label.eq("Hasılat"), ["unit", "current", "verified_current_tl"]].isna().all().all()
+    assert f.loc[f.label.eq(_A6_ASSETS[1]), "current"].item() == 10_000
