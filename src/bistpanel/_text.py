@@ -38,6 +38,10 @@ def tr_number(x: object) -> float:
     s = str(x).strip().replace(" ", "").replace("\xa0", "")
     if s in ("", "-", "nan", "NaN"):
         return np.nan
+    # U+2212 is a numeric sign, not a dash placeholder. Only normalize a
+    # single leading sign before a digit; leave embedded/doubled signs invalid.
+    if s.startswith("−") and s[1:2].isdecimal():
+        s = "-" + s[1:]
     neg = s.startswith("(") and s.endswith(")")
     s = s.strip("()")
     if re.fullmatch(r"-?[\d\.]+,\d+", s) or re.fullmatch(r"-?\d{1,3}(\.\d{3})+", s):

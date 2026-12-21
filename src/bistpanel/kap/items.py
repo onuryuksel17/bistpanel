@@ -203,8 +203,13 @@ def _first(d, rx, col, after=None, before=None):
 # interest/tax, notes and investing subtotals are different financial measures.
 _BIPOLAR = r" *(?:\( *ZARARI *\)|/ *ZARARI)"
 # One numeric note, not an arbitrary parenthesis, year or qualifying subtitle.
-_NOTE_NO = r"(?:(?:DIPNOT|NOT) *:? *)?[1-9][0-9]{0,2}"
-_OP_END = rf"(?: +{_NOTE_NO}| *\[ *{_NOTE_NO} *\]| *\( *{_NOTE_NO} *\)| *[¹²³⁴⁵⁶⁷⁸⁹][⁰¹²³⁴⁵⁶⁷⁸⁹]{{0,2}})? *:?"
+_NOTE_DIGITS = r"[1-9][0-9]{0,2}"
+_NOTE_NO = rf"(?:(?:DIPNOT|NOT) *:? *)?{_NOTE_DIGITS}"
+_SUP_NOTE = r"[¹²³⁴⁵⁶⁷⁸⁹][⁰¹²³⁴⁵⁶⁷⁸⁹]{0,2}"
+_OP_NOTE = rf"(?: +{_NOTE_NO}| *\[ *{_NOTE_NO} *\]| *\( *{_NOTE_NO} *\)| *{_SUP_NOTE})"
+# HTML flattens <sup>3</sup> to a separate token; a workbook may retain ³.
+# Match only one 1–3 digit marker after a colon, never a year or a qualifier.
+_OP_END = rf"(?:{_OP_NOTE}? *:?| *:(?: +{_NOTE_DIGITS}| *{_SUP_NOTE}))"
 _OPERATING_PROFIT = re.compile(
     rf"ESAS FAALIYET (?:KARI(?:{_BIPOLAR})?|(?P<loss_only>ZARARI)){_OP_END}"
     rf"|FAALIYET KARI{_BIPOLAR}"  # preserve the old bipolar spelling; no new legacy aliases
