@@ -191,3 +191,16 @@ def test_legacy_annual_heading_cannot_overrule_an_explicit_h2_for_current_or_pre
     assert p.current == 41 if annual else pd.isna(p.current)
     out = panel.quarterly_panel(items.from_legacy(d)).iloc[0]
     assert out.ttm_revenue == 491 if annual else pd.isna(out.ttm_revenue)
+
+@pytest.mark.parametrize("unit", ["Bin TL", "BinTL", "BİN TL", "Bin T.L.", "TL (Bin)", "1.000 TL"])
+def test_listed_thousand_tl_spellings_convert_only_their_physical_column(unit):
+    rows = legacy_rows()[:3] + [["Raporlama Birimi", unit, "USD"], ["TOPLAM VARLIKLAR", 7, 6]]
+    raw = legacy.parse_bytes(xlsx_bytes(rows), "MT_SYNTH.xls").iloc[0]
+    assert legacy._unit_multiplier(unit) == 1000 and raw.current == raw.verified_current_tl == 7000
+    assert raw.current_tl_status == "ok" and pd.isna(raw.previous) and raw.previous_tl_status == "unverified_unit"
+
+
+@pytest.mark.parametrize("unit", ["BINTL", "bintl", "BınTL", "BinTRY", "BinTL/USD", "BinT.L.", "(BinTL)",
+                                  "TL(Bin)", "TL (BIN)", "TL (Bin) USD", "Bin T L", "1.00 TL", "BinTL extra"])
+def test_new_thousand_aliases_never_match_unlisted_lookalikes(unit):
+    assert np.isnan(legacy._unit_multiplier(unit))

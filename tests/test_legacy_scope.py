@@ -22,8 +22,6 @@ def _filing(scope_rows, *, bracket="SENTETİK"):
 @pytest.mark.parametrize("scope_rows", [
     [("Konsolide", "Konsolide"), ("Solo", "Solo")],  # cross-section conflict
     [("Solo", "Solo"), ("Konsolide", "Konsolide")],  # no first/last preference
-    [("Konsolide", "Solo"), None],  # comparative amounts share the one output scope
-    [("Konsolide", ""), ("", "Konsolide Olmayan")],
     [("Scope A", "Scope A"), ("Scope B", "Scope B")],  # contradictory nonempty labels cannot be reconciled
 ])
 def test_conflicting_legacy_scope_is_not_extracted_as_one_filing(scope_rows):
@@ -49,3 +47,28 @@ def test_consistent_or_absent_legacy_scope_preserves_declared_amounts(scope_rows
 def test_recognized_header_and_explicit_scope_row_must_not_contradict():
     with pytest.raises(ValueError, match="conflicting legacy statement scopes"):
         legacy.parse_bytes(_filing([("Konsolide", "Konsolide"), None], bracket="Solo"), "MT_SYNTH.xls")
+
+@pytest.mark.parametrize("scopes", [
+    [("Konsolide", "Solo"), None],
+    [("Konsolide", ""), ("", "Konsolide Olmayan")],
+    [("Konsolide", "Konsolide"), ("KONSOLİDE", "Solo")],
+    [("Konsolide", "Solo"), ("KONSOLİDE", "Konsolide")],
+])
+def test_one_current_scope_kept_without_mislabeling_previous_filing(scopes):
+    with pytest.warns(UserWarning, match="previous.*scope"):
+        raw = legacy.parse_bytes(_filing(scopes), "MT_SYNTH.xls")
+    assert raw.current.tolist() == [100, 7]
+    assert raw.statement_type.unique().tolist() == ["Konsolide"]
+    assert raw.previous.isna().all() and raw.verified_previous_tl.isna().all()
+    assert raw.previous_tl_status.eq("unverified_scope").all()
+    assert raw.current_tl_status.eq("ok").all()
+    standard = items.from_legacy(raw, include_2008=True)
+    current = standard.loc[standard.year.eq(2009)].iloc[0]
+    previous = standard.loc[standard.year.eq(2008)]
+    assert current.total_assets == 100 and current.ytd_revenue == 7
+    assert previous[["total_assets", "ytd_revenue"]].isna().all().all()
+
+
+def test_known_matching_scope_in_both_columns_preserves_comparatives():
+    raw = legacy.parse_bytes(_filing([("Solo", "Konsolide Olmayan"), ("SOLO", "Standalone")]), "MT_SYNTH.xls")
+    assert raw.previous.tolist() == [90, 5] and raw.previous_tl_status.eq("ok").all()
