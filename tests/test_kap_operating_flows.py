@@ -509,3 +509,46 @@ def test_a9_new_label_still_requires_tl_unit_evidence(format_):
     with pytest.warns(UserWarning, match="ytd_operating_profit.*unverified unit"):
         got = item_rows(format_, [("Kar veya Zarar Tablosu", [("Esas Faaliyet Kârı", 7, 6)])], currency="USD")
     assert pd.isna(got.iloc[0].ytd_operating_profit)
+
+
+@pytest.mark.parametrize("format_", ["html", "legacy"])
+@pytest.mark.parametrize("label", ["Esas Faaliyet Kârı", "Esas Faaliyet Zararı"])
+def test_a10_unicode_minus_is_numeric_and_cannot_hide_a_conflict(format_, label):
+    row = (label, "−8", "(11)")
+    section = "Kar veya Zarar Tablosu"
+    assert item_rows(format_, [(section, [row])]).iloc[0].ytd_operating_profit == -8_000
+    with pytest.warns(UserWarning, match=r"conflicting reported total.*\(current\)"):
+        got = item_rows(format_, [(section, [row, (SPELLINGS[0][0], 21, -11)])])
+    assert pd.isna(got.iloc[0].ytd_operating_profit)
+
+
+@pytest.mark.parametrize("format_", ["html", "legacy"])
+@pytest.mark.parametrize("conflict", [False, True])
+def test_a10_colon_before_superscript_preserves_total_and_conflict(format_, conflict):
+    def read():
+        if format_ == "legacy":
+            rows = [("Esas Faaliyet Kârı:³", 8, 4)]
+            if conflict:
+                rows.append((SPELLINGS[0][0], 21, 4))
+            return item_rows(format_, [("Kar veya Zarar Tablosu", rows)])
+        # Real markup, not the source string "<sup>" transported as plain cell text.
+        extra = f"<tr><td></td><td>{SPELLINGS[0][0]}</td><td>83</td><td>21</td><td>4</td></tr>" if conflict else ""
+        body = f"""<table><tr><td></td><td>Kar veya Zarar Tablosu</td></tr>
+            <tr><td>Sunum Para Birimi</td><td>Bin TL</td></tr>
+            <tr><td></td><td>Esas Faaliyet Kârı:<sup>3</sup></td><td>83</td><td>8</td><td>4</td></tr>{extra}</table>"""
+        return items.from_html(html.parse_bytes(body.encode(), "FICT_963_2022_4.xls"))
+
+    if conflict:
+        with pytest.warns(UserWarning, match=r"conflicting reported total.*\(current\)"):
+            assert pd.isna(read().iloc[0].ytd_operating_profit)
+    else:
+        assert read().iloc[0].ytd_operating_profit == 8_000
+
+
+@pytest.mark.parametrize("format_", ["html", "legacy"])
+def test_a10_colon_does_not_legalize_a_year_qualifier_or_second_footnote(format_):
+    suffixes = [": 2023", ": 3 (devam eden)", ":²³⁴⁵", ": 3 [4]", ":³: 4"]
+    rows = [("Esas Faaliyet Kârı" + suffix, 21, 4) for suffix in suffixes]
+    rows.append(("Esas Faaliyet Kârı", 8, 4))
+    got = item_rows(format_, [("Kar veya Zarar Tablosu", rows)])
+    assert got.iloc[0].ytd_operating_profit == 8_000
