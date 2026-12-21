@@ -19,3 +19,8 @@ build/
 .env
 .DS_Store
 Thumbs.db
+
+# The merger schema template only; all other financial data remains ignored.
+!/src/bistpanel/data/
+/src/bistpanel/data/*
+!/src/bistpanel/data/mergers.csv

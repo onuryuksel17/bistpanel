@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `kap.items.from_legacy` and `from_html` also return signed YTD operating profit (`ytd_operating_profit`) and operating cash flow (`ytd_cfo`) for recognized statement totals. These two items use separately verified TL units per statement (and per period column for legacy). Reparse saved long tables to supply the added unit evidence; absent, foreign or ambiguous declarations yield missing values, not guessed TL. The 0.4 raw numeric columns and other standard items retain their prior unit behavior. Missing or unrecognized labels remain missing, not zero; conflicting reported totals warn and stay missing. Existing quarterly-panel output columns are unchanged. Coverage of sector-specific templates is not implied.
+- The CLI publishes tabular outputs only after the whole input batch and CSV/Parquet serialization succeed (same-directory atomic replacement). Missing inputs, corrupt archives, parser or write errors and failed download days exit nonzero. Successful days in a resumable download are kept.
+- Bulletin downloads remember a day in `missing.txt` only when both session paths confirm absence (HTTP 404 with the standard fetcher). Empty, non-ZIP or damaged response headers, network failures, rate limits and other HTTP errors are reported as failed and remain retryable. Existing `missing.txt` entries lack evidence; to recheck an older cache, retain a backup and rerun without those entries.
+- Legacy KAP amounts require a recognized TL currency and scale in each section's current/previous columns. A section with no unit declaration stays missing instead of inheriting the previous section's scale. Missing, foreign or ambiguous unit labels now yield missing values, not TL amounts. Explicit `1.000 TL` and `1.000.000 TL` use their stated scales. Existing output columns are unchanged; reparse the source to correct older extracts.
 
 ## [0.4.0](https://pypi.org/project/bistpanel/0.4.0/) — 2026-12-19
 

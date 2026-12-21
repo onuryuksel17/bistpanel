@@ -3,6 +3,8 @@
 [![tests](https://github.com/onuryuksel17/bistpanel/actions/workflows/tests.yml/badge.svg)](https://github.com/onuryuksel17/bistpanel/actions/workflows/tests.yml)
 [![PyPI](https://img.shields.io/pypi/v/bistpanel.svg)](https://pypi.org/project/bistpanel/)
 
+> **⚠️ 0.4.0 accuracy notice (2026-12-21):** Certain KAP HTML/legacy inputs can carry the wrong currency or unit multiplier; `quarterly_panel` can mix cells from different filings and compute Q/TTM figures without a verified common measurement basis. In a synthetic example, 2,000 TL became 2,000,000 TL (real-world frequency is unknown). Independently verify source filing, currency, scale, scope, period and measurement basis before relying on existing outputs for financial analysis. Reopening saved Parquet outputs cannot recover missing provenance. **`0.3.0` is not a verified safe fallback** (its HTML and legacy parsers match `0.4.0`). A narrow maintenance release is being prepared and has not been published yet.
+
 [Türkçe Dokümantasyon (README.tr.md)](https://github.com/onuryuksel17/bistpanel/blob/main/README.tr.md) · 🤝 **New contributors welcome:** [good first issues](https://github.com/onuryuksel17/bistpanel/labels/good%20first%20issue)
 
 **Tools for building a historical Borsa Istanbul equity panel from public sources.**

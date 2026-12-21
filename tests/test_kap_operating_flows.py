@@ -154,8 +154,9 @@ def test_legacy_units_must_be_declared_per_section_and_period():
         frame = items.from_legacy(raw)
     assert frame.iloc[0].ytd_operating_profit == 2000  # legacy 1.000 TL (not 2)
     assert pd.isna(frame.iloc[2].ytd_operating_profit) and frame.ytd_cfo.isna().all()
-    # The 0.4 numeric columns retain their previous behavior; they are NOT evidence for the new items.
-    assert raw[raw.label.eq(profit)].current.item() == 2
+    # A0 fixes the former raw-2 bug: both views now agree on the A0 conversion.
+    income = raw.loc[raw.label.eq(profit)].iloc[0]
+    assert income.current == income.verified_current_tl == 2000 and pd.isna(income.previous)
 
 
 def test_legacy_repeated_section_declaration_conflict_invalidates_even_earlier_rows():
@@ -180,7 +181,8 @@ def test_html_no_implicit_tl_no_leak_across_statements_or_later_headers():
     ]
     mid_table = "".join("<tr>" + "".join(f"<td>{s}</td>" for s in cells) + "</tr>" for cells in mid)
     long_mid = html.parse_bytes(f"<table>{mid_table}</table>".encode(), "SYNTH_102_2019_1.xls")
-    assert long_mid.current.tolist() == [2, 5, 2]  # old API is unchanged
+    # A0 withholds even the four ordinary amounts for these unsupported sections.
+    assert long_mid[["current", "previous", "current_3m", "previous_3m", "unit"]].isna().all().all()
     with pytest.warns(UserWarning, match="unverified unit"):
         assert items.from_html(long_mid)[FIELDS].isna().all().all()
 

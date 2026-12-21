@@ -10,13 +10,30 @@ easiest ways to contribute: see CONTRIBUTING.md.
 """
 from __future__ import annotations
 
+import re
 import unicodedata
 import warnings
+from numbers import Integral, Real
 
 import numpy as np
 import pandas as pd
 
 from .._text import ascii_upper, norm_label
+
+# Additional evidence for strict reported totals, not a second currency converter.
+_EVIDENCE = ["verified_current_tl", "current_tl_status", "verified_previous_tl", "previous_tl_status"]
+
+
+def _tl_observation(raw, normalized, proven):
+    """Describe an A0 parser amount; a zero is not exempt from the proof requirement."""
+    if np.isnan(raw):
+        return np.nan, "missing"
+    if not proven:
+        return np.nan, "unverified_unit"
+    if not np.isfinite(normalized):
+        return np.nan, "nonfinite"
+    return normalized, "ok"
+
 
 #: Standard items and their meaning. Keys starting with ``ytd_`` are year-to-date flows.
 ITEMS: dict[str, str] = {
@@ -32,7 +49,10 @@ ITEMS: dict[str, str] = {
     "minority_interest": "Kontrol gücü olmayan paylar / non-controlling interests",
     "retained_earnings": "Geçmiş yıllar karları / retained earnings (prior years)",
     "net_income_bs": "Net dönem karı (balance-sheet line)",
-    "paid_in_capital": "Ödenmiş sermaye / paid-in capital (TL nominal; 1 TL per share)",
+    "paid_in_capital": (
+        "Ödenmiş sermaye / paid-in capital (nominal TL, not a legal share count; "
+        "BIST quotes share prices per 1 TL of nominal value)"
+    ),
     "ppe": "Maddi duran varlıklar / property, plant and equipment",
     "intangibles": "Maddi olmayan duran varlıklar / intangible assets",
     "ytd_revenue": "Hasılat / revenue",
@@ -173,7 +193,7 @@ def _reported_total(section, pattern, col, item):
         reason = "no explicit TL-unit evidence; reparse original statement"
     else:
         if not matched[status].isin(["ok", "missing"]).all():
-            reason = "unverified unit or conflicting/nonfinite reported total"
+            reason = "unverified unit or period, or conflicting/nonfinite reported total"
         else:
             ok_rows = matched[matched[status].eq("ok")]
             non_ok_values = matched.loc[matched[status].ne("ok"), verified].dropna()
@@ -181,7 +201,7 @@ def _reported_total(section, pattern, col, item):
                 reason = "inconsistent unit status for reported total"
             elif ok_rows.empty:
                 return np.nan
-            elif not np.isfinite(ok_rows[verified].to_numpy(dtype=float)).all():
+            elif not ok_rows[verified].map(lambda v: isinstance(v, Real) and not isinstance(v, (bool, np.bool_)) and np.isfinite(v)).all():
                 reason = "inconsistent ok status with missing or nonfinite value"
             else:
                 values = ok_rows[verified].unique()
@@ -299,6 +319,28 @@ def extract(lines: pd.DataFrame, value_col: str = "current") -> dict[str, float]
     return {_SHORT[k]: v for k, v in o.items()}
 
 
+def _source_number(value, minimum=1):
+    """Exact physical row/filing ID. Integral floats occur after parquet joins."""
+    if isinstance(value, (bool, np.bool_, np.timedelta64)):
+        raise ValueError("invalid source row or notification ID")
+    if isinstance(value, Integral):
+        n = int(value)
+    elif isinstance(value, Real) and np.isfinite(value) and abs(value) < 2**53 and float(value).is_integer():
+        n = int(value)
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+        n = int(value)
+    else:
+        raise ValueError("invalid source row or notification ID")
+    if n < minimum:
+        raise ValueError("invalid source row or notification ID")
+    return n
+
+
+def _unique_rows(d):
+    if d.row.map(lambda n: _source_number(n, 0)).duplicated().any():
+        raise ValueError("ambiguous or repeated source row in filing")
+
+
 def from_legacy(long: pd.DataFrame, include_2008: bool = True) -> pd.DataFrame:
     """Standard items for every statement in a legacy long table (output of the legacy parser).
 
@@ -307,19 +349,29 @@ def from_legacy(long: pd.DataFrame, include_2008: bool = True) -> pd.DataFrame:
     (``year=2008, quarter=1``), marked by ``source='kap_legacy_previous'``.
     """
     out = []
+    if long.source_file.isna().any():
+        raise ValueError("missing legacy filing identity")
     for f, d in long.groupby("source_file", sort=False):
+        if not isinstance(f, str) or not f.strip():
+            raise ValueError("missing legacy filing identity")
+        _unique_rows(d)
+        if any(d[k].nunique(dropna=False) != 1 for k in ("code", "year", "quarter", "published", "statement_type")):
+            raise ValueError(f"conflicting identity, period or statement_type in legacy filing {f}")
         r = d.iloc[0]
         if pd.isna(r.quarter) or pd.isna(r.year):
             continue
-        base = dict(code=r.code, year=int(r.year), quarter=int(r.quarter), source="kap_legacy",
+        year, q = _source_number(r.year), _source_number(r.quarter)
+        if year > 9999 or q > 4:
+            raise ValueError(f"invalid legacy filing period for {f}")
+        base = dict(code=r.code, year=year, quarter=q, source="kap_legacy",
                     published=r.published, statement_type=r.statement_type, source_file=f)
         out.append({**base, **extract(d, "current")})
         if include_2008 and int(r.year) == 2009 and int(r.quarter) == 1:
             prev = extract(d, "previous")
             bal = {k: v for k, v in prev.items() if not k.startswith("ytd_")}
             flow = {k: v for k, v in prev.items() if k.startswith("ytd_")}
-            out.append({**base, "year": 2008, "quarter": 4, "source": "kap_legacy_previous", "published": "", **bal})
-            out.append({**base, "year": 2008, "quarter": 1, "source": "kap_legacy_previous", "published": "", **flow})
+            out.append({**base, "year": 2008, "quarter": 4, "source": "kap_legacy_previous", **bal})
+            out.append({**base, "year": 2008, "quarter": 1, "source": "kap_legacy_previous", **flow})
     return pd.DataFrame(out)
 
 
@@ -331,8 +383,41 @@ def from_html(long: pd.DataFrame) -> pd.DataFrame:
     ``published`` is empty and :func:`bistpanel.panel.publication_date` falls back to statutory deadlines.
     """
     out = []
-    for (codes, nid, y, q), d in long.groupby(["codes", "notification_id", "year", "quarter"], sort=False):
+    keys = ["codes", "notification_id", "year", "quarter"]
+    if long[keys].isna().any().any():
+        raise ValueError("missing HTML filing identity or period")
+    long = long.assign(notification_id=long.notification_id.map(_source_number))
+    for field, maximum in [("year", 9999), ("quarter", 4)]:
+        normalized = long[field].map(_source_number)
+        if normalized.gt(maximum).any():
+            raise ValueError(f"invalid HTML filing {field}")
+        long[field] = normalized
+    if long[keys].drop_duplicates().duplicated("notification_id").any():
+        raise ValueError("one HTML notification has conflicting company or period")
+    for (codes, nid, y, q), d in long.groupby(keys, sort=False):
+        if d.statement_type.nunique(dropna=False) != 1:
+            raise ValueError(f"mixed statement_type within HTML notification {nid}")
+        _unique_rows(d)
         base = dict(code=codes, year=int(y), quarter=int(q), source="kap_html", published="",
                     statement_type=d.statement_type.iloc[0], source_file=f"{codes}_{nid}", notification_id=int(nid))
-        out.append({**base, **extract(d, "current")})
+        fields = extract(d.reset_index(drop=True), "current")
+        # current_3m without its actual table/section header dates is not a verified
+        # interval. Pass the two dates together with a unique, directly reported amount.
+        income = d.loc[d.section.eq("income")]
+        rows = income.loc[income.label.map(norm_label).str.fullmatch(_REVENUE, na=False)] if len(income) else income
+        cols = ["current", "current_3m", "current_3m_start", "current_3m_end", "unit"]
+        amounts = rows.reindex(columns=cols).drop_duplicates()
+        if len(amounts) > 1:
+            fields.update(ytd_revenue=np.nan, reported_revenue_method="conflict")
+        elif len(amounts):
+            amount = amounts.iloc[0]
+            start, end = amount.current_3m_start, amount.current_3m_end
+            expected_end = (pd.Timestamp(int(y), int(q) * 3, 1) + pd.offsets.MonthEnd(0)).strftime("%Y-%m-%d")
+            if (isinstance(start, str) and start == f"{int(y):04}-{int(q) * 3 - 2:02}-01"
+                    and isinstance(end, str) and end == expected_end
+                    and isinstance(amount.unit, Real) and not isinstance(amount.unit, (bool, np.bool_)) and amount.unit in (1, 1000, 1_000_000)
+                    and isinstance(amount.current_3m, Real) and not isinstance(amount.current_3m, (bool, np.bool_)) and np.isfinite(amount.current_3m)):
+                fields.update(reported_q_revenue=amount.current_3m, reported_revenue_method="reported_3m",
+                              current_3m_start=start, current_3m_end=end)
+        out.append({**base, **fields})
     return pd.DataFrame(out)
