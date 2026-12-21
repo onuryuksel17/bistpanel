@@ -129,3 +129,24 @@ def test_legacy_does_not_mark_ignored_unit_or_period_header_as_verified(header, 
     assert pd.isna(line.verified_current_tl) and pd.isna(line.verified_previous_tl)
     with pytest.warns(UserWarning, match="ytd_operating_profit"):
         assert items.from_legacy(d).ytd_operating_profit.isna().all()
+
+
+@pytest.mark.parametrize("title,label,item", [(I, P, "ytd_operating_profit"), (CF, C, "ytd_cfo")])
+@pytest.mark.parametrize("cur,prev,cur_ok,prev_ok", [
+    ("01.07.2023 - 31.12.2023", "01.07.2022 - 31.12.2022", False, False),
+    ("01.01.2023 - 31.12.2023", "01.07.2022 - 31.12.2022", True, False),
+    ("01.01.2023 - 30.09.2023", "01.01.2022 - 31.12.2022", False, True),
+    ("01.01.2023 - 31.12.2023", "01.01.2022 - 31.12.2022", True, True),
+])
+def test_explicit_flow_period_must_agree_with_ytd_not_only_filename(title, label, item, cur, prev, cur_ok, prev_ok):
+    hdr = ("", "Kalem", "Dipnot", "Cari Dönem " + cur, "Önceki Dönem " + prev)
+    d = html.parse_bytes(document(table(unit("Bin TL"), title, hdr, ("", label, "", "(150)", "120"))), "FICT_612_2023_4.xls")
+    line = d.iloc[0]
+    for end, ok, expected in [("current", cur_ok, -150_000), ("previous", prev_ok, 120_000)]:
+        assert line[f"{end}_tl_status"] == ("ok" if ok else "unverified_period")
+        assert line[f"verified_{end}_tl"] == expected if ok else pd.isna(line[f"verified_{end}_tl"])
+    if cur_ok:
+        assert items.from_html(d).iloc[0][item] == -150_000
+    else:
+        with pytest.warns(UserWarning, match=item):
+            assert pd.isna(items.from_html(d).iloc[0][item])

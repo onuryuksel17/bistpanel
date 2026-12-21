@@ -37,6 +37,20 @@ _TL = re.compile(r"(?:(1|BIN|1\.000|1000|MILYON|1\.000\.000|1000000) )?(?:TL|TRY
 _DATE = r"(\d{2}\.\d{2}\.\d{4})"
 _CURRENT_RANGE = re.compile(rf"CARI DONEM {_DATE}\s*[-–—]\s*{_DATE}")
 _CURRENT_LABEL = re.compile(rf"CARI DONEM(?: {_DATE}(?:\s*[-–—]\s*{_DATE})?)?")
+_FLOW_PERIOD = re.compile(rf"(CARI|ONCEKI) DONEM(?: {_DATE}(?:\s*[-–—]\s*{_DATE})?)?")
+
+
+def _stated_ytd(label, role, year, quarter):
+    """An explicit interval in a YTD flow column must not contradict its calendar period."""
+    match = _FLOW_PERIOD.fullmatch(label)
+    if not match or match[1] != role or not 1 <= quarter <= 4 or not 1 <= year <= 9999:
+        return False
+    if not match[2]:
+        return True  # the ordinary undated current/previous template
+    end = f"{monthrange(year, 3 * quarter)[1]:02d}.{3 * quarter:02d}.{year:04d}"
+    if match[3] is None:
+        return match[2] == end
+    return match[2] == f"01.01.{year:04d}" and match[3] == end
 
 
 def _unit_multiplier(value: str) -> float:
@@ -125,6 +139,8 @@ class _Section:
     fallback_proven: bool = False
     unit_veto: bool = False
     periods_proven: bool = True
+    current_ytd: bool = True
+    previous_ytd: bool = True
     declarations: list = field(default_factory=list)
     windows: list = field(default_factory=list)
     rows: list = field(default_factory=list)
@@ -144,14 +160,15 @@ class _Section:
             proven = np.isfinite(unit) and (bool(self.declarations) or self.fallback_proven) and not self.unit_veto
             cur = _tl_observation(values[0], amounts[0], proven)
             prev = _tl_observation(values[1], amounts[1], proven)
-            if not self.periods_proven:
-                # A source period label contradicts the supported current/previous order.
-                cur = (np.nan, "unverified_period") if not np.isnan(values[0]) else cur
-                prev = (np.nan, "unverified_period") if not np.isnan(values[1]) else prev
+            # Never certify a contradictory explicit current/previous role or YTD interval.
+            if not (self.periods_proven and self.current_ytd) and not np.isnan(values[0]):
+                cur = (np.nan, "unverified_period")
+            if not (self.periods_proven and self.previous_ytd) and not np.isnan(values[1]):
+                prev = (np.nan, "unverified_period")
             yield self.name, i, label, note, *amounts, unit, *dates, *cur, *prev
 
 
-def _table_rows(table, records, *, single_table):
+def _table_rows(table, records, *, single_table, year, quarter):
     pending, pending_veto = _preamble(table)
     strict_default = single_table and not pending_veto
     can_default = not pending
@@ -200,6 +217,9 @@ def _table_rows(table, records, *, single_table):
             periods = [ascii_upper(x) for x in c[3:5]]
             if not (flat and re.match(r"CARI DONEM(?: |$)", periods[0]) and re.match(r"ONCEKI DONEM(?: |$)", periods[1])):
                 section.periods_proven = False
+            if section.name in {"income", "cashflow"}:
+                section.current_ytd &= _stated_ytd(periods[0], "CARI", year, quarter)
+                section.previous_ytd &= _stated_ytd(periods[1], "ONCEKI", year - 1, quarter)
             section.windows.append(_quarter_window(c, flat) if not section.rows else None)
             continue
         if not c[1]:
@@ -255,12 +275,13 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
                 if value:
                     statement_types.setdefault(ascii_upper(value), value)
     single_table = len(doc.xpath("descendant-or-self::table")) == 1
-    rows = [r for table, records in tables.items() for r in _table_rows(table, records, single_table=single_table)]
+    year, quarter = int(m.group(3)), int(m.group(4))
+    rows = [r for table, records in tables.items() for r in _table_rows(table, records, single_table=single_table, year=year, quarter=quarter)]
     d = pd.DataFrame(rows, columns=COLUMNS[:8] + ["unit", "current_3m_start", "current_3m_end", *_EVIDENCE]).sort_values("row", ignore_index=True)
     d["codes"] = m.group(1)
     d["notification_id"] = int(m.group(2))
-    d["year"] = int(m.group(3))
-    d["quarter"] = int(m.group(4))
+    d["year"] = year
+    d["quarter"] = quarter
     d["statement_type"] = next(iter(statement_types.values()), None)
     if len(statement_types) > 1:
         # The one-row-per-filing items API cannot represent these scopes as one statement.
