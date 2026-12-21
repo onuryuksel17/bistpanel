@@ -361,4 +361,3 @@ def test_d1_13_invalid_second_session_still_tries_first_session(tmp_path):
     assert get(tmp_path, retry_fetch)["downloaded"] == 1
     assert retry_calls == ["2"]
     assert daily(tmp_path).loc["SYNTH.E", "close"] == 13
-
