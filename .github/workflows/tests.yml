@@ -2,24 +2,43 @@ name: tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, release/0.4.1-prep]
   pull_request:
 
 permissions:
   contents: read
 
+env:
+  PYTHONUTF8: "1"
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python-version: ["3.10", "3.12", "3.13"]
+        include:
+          - os: windows-latest
+            python-version: "3.10"
+            pandas: "2.2.3"
+          - os: windows-latest
+            python-version: "3.13"
+            pandas: "3.1.2"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install -e ".[dev]"
-      - run: ruff check src tests
-      - run: pytest -q
+      - if: runner.os != 'Windows'
+        run: python -m pip install -e ".[dev]"
+      - if: runner.os == 'Windows'
+        run: python -m pip install -e ".[dev]" "pandas==${{ matrix.pandas }}"
+      - name: Record interpreter and pandas
+        run: python -c "import sys, pandas; print(sys.version, pandas.__version__)"
+      - run: ruff check src tests .github/ci/kap_smoke.py
+      # Windows reports the pre-existing POSIX-only file-mode check as skipped.
+      - run: python -m pytest -q -ra
