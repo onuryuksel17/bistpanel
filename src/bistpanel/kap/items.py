@@ -14,6 +14,7 @@ import re
 import unicodedata
 import warnings
 from calendar import monthrange
+from datetime import date
 from numbers import Integral, Real
 
 import numpy as np
@@ -28,22 +29,64 @@ def _header_key(value):
 
 
 _DATE = r"(\d{2}\.\d{2}\.\d{4})"
-_FLOW_PERIOD = re.compile(rf"(CARI|ONCEKI) DONEM(?: {_DATE}(?:\s*[-–—]\s*{_DATE})?)?")
+_FLOW_LABEL = re.compile(r"(CARI|ONCEKI) DONEM(?: (.*))?")
+_FLOW_MONTHS = {
+    "OCAK": 1, "SUBAT": 2, "MART": 3, "NISAN": 4, "MAYIS": 5, "HAZIRAN": 6,
+    "TEMMUZ": 7, "AGUSTOS": 8, "EYLUL": 9, "EKIM": 10, "KASIM": 11, "ARALIK": 12,
+}
+_FLOW_MONTH_NAME = "|".join(_FLOW_MONTHS)
+_NUMERIC_FLOW_DATE = r"(?:\d{8}|\d{1,2}\s*[./]\s*\d{1,2}(?:\s*[./]\s*\d{4})?)"
+_TEXT_FLOW_DATE = rf"\d{{1,2}}\s+(?:{_FLOW_MONTH_NAME})\s+\d{{4}}"
+_FLOW_DATE_TOKEN = rf"(?:{_NUMERIC_FLOW_DATE}|{_TEXT_FLOW_DATE})"
+_FLOW_RANGE = re.compile(rf"(?P<start>{_FLOW_DATE_TOKEN})\s*[-–—/]\s*(?P<end>{_FLOW_DATE_TOKEN})")
+
+
+def _flow_date(value, default_year=None):
+    """Parse one complete date token; only a range start may inherit its end's year."""
+    text = _header_key(value)
+    match = re.fullmatch(r"(\d{2})(\d{2})(\d{4})", text)
+    if match:
+        day, month, year = (int(part) for part in match.groups())
+    else:
+        match = re.fullmatch(r"(\d{1,2})\s*[./]\s*(\d{1,2})(?:\s*[./]\s*(\d{4}))?", text)
+        if match:
+            day, month = int(match[1]), int(match[2])
+            if match[3] is None and default_year is None:
+                return None
+            year = int(match[3] or default_year)
+        else:
+            match = re.fullmatch(rf"(\d{{1,2}})\s+({_FLOW_MONTH_NAME})\s+(\d{{4}})", text)
+            if not match:
+                return None
+            day, month, year = int(match[1]), _FLOW_MONTHS[match[2]], int(match[3])
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
 
 
 def _flow_window(label, role, year, quarter):
-    """Return (not contradictory, explicit interval) for one calendar YTD column."""
-    m = _FLOW_PERIOD.fullmatch(label)
-    if not m or m[1] != role or not year or not quarter or not 1 <= quarter <= 4 or not 1 <= year <= 9999:
+    """Return (not contradictory, explicit interval) for one calendar YTD column.
+
+    Numeric separators, compact dates and Turkish month names are presentation variants,
+    not permission to ignore a contradictory start/end or an incomplete two-digit year.
+    """
+    match = _FLOW_LABEL.fullmatch(_header_key(label))
+    if not match or match[1] != role or not year or not quarter or not 1 <= quarter <= 4 or not 1 <= year <= 9999:
         return False, None
-    if not m[2]:
+    if not match[2]:
         return True, None  # ordinal template header: no evidence of a twelve-month span
-    day = monthrange(year, 3 * quarter)[1]
-    end = f"{day:02d}.{3 * quarter:02d}.{year:04d}"
-    if m[3] is None:
-        return m[2] == end, None
-    ok = m[2] == f"01.01.{year:04d}" and m[3] == end
-    return ok, f"{year:04d}-01-01/{year:04d}-{3 * quarter:02d}-{day:02d}" if ok else None
+    year, quarter = int(year), int(quarter)
+    expected_end = date(year, 3 * quarter, monthrange(year, 3 * quarter)[1])
+    # Some workbooks retain the date separator after a yearless start: 01.01.-30.06.2009.
+    period = re.sub(r"(?<=\d)[./](?=\s*[-–—])", "", match[2])
+    interval = _FLOW_RANGE.fullmatch(period)
+    if interval:
+        end = _flow_date(interval["end"])
+        start = _flow_date(interval["start"], end.year) if end else None
+        ok = start == date(year, 1, 1) and end == expected_end
+        return ok, f"{start.isoformat()}/{end.isoformat()}" if ok else None
+    return _flow_date(period) == expected_end, None
 
 
 # Additional evidence for strict reported totals, not a second currency converter.
@@ -323,8 +366,9 @@ def _extract_short(bil: pd.DataFrame, gel: pd.DataFrame, nak: pd.DataFrame, col:
         o["c_bk"] = _first(gel, r"^Ticari Faaliyetlerden Brüt Kar|^TİCARİ FAALİYETLERDEN BRÜT KAR", col)
     o["c_pt"] = _first(gel, r"^SÜRDÜRÜLEN FAALİYETLER VERGİ ÖNCESİ", col)
     o["c_nkt"] = _first(gel, r"^DÖNEM KARI", col)
-    pdag = _rowpos(gel, r"^Dönem Kar(ı|ının).*Dağılımı")
-    o["c_nk"] = _first(gel, r"^Ana Ortaklık Payları$", col, after=pdag)
+    pdag = _rowpos(pnl, r"^Dönem Kar(ı|ının).*Dağılımı")
+    # OCI's "Toplam Kapsamlı Gelirin Dağılımı" is a different measure, never a fallback for P&L parent income.
+    o["c_nk"] = _first(pnl, r"^Ana Ortaklık Payları$", col, after=pdag)
     o["c_fi"] = _first(gel, r"^(Esas Faaliyet Dışı Finansal Gelirler|Finansman Gelirleri|Finansal Gelirler|Finansman Geliri)( \(\+\))?$", col)
     o["c_fe"] = _first(gel, r"^(Esas Faaliyet Dışı Finansal Giderler|Finansman Giderleri|Finansal Giderler)( \(-\))?$", col)
     # cash flow (YTD)
