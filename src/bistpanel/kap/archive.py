@@ -69,8 +69,26 @@ def parse_folder(
     Returns ``(long_table, errors)``. Use ``workers > 1`` for multiprocessing (call from a
     ``if __name__ == "__main__":`` block on Windows). In ``strict`` mode an
     unreadable ZIP or an empty input selection is an error, not a successful empty batch.
+    Repeated HTML disclosure IDs or repeated archive-local legacy source identities are rejected.
     """
-    tasks = [t for t in scan(folder, strict=strict) if t[2] == kind][:limit]
+    tasks = [t for t in scan(folder, strict=strict) if t[2] == kind]
+    if strict:
+        # ZIP names can repeat, and overlapping exports can repeat the same disclosure.
+        # Check the identity before limiting: a duplicate name makes zip.read(name)
+        # ambiguous even if the caller selects only its first occurrence.
+        seen = set()
+        for src, member, _ in tasks:
+            base = os.path.basename(member)
+            if kind == "html":
+                identity = int(html.FILE_NAME.fullmatch(base).group(2))
+            else:
+                # Historical issues reuse MT_<code>.xls in different period ZIPs.
+                # It identifies an item source only together with its archive.
+                identity = (src, base)
+            if identity in seen:
+                raise ValueError(f"repeated {kind} filing identity in KAP inputs: {identity}")
+            seen.add(identity)
+    tasks = tasks[:limit]
     if strict and not tasks:
         raise ValueError(f"no {kind} statement inputs in {folder}")
     out, bad = [], []
