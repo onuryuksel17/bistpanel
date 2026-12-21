@@ -1,5 +1,7 @@
 # bistpanel
 
+> **⚠️ 0.4.0 kullanıcı uyarısı (21 Aralık 2026):** Bazı KAP HTML/legacy girdilerinde birim ve para birimi yanlış aktarılabilir; `quarterly_panel` farklı bildirimlerin hücrelerini karıştırabilir ve karşılaştırma kanıtı olmayan Q/TTM hesapları üretebilir. Sentetik bir örnekte 2.000 TL yerine 2.000.000 TL elde edildi; gerçek dosyalardaki yaygınlık bilinmiyor. Bu yollardan türetilmiş mevcut çıktıları finansal analiz için kullanmadan önce özgün kaynağı, para birimini, ölçeği, kapsamı, dönemi ve ölçüm bazını bağımsız doğrulayın. Önceden oluşturulmuş Parquet çıktısını yeniden açmak kaybolan kanıtı geri getirmez. **`0.3.0` doğrulanmış güvenli bir geri dönüş değildir** (HTML ve legacy ayrıştırıcıları `0.4.0` ile aynıdır). Dar bir bakım sürümü hazırlanıyor; henüz yayımlanmadı.
+
 🤝 **Yeni katkıcılara açık:** [başlangıç görevleri (good first issue)](https://github.com/onuryuksel17/bistpanel/labels/good%20first%20issue)
 
 **Kamuya açık kaynaklardan tarihsel Borsa İstanbul pay paneli oluşturmaya yarayan araçlar.**
