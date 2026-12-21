@@ -99,6 +99,10 @@ def filings_as_of(
     if data.empty:
         return data
     visible = data.loc[data.published_at <= cutoff_time].copy()
+    _check_periods(visible)
+    if any(ts.tz_localize(None).normalize() < quarter_end(y, q)
+           for ts, y, q in zip(visible.published_at, visible.year, visible.quarter)):
+        raise ValueError("publication precedes the end of the reported period")
     if visible.notification_id.map(_source_number).duplicated().any():
         raise ValueError("ambiguous repeat of a visible notification ID")
     normalized = visible[keys].copy()
@@ -168,16 +172,27 @@ def _conflicting_perimeters(group):
     return not group.comparison_scope.map(_reference).all() or group.comparison_scope.nunique() != 1
 
 
-def _actual_release(row):
+def _source_clock(value):
+    """Return (known instant, minute-only lower bound); never invent missing seconds."""
+    if isinstance(value, str):
+        value = value.strip()
+        legacy = re.fullmatch(r"(\d{2})\.(\d{2})\.(\d{4})\s+(.+)", value)
+        if legacy:
+            day, month, year, clock = legacy.groups()
+            value = f"{year}-{month}-{day}T{clock}"
+        minute = re.fullmatch(r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d)(Z|[+-]\d\d:\d\d)?", value)
+        if minute:
+            return None, _istanbul_time(minute[1] + ":00" + (minute[2] or ""))
+        if re.match(r"^\d{4}-\d\d-\d\d[T ]", value):
+            # A recognizable but malformed dated clock is not permission to guess a statutory day.
+            return _istanbul_time(value), None
+    elif isinstance(value, datetime) and pd.notna(value) and _calendar_day(value) is None:
+        return _istanbul_time(value), None
+    return None, None
+
+
+def _actual_release(row, legacy):
     """A declared timestamp, never a statutory date or a filename/ID ordering."""
-    value = row.get("published")
-    legacy = None
-    if isinstance(value, str) and re.fullmatch(r"\d{2}\.\d{2}\.\d{4} \d\d:\d\d:\d\d", value.strip()):
-        legacy = _istanbul_time(datetime.strptime(value.strip(), "%d.%m.%Y %H:%M:%S"))
-    elif (isinstance(value, datetime) and pd.notna(value) and _calendar_day(value) is None) or (
-        isinstance(value, str) and re.match(r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d", value.strip())
-    ):
-        legacy = _istanbul_time(value)
     explicit = row.get("published_at")
     if pd.notna(explicit):
         release = _istanbul_time(explicit)
@@ -198,8 +213,9 @@ def _calendar_day(value):
                 return pd.Timestamp(datetime.strptime(value, fmt))
     if isinstance(value, date) and not pd.isna(value):
         ts = pd.Timestamp(value)
-        if ts.tzinfo is None and ts == ts.normalize():
-            return ts
+        wall = ts.tz_localize(None)
+        if wall == wall.normalize():
+            return wall
     return None
 
 
@@ -225,13 +241,18 @@ def _publication(row, mapping):
     estimated = isinstance(mark, str) and mark == "estimate"
     raw = row.get("published")
     day = _calendar_day(raw)
-    exact = None if estimated else _actual_release(row)
+    clock, minute_floor = (None, None) if estimated else _source_clock(raw)
+    if minute_floor is not None:
+        day = minute_floor.tz_localize(None).normalize()
+    exact = None if estimated else _actual_release(row, clock)
     nid = row.get("notification_id")
     if mapping and pd.notna(nid) and (key := _source_number(nid)) in mapping:
         mapped = _istanbul_time(mapping[key])
         # A real source timestamp on the filing is an independent lower bound.
         exact = mapped if exact is None else max(mapped, exact)
     if exact is not None:
+        if minute_floor is not None and exact < minute_floor:
+            raise ValueError("actual publication timestamp contradicts the reported publication minute")
         observed_day = exact.tz_localize(None).normalize()
         if not estimated and day is not None and observed_day < day:
             raise ValueError("actual publication timestamp contradicts the reported publication day")
