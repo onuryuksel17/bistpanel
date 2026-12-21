@@ -118,3 +118,43 @@ def test_user_marked_comparative_estimate_cannot_be_placed_in_the_original_prior
                                 published="31.05.2008")])
     with pytest.raises(ValueError, match="timestamp"):
         panel.filings_as_of(data, {}, "2008-06-10T12:00:00", allow_estimated_publication=True)
+
+
+@pytest.mark.parametrize("helper", [panel.filings_as_of, panel.quarterly_panel_as_of])
+def test_timezone_on_a_calendar_day_never_creates_an_actual_midnight(helper):
+    typed_day = pd.Timestamp("2024-06-25").tz_localize("Europe/Istanbul")
+    df = pd.DataFrame([record(published=typed_day)])
+    with pytest.raises(ValueError, match="timestamp"):
+        helper(df, {}, "2024-06-25T10:00:00")
+    assert helper(df, {}, "2024-06-25T23:59:59", allow_estimated_publication=True).empty
+    # An explicitly clocked string or a verified timestamp column really can evidence midnight.
+    for genuine in (df.assign(published="2024-06-25T00:00:00+03:00"), df.assign(published_at=typed_day)):
+        assert helper(genuine, {}, "2024-06-24T21:00:00Z").publication_date_source.item() == "actual"
+
+
+@pytest.mark.parametrize("helper", [panel.filings_as_of, panel.quarterly_panel_as_of])
+def test_minute_precision_is_a_lower_bound_not_a_statutory_or_an_invented_second(helper):
+    df = pd.DataFrame([record(published="25.06.2024 17:48")])
+    with pytest.raises(ValueError, match="contradict"):
+        helper(df, {41: "2024-06-25T09:00:00"}, "2024-06-25T10:00:00")
+    with pytest.raises(ValueError, match="timestamp"):
+        helper(df, {}, "2024-06-25T18:00:00")
+    assert helper(df, {}, "2024-06-02T12:00:00", allow_estimated_publication=True).empty
+    assert helper(df, {}, "2024-06-26T00:00:00", allow_estimated_publication=True).publication_date_source.item() == "estimate"
+    assert helper(df, {41: "2024-06-25T17:48:46"}, "2024-06-25T17:48:46").publication_date_source.item() == "actual"
+
+
+@pytest.mark.parametrize("helper", [panel.filings_as_of, panel.quarterly_panel_as_of])
+def test_turkish_legacy_fractional_release_survives_earlier_mapping_and_utc(helper):
+    df = pd.DataFrame([record(published="25.06.2024 17:48:13.125")])
+    times = {41: "2024-06-25T09:00:00"}
+    assert helper(df, times, "2024-06-25T14:48:13.124999Z").empty
+    t = pd.Timestamp("2024-06-25T14:48:13.125Z")
+    assert helper(df, times, t).published_at.item() == t
+    assert helper(df, {}, "2024-05-31T12:00:00", allow_estimated_publication=True).empty
+
+
+@pytest.mark.parametrize("helper", [panel.filings_as_of, panel.quarterly_panel_as_of])
+def test_no_helper_can_publish_a_whole_quarter_before_it_has_ended(helper):
+    with pytest.raises(ValueError, match="precedes"):
+        helper(pd.DataFrame([record()]), {41: "2024-02-15T12:00:00"}, "2024-02-15T12:00:00")
