@@ -76,6 +76,9 @@ def _period_layout(role):
         if any(record[2] not in allowed for record in own):
             raise ValueError("ambiguous legacy period header: incompatible period/currency columns")
     if "ONCEKI" in primary and "CARI" not in primary:
+        # Some vertical templates use a standalone label in column zero; it is not a value-column declaration.
+        if all(record[0] == 0 for record in declarations):
+            return None
         raise ValueError("unsupported legacy period header without current column")
     if len(set(styles.values())) > 1:
         raise ValueError("ambiguous legacy period header: mixed current and previous layouts")
