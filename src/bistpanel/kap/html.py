@@ -133,6 +133,7 @@ class _Section:
     name: str | None = None
     fallback: float = np.nan
     fallback_proven: bool = False
+    scope_proven: bool = True
     periods_proven: bool = True
     current_ytd: bool = True
     previous_ytd: bool = True
@@ -149,7 +150,7 @@ class _Section:
         window = _unique(self.windows, None)
         for i, label, note, values, flat, width in self.rows:
             # No local title, folded amount columns or a conflicting declaration: keep the line, not an invented TL value.
-            unit = scale if self.name is not None and flat and self.periods_proven else np.nan
+            unit = scale if self.name is not None and flat and self.periods_proven and self.scope_proven else np.nan
             amounts = [v * unit for v in values]
             if not self.current_ytd:
                 amounts[0] = np.nan
@@ -168,6 +169,11 @@ class _Section:
                 cur = (np.nan, "unverified_period")
             if not (self.periods_proven and self.previous_ytd) and not np.isnan(values[1]):
                 prev = (np.nan, "unverified_period")
+            if not self.scope_proven and np.isfinite(scale):
+                if not np.isnan(values[0]):
+                    cur = (np.nan, "unverified_scope")
+                if not np.isnan(values[1]):
+                    prev = (np.nan, "unverified_scope")
             interval = self.current_flow_interval if self.current_ytd and np.isfinite(amounts[0]) else None
             yield self.name, i, label, note, *amounts, unit, *dates, interval, *cur, *prev
 
@@ -248,6 +254,155 @@ def _table_rows(table, records, *, single_table, year, quarter):
     yield from section.amounts()
 
 
+# A bulk table has one statement title after its period columns. The title and
+# line labels live in a presentation panel, not in separate statement rows.
+_BULK_TITLES = {
+    "FINANSAL DURUM TABLOSU (BILANCO)": "balance",
+    "BILANCO (FINANSAL DURUM TABLOSU)": "balance",
+    "BILANCO": "balance",
+    "KAR VEYA ZARAR TABLOSU": "income",
+    "GELIR TABLOSU": "income",
+    "KAR VEYA ZARAR VE DIGER KAPSAMLI GELIR TABLOSU": "combined",
+    "NAKIT AKIS TABLOSU": "cashflow",
+    "NAKIT AKIS TABLOSU (DOGRUDAN YONTEM)": "cashflow",
+    "NAKIT AKIS TABLOSU (DOLAYLI YONTEM)": "cashflow",
+    "NAKIT AKIM TABLOSU": "cashflow",
+}
+
+
+def _has_class(element, name):
+    return name in element.get("class", "").split()
+
+
+def _panel_label(cell):
+    if not _has_class(cell, "taxonomy-field-title") or len(cell) != 1:
+        return ""
+    panel = cell[0]
+    if panel.tag != "table" or not _has_class(panel, "taxonomy-title-panel"):
+        return ""
+    inner = panel.findall("tbody/tr")
+    if len(inner) != 1 or len(inner[0]) not in (4, 5) or inner[0][0].tag != "td":
+        return ""
+    return _cells([inner[0][0]])[0]
+
+
+def _bulk_title(cells):
+    if len(cells) != 2 or not _has_class(cells[0], "taxonomy-nondimensional-context-cell"):
+        return None
+    key = _header_key(_panel_label(cells[1])).removesuffix(" (TFRS 9'A GORE KARSILIK AYRILMIS)")
+    return _BULK_TITLES.get(key)
+
+
+def _bulk_metadata(table):
+    """Bind the unit and scope only to their immediately adjacent statement."""
+    prev = table.getprevious()
+    if prev is None or prev.tag != "table" or (prev.tail or "").strip() or not _has_class(prev, "financial-header-table"):
+        return np.nan, False
+    rows = prev.findall("tbody/tr")
+    if (len(rows) != 2 or len(prev) != 1 or len(prev[0]) != 2 or prev.find(".//table") is not None
+            or any(len(row) != 2 for row in rows)
+            or any(c.tag != "td" or c.get("colspan", "1") != "1" or c.get("rowspan", "1") != "1" for row in rows for c in row)):
+        return np.nan, False
+    unit, scope = (_cells(row) for row in rows)
+    proven = _header_key(scope[0]) == "FINANSAL TABLO NITELIGI" and _header_key(scope[1]) in {"KONSOLIDE", "KONSOLIDE OLMAYAN"}
+    return _unit_multiplier(unit[1]) if _header_key(unit[0]) == "SUNUM PARA BIRIMI" else np.nan, proven
+
+
+def _bulk_header(record, span):
+    _, text, cells = record
+    return (not text[0] and cells[0].get("colspan") == "3" and all(c.get("rowspan", "1") == "1" for c in cells)
+            and all(c.get("colspan", "1") == span and _has_class(c, "context-header") for c in cells[1:]))
+
+
+def _bulk_periods(section, headers, year, quarter):
+    """Validate every role, date and span before selecting any physical column."""
+    if not 1 <= quarter <= 4 or year < 2 or len(headers) not in (1, 2):
+        return False
+    matrix = len(headers) == 2
+    if not _bulk_header(headers[0], "3" if matrix else "1"):
+        return False
+    periods = [_header_key(v).replace("–", "-").replace("—", "-") for v in headers[0][1][1:]]
+    month = 3 * quarter
+    day = monthrange(year, month)[1]
+    end = f"{day:02d}.{month:02d}.{year:04d}"
+    if section.name == "balance":
+        expected = [f"CARI DONEM {end}", f"ONCEKI DONEM 31.12.{year-1:04d}", f"BIR ONCEKI DONEM 31.12.{year-2:04d}"]
+        if len(periods) not in (2, 3) or periods != expected[:len(periods)]:
+            return False
+        if matrix:
+            sub = headers[1]
+            return _bulk_header(sub, "1") and [_header_key(v) for v in sub[1][1:]] == ["TP", "YP", "TOPLAM"] * len(periods)
+        return True
+    if matrix or len(periods) not in (2, 4):
+        return False
+    intervals = [_flow_window(s, role, y, quarter)[1] for s, role, y in zip(periods[:2], ("CARI", "ONCEKI"), (year, year - 1))]
+    if not all(intervals):
+        return False
+    section.current_flow_interval = intervals[0]
+    if len(periods) == 4:
+        if section.name != "income" or periods[2:] != [
+            f"{role} DONEM 3 AYLIK 01.{month-2:02d}.{y:04d} - {day:02d}.{month:02d}.{y:04d}"
+            for role, y in (("CARI", year), ("ONCEKI", year - 1))
+        ]:
+            return False
+        section.windows.append((7, f"{year:04d}-{month-2:02d}-01", f"{year:04d}-{month:02d}-{day:02d}"))
+    return True
+
+
+def _bulk_rows(table, records, title, name, year, quarter):
+    scale, scope = _bulk_metadata(table)
+    section = _Section(name=name, declarations=[scale], scope_proven=scope)
+    headers = records[:title]
+    section.periods_proven = _bulk_periods(section, headers, year, quarter)
+    step = 3 if len(headers) == 2 and name == "balance" else 1
+    width = 3 + (len(headers[0][1]) - 1) * step if headers else 0
+    spanning = 0
+    for i, text, cells in records[title:]:
+        flat = not spanning and all(c.get("colspan", "1") == "1" and c.get("rowspan", "1") == "1" for c in cells)
+        spanning = max(0, spanning - 1, _remaining_span(cells, len(records)))
+        if _metadata(text, "SUNUM PARA BIRIMI") is not None:
+            section.declarations.append(np.nan)
+        if _metadata(text, "FINANSAL TABLO NITELIGI") is not None:
+            section.scope_proven = False
+        if any(_has_class(c, "context-header") for c in cells) or (i != records[title][0] and _bulk_title(cells)):
+            section.periods_proven = False
+        if len(cells) < 4 or text[0] or not _has_class(cells[0], "taxonomy-nondimensional-context-cell"):
+            continue
+        label = _panel_label(cells[1])
+        if not label:
+            continue
+        aligned = (flat and len(cells) == width and _has_class(cells[2], "taxonomy-footnote-cell")
+                   and all(_has_class(c, "taxonomy-context-value") for c in cells[3:]))
+        # TP and YP are components. Read only the explicit Toplam from each
+        # group. A third balance period is never a three-month flow.
+        values = [tr_number(x) for x in text[2+step::step][:2 if name == "balance" else 4]]
+        if all(np.isnan(x) for x in values):
+            continue
+        section.rows.append((i, label, text[2], values + [np.nan] * (4 - len(values)), aligned, len(cells)))
+    yield from section.amounts()
+
+
+def _bulk_statements(tables, year, quarter):
+    statements = []
+    for table, records in tables.items():
+        if not _has_class(table, "financial-table"):
+            continue
+        for pos, (_, _, cells) in enumerate(records):
+            if _has_class(cells[0].getparent(), "abstract-row"):
+                name = _bulk_title(cells)
+                if name:
+                    statements.append((table, records, pos, name))
+                break
+    # Some sectors include a second, combined OCI statement after their P&L.
+    standalone = any(name == "income" for *_, name in statements)
+    for table, records, pos, name in statements:
+        if name == "combined":
+            if standalone:
+                continue
+            name = "income"
+        yield from _bulk_rows(table, records, pos, name, year, quarter)
+
+
 def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
     """Parse one bulk-named HTML filing. Never share a last-seen multiplier across the document.
 
@@ -256,7 +411,9 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
     section, not the previous one's amounts. A headingless continuation, unknown
     currency/scale, or ambiguous section remains unverified. An isolated one-row
     unit preamble may also govern the *first* title of its adjacent sibling only.
-    The optional YTD interval and ISO quarter dates require an unmerged, local column header;
+    Nested financial tables instead require an adjacent two-row unit/scope header
+    and dated period columns. Only explicit TP/YP totals enter the balance sheet.
+    The optional YTD interval and ISO quarter dates require an unmerged, local flow header;
     downstream users must still check its dates against the requested fiscal period.
     """
     import lxml.html
@@ -269,10 +426,15 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
     except UnicodeDecodeError:
         src = b  # let lxml use the declared charset (e.g. windows-1254)
     doc = lxml.html.fromstring(src)
+    outer = doc.xpath("//table[not(ancestor::table)]")
+    bulk = any(_has_class(t, "financial-table") for t in outer)
+    outer = set(outer)
     tables = defaultdict(list)
     statement_types = {}
     for i, tr in enumerate(doc.xpath("//tr")):
         table = next(tr.iterancestors("table"), None)
+        if bulk and table not in outer:
+            continue  # presentation panels cannot supply amounts, headers or scope
         td = tr.xpath("./td|./th")
         if table is None or not td:
             continue
@@ -285,7 +447,10 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
                     statement_types.setdefault(_header_key(value), value)
     single_table = len(doc.xpath("descendant-or-self::table")) == 1
     year, quarter = int(m.group(3)), int(m.group(4))
-    rows = [r for table, records in tables.items() for r in _table_rows(table, records, single_table=single_table, year=year, quarter=quarter)]
+    if bulk:
+        rows = list(_bulk_statements(tables, year, quarter))
+    else:
+        rows = [r for table, records in tables.items() for r in _table_rows(table, records, single_table=single_table, year=year, quarter=quarter)]
     local = ["unit", "current_3m_start", "current_3m_end", "current_flow_interval", *_EVIDENCE]
     d = pd.DataFrame(rows, columns=COLUMNS[:8] + local).sort_values("row", ignore_index=True)
     d["codes"] = m.group(1)
