@@ -11,7 +11,7 @@ trailing-twelve-month (TTM) flows, plus a point-in-time publication date.
   reporters, missing files) the YTD identity is permitted on the same evidence:
   ``TTM_t = YTD_t + FY_(y-1) - YTD_(t-4)``, and ``TTM = FY`` in Q4.
 * **Publication date.** The real timestamp when the filing carries one (legacy template),
-  otherwise a conservative statutory lag after period end: Q1 and Q3 +60 days, Q2 +70, Q4 +75.
+  otherwise a labeled statutory estimate after period end: Q1 and Q3 +60 days, Q2 +70, Q4 +75.
   Estimated dates cannot establish what was public at a given instant.
   Use ``filings_as_of`` before building the panel when actual release times are available.
 """
@@ -49,20 +49,26 @@ def _istanbul_time(value: object) -> pd.Timestamp:
 
 
 def filings_as_of(
-    filings: pd.DataFrame, published_at: Mapping[int, str | pd.Timestamp], cutoff: str | pd.Timestamp,
+    filings: pd.DataFrame, published_at: Mapping[int, str | pd.Timestamp] | None = None, cutoff: str | pd.Timestamp | None = None,
+    *, allow_estimated_publication: bool = False,
 ) -> pd.DataFrame:
     """Select the latest complete filing row per company, period and statement type.
 
     Supply the output of kap.items.from_html or reported_revenue and a mapping
-    from each notification ID to its actual publication timestamp. Naive times
-    are Istanbul local time. The cutoff is inclusive. Missing times and ties
-    are errors. Provide all revisions, including the original filing.
+    from notification ID to actual publication time, or use precise times embedded
+    in the filing. Naive times are Istanbul local time. The cutoff is inclusive.
+    Missing actual times fail by default. Explicit allow_estimated_publication=True
+    opts into an approximation at midnight *after* the stated/estimated local day;
+    estimates cannot order competing revisions. Supply all revisions, including the original.
 
     A timestamp already present on a filing is an independent lower bound on availability.
     The result retains notification_id and adds published_at. When the input
     contains published, update it for the date-only quarterly_panel interface.
     Select one statement type per firm before passing rows to quarterly_panel.
     """
+    if type(allow_estimated_publication) is not bool:
+        raise ValueError("allow_estimated_publication must be True or False")
+    mapping = _publication_map(published_at)
     company = "code" if "code" in filings else "codes"
     keys = [company, "year", "quarter", "statement_type"]
     missing = set([*keys, "notification_id"]).difference(filings)
@@ -72,19 +78,24 @@ def filings_as_of(
     data = filings.copy().reset_index(drop=True)
     if data[[company, "year", "quarter", "notification_id"]].isna().any().any():
         raise ValueError("missing company, period or notification ID")
-    times = {}
-    for nid in data.notification_id.unique():
-        if nid not in published_at:
-            raise ValueError(f"missing publication timestamp for notification {nid}")
-        times[nid] = _istanbul_time(published_at[nid])
-    # Compare before overwriting either source. Missing timestamps are not estimates;
-    # when independent timestamps disagree, a revision is never visible before both.
-    effective = []
-    for _, record in data.iterrows():
-        source_time = _actual_release(record)
-        mapped = times[record.notification_id]
-        effective.append(mapped if source_time is None else max(source_time, mapped))
+    effective, sources, rendered = [], [], []
+    for _, row in data.iterrows():
+        release, day, _ = _publication(row, mapping)
+        if release is None:
+            if not allow_estimated_publication or pd.isna(day) or (isinstance(row.get("source"), str) and row.source == "kap_legacy_previous"):
+                raise ValueError(f"missing actual publication timestamp for notification {row.notification_id}; "
+                                 "supply its verified time or explicitly allow a supported estimate")
+            # Move one civil day before localizing, including around historical DST changes.
+            effective.append((day + pd.DateOffset(days=1)).tz_localize("Europe/Istanbul"))
+            sources.append("estimate")
+            rendered.append(day.strftime("%d.%m.%Y"))
+        else:
+            effective.append(release)
+            sources.append("actual")
+            rendered.append(release.strftime("%d.%m.%Y %H:%M:%S"))
     data["published_at"] = pd.DatetimeIndex(effective, tz="Europe/Istanbul")
+    data["publication_date_source"] = pd.Series(sources, index=data.index, dtype="object")
+    data["published"] = pd.Series(rendered, index=data.index, dtype="object")
     if data.empty:
         return data
     visible = data.loc[data.published_at <= cutoff_time].copy()
@@ -98,12 +109,12 @@ def filings_as_of(
         for _, group in repeated.groupby([k.loc[repeated.index] for k in groups], dropna=False, observed=True):
             if _conflicting_perimeters(group):
                 raise ValueError("ambiguous comparison_scope among visible filings")
+    if (visible.publication_date_source.eq("estimate") & normalized.duplicated(keep=False)).any():
+        raise ValueError("ambiguous revision order: actual publication timestamps required for competing filings")
     latest = visible.groupby(groups, dropna=False, observed=True).published_at.transform("max")
     result = visible.loc[visible.published_at == latest].copy()
     if normalized.loc[result.index].duplicated().any():
         raise ValueError("ambiguous filings at the latest publication timestamp")
-    if "published" in result:
-        result["published"] = result.published_at.dt.strftime("%d.%m.%Y %H:%M:%S")
     return result.reset_index(drop=True)
 
 
@@ -112,7 +123,7 @@ def quarter_end(year: int, quarter: int) -> pd.Timestamp:
 
 
 def publication_date(published: object, year: int, quarter: int) -> pd.Timestamp:
-    """Real publication date if ``published`` starts with ``DD.MM.YYYY``, else period end + statutory lag."""
+    """Descriptive calendar date, **not** an actual PIT timestamp; absent dates use the statutory lag."""
     if isinstance(published, str) and re.match(r"\d{2}\.\d{2}\.\d{4}", published.strip()):
         return pd.to_datetime(published.strip()[:10], format="%d.%m.%Y")
     return quarter_end(year, quarter) + pd.Timedelta(days=STATUTORY_LAG_DAYS[int(quarter)])
@@ -163,7 +174,9 @@ def _actual_release(row):
     legacy = None
     if isinstance(value, str) and re.fullmatch(r"\d{2}\.\d{2}\.\d{4} \d\d:\d\d:\d\d", value.strip()):
         legacy = _istanbul_time(datetime.strptime(value.strip(), "%d.%m.%Y %H:%M:%S"))
-    elif (isinstance(value, datetime) and pd.notna(value)) or (isinstance(value, str) and re.match(r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d", value.strip())):
+    elif (isinstance(value, datetime) and pd.notna(value) and _calendar_day(value) is None) or (
+        isinstance(value, str) and re.match(r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d", value.strip())
+    ):
         legacy = _istanbul_time(value)
     explicit = row.get("published_at")
     if pd.notna(explicit):
@@ -176,6 +189,63 @@ def _actual_release(row):
     return legacy
 
 
+def _calendar_day(value):
+    """A reported day (no evidenced time); old normalized pandas midnights are ambiguous."""
+    if isinstance(value, str):
+        value = value.strip()
+        for pattern, fmt in ((r"\d{2}\.\d{2}\.\d{4}", "%d.%m.%Y"), (r"\d{4}-\d{2}-\d{2}", "%Y-%m-%d")):
+            if re.fullmatch(pattern, value):
+                return pd.Timestamp(datetime.strptime(value, fmt))
+    if isinstance(value, date) and not pd.isna(value):
+        ts = pd.Timestamp(value)
+        if ts.tzinfo is None and ts == ts.normalize():
+            return ts
+    return None
+
+
+def _publication_map(values):
+    if values is None:
+        return {}
+    if not isinstance(values, Mapping):
+        raise ValueError("published_at must map notification IDs to actual publication timestamps")
+    out = {}
+    for nid, timestamp in values.items():
+        key = _source_number(nid)
+        if key in out:
+            raise ValueError("ambiguous duplicate notification ID in publication timestamp mapping")
+        out[key] = timestamp
+    return out
+
+
+def _publication(row, mapping):
+    """(actual instant or None, descriptive local day, provenance of that day)."""
+    mark = row.get("publication_date_source")
+    if pd.notna(mark) and mark not in ("actual", "estimate"):
+        raise ValueError("publication_date_source must be 'actual' or 'estimate'")
+    estimated = isinstance(mark, str) and mark == "estimate"
+    raw = row.get("published")
+    day = _calendar_day(raw)
+    exact = None if estimated else _actual_release(row)
+    nid = row.get("notification_id")
+    if mapping and pd.notna(nid) and (key := _source_number(nid)) in mapping:
+        mapped = _istanbul_time(mapping[key])
+        # A real source timestamp on the filing is an independent lower bound.
+        exact = mapped if exact is None else max(mapped, exact)
+    if exact is not None:
+        observed_day = exact.tz_localize(None).normalize()
+        if not estimated and day is not None and observed_day < day:
+            raise ValueError("actual publication timestamp contradicts the reported publication day")
+        return exact, observed_day, "actual"
+    if day is not None:
+        tag = "estimate" if estimated or (isinstance(raw, datetime) and not isinstance(mark, str)) else "actual"
+        return None, day, tag
+    # A retrospective comparative was only made available by its later supplying filing.
+    # Never date one from the year/quarter of the earlier comparative itself.
+    if isinstance(row.get("source"), str) and row.source == "kap_legacy_previous":
+        return None, pd.NaT, "estimate"
+    return None, publication_date(None, row.year, row.quarter), "estimate"
+
+
 def _check_periods(data):
     for field, low, high in (("year", 1, 9999), ("quarter", 1, 4)):
         raw = data[field]
@@ -186,15 +256,15 @@ def _check_periods(data):
         data[field] = numeric.astype(int)
 
 
-def _whole_filings(d):
+def _whole_filings(d, mapping):
     """Return one existing, complete physical row for each calendar period."""
     d = d.copy().reset_index(drop=True)
     _check_periods(d)
-    d["_release"] = pd.to_datetime([_actual_release(r) for _, r in d.iterrows()], utc=True)
+    publications = [_publication(r, mapping) for _, r in d.iterrows()]
+    d["_release"] = pd.to_datetime([p[0] for p in publications], utc=True)
+    d["pub"] = pd.to_datetime([p[1] for p in publications])
+    d["publication_date_source"] = [p[2] for p in publications]
     d["_scope"] = d.get("statement_type", pd.Series(index=d.index, dtype=object)).map(_scope)
-    d["pub"] = [ts.tz_convert("Europe/Istanbul").tz_localize(None).normalize() if pd.notna(ts)
-                else pd.NaT if isinstance(source, str) and source == "kap_legacy_previous" else publication_date(p, y, q)
-                for ts, p, y, q, source in zip(d._release, d.published, d.year, d.quarter, d.source)]
     keys = ["year", "quarter"]
     duplicates = d.duplicated(keys, keep=False)
     winners = d.index[~duplicates].tolist()
@@ -260,8 +330,8 @@ def _comparison_key(row):
     return row["_scope"], scope.strip(), basis
 
 
-def _firm(d, fix_units=False):
-    a = _whole_filings(d)
+def _firm(d, fix_units=False, mapping=None):
+    a = _whole_filings(d, mapping)
     if fix_units and a.paid_in_capital.notna().any():
         a = fix_scale(a)
     a["_basis"] = pd.Series([_comparison_key(r) for _, r in a.iterrows()], index=a.index, dtype=object)
@@ -327,7 +397,8 @@ def _firm(d, fix_units=False):
     with_bs = (q["ytd_depreciation"] - wc.diff()).where(prev_ok)
     ytd_dpwc = (a.ytd_depreciation + a.ytd_wc_change).combine_first((a.ytd_depreciation - (wc - prev_fy(wc))).where(fy_ok))
 
-    o = pd.DataFrame({"year": a.year, "quarter": a.quarter, "published": a.pub})
+    o = pd.DataFrame({"year": a.year, "quarter": a.quarter, "published": a.pub,
+                      "publication_date_source": a.publication_date_source, "published_at": a._release.dt.tz_convert("Europe/Istanbul")})
     for c in BALANCE:
         o[c] = a[c]
     o["q_revenue"] = q["ytd_revenue"]
@@ -344,13 +415,19 @@ def _firm(d, fix_units=False):
     return o.loc[a.total_assets.notna()]
 
 
-def quarterly_panel(items: pd.DataFrame, fix_units: bool = False) -> pd.DataFrame:
+def quarterly_panel(items: pd.DataFrame, fix_units: bool = False, *, published_at: Mapping[int, str | pd.Timestamp] | None = None) -> pd.DataFrame:
     """Build one whole-filing row per (code, year, quarter) with reported assets, in TL.
 
+    Every returned row labels the descriptive ``published`` day actual or estimate;
+    ``published_at`` contains only an evidenced actual instant. An optional notification-ID
+    mapping replaces estimates, not later verified evidence. Use quarterly_panel_as_of for PIT.
     Cross-filing arithmetic needs the explicit evidence described in docs/AS_OF_UNITS.md.
     A direct FY needs a documented twelve-month filing or statement interval; a Q4 label
     alone is not proof. Inputs without comparison evidence cannot substantiate cross-report TTM. The optional legacy cross-history scale estimate is not point-in-time.
     """
+    mapping = _publication_map(published_at)
+    if mapping and not items.empty and "notification_id" not in items:
+        raise ValueError("notification_id is required to apply a publication timestamp mapping")
     if items.empty:
         return pd.DataFrame()
     if "code" not in items or not items.code.map(lambda v: isinstance(v, str) and bool(v.strip())).all():
@@ -362,7 +439,7 @@ def quarterly_panel(items: pd.DataFrame, fix_units: bool = False) -> pd.DataFram
             raise ValueError("one notification has conflicting company or period")
     parts = []
     for code, d in items.groupby("code", sort=True):
-        p = _firm(d, fix_units)
+        p = _firm(d, fix_units, mapping)
         p.insert(0, "code", code)
         parts.append(p)
     if not parts:
@@ -371,13 +448,14 @@ def quarterly_panel(items: pd.DataFrame, fix_units: bool = False) -> pd.DataFram
 
 
 def quarterly_panel_as_of(
-    filings: pd.DataFrame, published_at: Mapping[int, str | pd.Timestamp], cutoff: str | pd.Timestamp,
+    filings: pd.DataFrame, published_at: Mapping[int, str | pd.Timestamp] | None = None, cutoff: str | pd.Timestamp | None = None,
+    *, allow_estimated_publication: bool = False,
 ) -> pd.DataFrame:
     """Build a quarterly snapshot from identifiable, explicitly scaled TL filings.
 
     Uses :func:`filings_as_of` first. Return one date-only quarterly panel
     for the inclusive cutoff, not a series of historical vintages. Every
-    supplied notification needs a verified timestamp; naive times are
+    supplied notification needs a verified timestamp unless estimates are explicitly allowed; naive times are
     Istanbul local time. A future filing cannot affect the chosen vintage.
 
     Supply standard item rows with ``code``, the filing identity columns and
@@ -389,12 +467,12 @@ def quarterly_panel_as_of(
     missing under the ordinary quarterly/TTM conventions.
 
     This path never calls the cross-history unit heuristic or inherits an
-    older filing's missing fields. No units, currency, or dates are inferred
-    for selection. Both panel paths require explicit evidence for cross-filing arithmetic.
+    older filing's missing fields. No units or currency are inferred. Estimated
+    times do not substantiate cross-filing quarterly differences or TTM.
     """
     if "code" not in filings:
         raise ValueError("quarterly_panel_as_of requires the standard item 'code' column")
-    selected = filings_as_of(filings, published_at, cutoff)
+    selected = filings_as_of(filings, published_at, cutoff, allow_estimated_publication=allow_estimated_publication)
     if selected.empty:
         return quarterly_panel(selected, fix_units=False)
     missing = {"unit_to_tl", "total_assets"}.difference(selected)
@@ -434,9 +512,8 @@ def quarterly_panel_as_of(
         ids = selected.loc[invalid, "notification_id"].tolist()
         raise ValueError(f"nonfinite converted monetary items for notification(s) {ids}")
 
-    meta = ["code", "year", "quarter", "source", "statement_type", "notification_id", "published_at", "period_start", "period_end",
-            "fy_income_interval", "fy_cashflow_interval", "measurement_basis", "comparison_scope", "comparison_ref",
+    meta = ["code", "year", "quarter", "source", "statement_type", "notification_id", "published", "published_at", "publication_date_source",
+            "period_start", "period_end", "fy_income_interval", "fy_cashflow_interval", "measurement_basis", "comparison_scope", "comparison_ref",
             "current_3m_start", "current_3m_end", "reported_revenue_method"]
     identity = selected.reindex(columns=meta)
-    identity["published"] = selected.published_at.dt.strftime("%d.%m.%Y %H:%M:%S")
     return quarterly_panel(pd.concat([identity, normalized], axis=1), fix_units=False)
