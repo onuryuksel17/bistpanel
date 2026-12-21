@@ -61,7 +61,10 @@ def filings_as_of(
     opts into an approximation at midnight *after* the stated/estimated local day;
     estimates cannot order competing revisions. Supply all revisions, including the original.
 
-    A timestamp already present on a filing is an independent lower bound on availability.
+    A time on an untagged filing is an independent lower bound on availability. A
+    datetime in the display field published may be a timezone-converted calendar day;
+    it cannot prove a release on its own. Supply published_at, an ID mapping or a
+    source string with explicit seconds for a verified instant.
     The result retains notification_id and adds published_at. When the input
     contains published, update it for the date-only quarterly_panel interface.
     Select one statement type per firm before passing rows to quarterly_panel.
@@ -173,7 +176,7 @@ def _conflicting_perimeters(group):
 
 
 def _source_clock(value):
-    """Return (known instant, minute-only lower bound); never invent missing seconds."""
+    """Return (known instant, conservative time bound) from the display field."""
     if isinstance(value, str):
         value = value.strip()
         legacy = re.fullmatch(r"(\d{2})\.(\d{2})\.(\d{4})\s+(.+)", value)
@@ -186,8 +189,10 @@ def _source_clock(value):
         if re.match(r"^\d{4}-\d\d-\d\d[T ]", value):
             # A recognizable but malformed dated clock is not permission to guess a statutory day.
             return _istanbul_time(value), None
-    elif isinstance(value, datetime) and pd.notna(value) and _calendar_day(value) is None:
-        return _istanbul_time(value), None
+    elif isinstance(value, datetime) and pd.notna(value):
+        # A timezone-converted date and a true clock can have identical in-memory
+        # values. Never promote this display value to evidence; nor backdate past it.
+        return None, _istanbul_time(value)
     return None, None
 
 
@@ -205,7 +210,7 @@ def _actual_release(row, legacy):
 
 
 def _calendar_day(value):
-    """A reported day (no evidenced time); old normalized pandas midnights are ambiguous."""
+    """A reported Istanbul day; a timezone representation cannot change the result."""
     if isinstance(value, str):
         value = value.strip()
         for pattern, fmt in ((r"\d{2}\.\d{2}\.\d{4}", "%d.%m.%Y"), (r"\d{4}-\d{2}-\d{2}", "%Y-%m-%d")):
@@ -213,9 +218,9 @@ def _calendar_day(value):
                 return pd.Timestamp(datetime.strptime(value, fmt))
     if isinstance(value, date) and not pd.isna(value):
         ts = pd.Timestamp(value)
-        wall = ts.tz_localize(None)
-        if wall == wall.normalize():
-            return wall
+        if ts.tzinfo is not None:
+            ts = ts.tz_convert("Europe/Istanbul").tz_localize(None)
+        return ts.normalize()
     return None
 
 
@@ -241,9 +246,9 @@ def _publication(row, mapping):
     estimated = isinstance(mark, str) and mark == "estimate"
     raw = row.get("published")
     day = _calendar_day(raw)
-    clock, minute_floor = (None, None) if estimated else _source_clock(raw)
-    if minute_floor is not None:
-        day = minute_floor.tz_localize(None).normalize()
+    clock, source_floor = (None, None) if estimated else _source_clock(raw)
+    if source_floor is not None:
+        day = source_floor.tz_localize(None).normalize()
     exact = None if estimated else _actual_release(row, clock)
     nid = row.get("notification_id")
     if mapping and pd.notna(nid) and (key := _source_number(nid)) in mapping:
@@ -251,8 +256,8 @@ def _publication(row, mapping):
         # A real source timestamp on the filing is an independent lower bound.
         exact = mapped if exact is None else max(mapped, exact)
     if exact is not None:
-        if minute_floor is not None and exact < minute_floor:
-            raise ValueError("actual publication timestamp contradicts the reported publication minute")
+        if source_floor is not None and exact < source_floor:
+            raise ValueError("actual publication timestamp contradicts the reported publication time bound")
         observed_day = exact.tz_localize(None).normalize()
         if not estimated and day is not None and observed_day < day:
             raise ValueError("actual publication timestamp contradicts the reported publication day")
