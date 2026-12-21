@@ -33,7 +33,10 @@ ITEMS: dict[str, str] = {
     "minority_interest": "Kontrol gücü olmayan paylar / non-controlling interests",
     "retained_earnings": "Geçmiş yıllar karları / retained earnings (prior years)",
     "net_income_bs": "Net dönem karı (balance-sheet line)",
-    "paid_in_capital": "Ödenmiş sermaye / paid-in capital (TL nominal; 1 TL per share)",
+    "paid_in_capital": (
+        "Ödenmiş sermaye / paid-in capital (nominal TL, not a legal share count; "
+        "BIST quotes share prices per 1 TL of nominal value)"
+    ),
     "ppe": "Maddi duran varlıklar / property, plant and equipment",
     "intangibles": "Maddi olmayan duran varlıklar / intangible assets",
     "ytd_revenue": "Hasılat / revenue",
