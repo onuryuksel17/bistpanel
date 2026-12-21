@@ -31,7 +31,17 @@ SECTIONS = [
     ("notes", re.compile(r"^Finansal Tablo Dipnot", re.I)),
 ]
 _SKIP = {None, "equity_changes", "notes"}
-HEADER = re.compile(r"^(.*?)/\s*([A-Z0-9\-]+)\s*,\s*(\d{4})/(\d+ Aylık|Yıllık)\s*\[.*?\]\s*([\d\.]+)?\s*([\d:]+)?")
+HEADER = re.compile(
+    r"^(.*?)/\s*([A-Z0-9\-]+)\s*,\s*(\d{4})/(\d+ Aylık|Yıllık)\s*"
+    r"\[(?P<scope>[^\]]*)\]\s*(?P<date>[\d.]+)?\s*(?P<time>[\d:]+)?"
+)
+# Only established scope names in the free-form bracket are evidence. In a
+# designated scope cell even an unfamiliar nonempty label must agree.
+_SCOPE_NAMES = {
+    "KONSOLIDE": "CONSOLIDATED", "CONSOLIDATED": "CONSOLIDATED",
+    "KONSOLIDE OLMAYAN": "STANDALONE", "SOLO": "STANDALONE",
+    "STANDALONE": "STANDALONE", "NON-CONSOLIDATED": "STANDALONE",
+}
 PERIOD_TO_QUARTER = {"3 Aylık": 1, "6 Aylık": 2, "9 Aylık": 3, "Yıllık": 4}
 
 #: Output columns of :func:`parse_bytes`.
@@ -71,12 +81,15 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         code=h.group(2) if h else base[3:-4],
         year=int(h.group(3)) if h else None,
         period=h.group(4) if h else None,
-        published=((h.group(5) or "") + " " + (h.group(6) or "")).strip() if h else "",
+        published=((h["date"] or "") + " " + (h["time"] or "")).strip() if h else "",
     )
     rows = []
     sec = None
     ccur = cprev = None
     stype = None
+    scopes: set[str] = set()
+    if h and (key := _SCOPE_NAMES.get(ascii_upper(h["scope"]))):
+        scopes.add(key)
     seen: set = set()
     mult = prev_mult = np.nan
     for i in range(1, len(v)):
@@ -101,6 +114,11 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
             ccur, cprev = new_cur, new_prev
             continue
         if label == "Finansal Tablo Türü" and ccur is not None:
+            for col in (ccur, cprev):
+                if col is not None and (declared := ascii_upper(cells[col])):
+                    scopes.add(_SCOPE_NAMES.get(declared, declared))
+            if len(scopes) > 1:
+                raise ValueError("conflicting legacy statement scopes; one extract cannot represent multiple scopes")
             stype = stype or cells[ccur]
             continue
         if label == "Raporlama Birimi" and ccur is not None:
