@@ -26,7 +26,7 @@ from numbers import Real
 import numpy as np
 import pandas as pd
 
-from .kap.items import ITEMS, _source_number
+from .kap.items import ITEMS, _header_key, _source_number
 
 BALANCE = [k for k in ITEMS if not k.startswith("ytd_")]
 FLOWS = [k for k in ITEMS if k.startswith("ytd_")]
@@ -58,6 +58,7 @@ def filings_as_of(
     are Istanbul local time. The cutoff is inclusive. Missing times and ties
     are errors. Provide all revisions, including the original filing.
 
+    A timestamp already present on a filing is an independent lower bound on availability.
     The result retains notification_id and adds published_at. When the input
     contains published, update it for the date-only quarterly_panel interface.
     Select one statement type per firm before passing rows to quarterly_panel.
@@ -68,7 +69,7 @@ def filings_as_of(
     if missing:
         raise ValueError(f"missing filing fields: {sorted(missing)}")
     cutoff_time = _istanbul_time(cutoff)
-    data = filings.copy()
+    data = filings.copy().reset_index(drop=True)
     if data[[company, "year", "quarter", "notification_id"]].isna().any().any():
         raise ValueError("missing company, period or notification ID")
     times = {}
@@ -76,20 +77,30 @@ def filings_as_of(
         if nid not in published_at:
             raise ValueError(f"missing publication timestamp for notification {nid}")
         times[nid] = _istanbul_time(published_at[nid])
-    data["published_at"] = data.notification_id.map(times)
+    # Compare before overwriting either source. Missing timestamps are not estimates;
+    # when independent timestamps disagree, a revision is never visible before both.
+    effective = []
+    for _, record in data.iterrows():
+        source_time = _actual_release(record)
+        mapped = times[record.notification_id]
+        effective.append(mapped if source_time is None else max(source_time, mapped))
+    data["published_at"] = pd.DatetimeIndex(effective, tz="Europe/Istanbul")
     if data.empty:
         return data
     visible = data.loc[data.published_at <= cutoff_time].copy()
     if visible.notification_id.map(_source_number).duplicated().any():
         raise ValueError("ambiguous repeat of a visible notification ID")
+    normalized = visible[keys].copy()
+    normalized["statement_type"] = normalized.statement_type.map(lambda value: _scope(value) or value)
+    groups = [normalized[k] for k in keys]
     if "comparison_scope" in visible:
-        repeated = visible.loc[visible.duplicated(keys, keep=False)]
-        for _, group in repeated.groupby(keys, dropna=False, observed=True):
+        repeated = visible.loc[normalized.duplicated(keep=False)]
+        for _, group in repeated.groupby([k.loc[repeated.index] for k in groups], dropna=False, observed=True):
             if _conflicting_perimeters(group):
                 raise ValueError("ambiguous comparison_scope among visible filings")
-    latest = visible.groupby(keys, dropna=False, observed=True).published_at.transform("max")
+    latest = visible.groupby(groups, dropna=False, observed=True).published_at.transform("max")
     result = visible.loc[visible.published_at == latest].copy()
-    if result.duplicated(keys).any():
+    if normalized.loc[result.index].duplicated().any():
         raise ValueError("ambiguous filings at the latest publication timestamp")
     if "published" in result:
         result["published"] = result.published_at.dt.strftime("%d.%m.%Y %H:%M:%S")
@@ -127,13 +138,13 @@ def fix_scale(items: pd.DataFrame) -> pd.DataFrame:
 # A reporting scale (TL vs thousand TL) is not a purchasing-power basis.
 _SCOPE_LABELS = {"solo", "group", "consolidated", "standalone", "separate", "bireysel",
                  "konsolide", "konsolide olmayan", "konsolide değil"}
+_SCOPE_KEYS = {_header_key(label): label for label in _SCOPE_LABELS}
 _PLACEHOLDERS = {"", "?", "-", "none", "null", "unknown", "n/a", "na", "nan", "true", "false", "verified", "tl", "try", "nominal"}
 
 
 def _scope(value):
-    label = value.strip().casefold() if isinstance(value, str) else ""
-    # Conservative: aliases are recognized, not silently joined across filings.
-    return label if label in _SCOPE_LABELS else None
+    # Canonicalize typography, not semantic aliases: a group is still not a solo filing.
+    return _SCOPE_KEYS.get(_header_key(value)) if isinstance(value, str) else None
 
 
 def _reference(value):
@@ -152,10 +163,14 @@ def _actual_release(row):
     legacy = None
     if isinstance(value, str) and re.fullmatch(r"\d{2}\.\d{2}\.\d{4} \d\d:\d\d:\d\d", value.strip()):
         legacy = _istanbul_time(datetime.strptime(value.strip(), "%d.%m.%Y %H:%M:%S"))
+    elif (isinstance(value, datetime) and pd.notna(value)) or (isinstance(value, str) and re.match(r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d", value.strip())):
+        legacy = _istanbul_time(value)
     explicit = row.get("published_at")
     if pd.notna(explicit):
         release = _istanbul_time(explicit)
-        if legacy is not None and release.floor("s") != legacy:
+        # Exact timezone-equivalent instants can include fractional seconds. A
+        # legacy rendered second is also consistent with a finer instant inside it.
+        if legacy is not None and release != legacy and release.floor("s") != legacy:
             raise ValueError("contradictory filing publication timestamps")
         return release
     return legacy
@@ -252,11 +267,18 @@ def _firm(d, fix_units=False):
     a["_basis"] = pd.Series([_comparison_key(r) for _, r in a.iterrows()], index=a.index, dtype=object)
     if "scale_fix" in a:
         a["_basis"] = a._basis.where(a.scale_fix.eq(1))   # a heuristic is not evidence
-    # A legacy standard item row identifies its reported Q1 or FY by year/quarter.
-    # Explicit contrary interval evidence prevents treating YTD as that direct period.
+    # Untimed Q1 still identifies the ordinary first-quarter YTD; a Q4 label alone
+    # is not a twelve-month interval. External period evidence applies filing-wide;
+    # parser evidence from one dated financial statement does not certify another.
     a["_direct_ytd"] = [(pd.isna(r.get("period_start")) or _iso_day(r.get("period_start")) == date(r.year, 1, 1))
                          and (pd.isna(r.get("period_end")) or _iso_day(r.get("period_end")) == quarter_end(r.year, r.quarter).date())
                          for _, r in a.iterrows()]
+    ends = a.year.map(lambda y: f"{y:04d}-12-31")
+    starts = a.year.map(lambda y: f"{y:04d}-01-01")
+    full = a.get("period_start", pd.Series(index=a.index, dtype=object)).eq(starts) & a.get("period_end", pd.Series(index=a.index, dtype=object)).eq(ends)
+    for sec in ("income", "cashflow"):
+        reported = a.get(f"fy_{sec}_interval", pd.Series(index=a.index, dtype=object)).eq(starts + "/" + ends)
+        a[f"_fy_{sec}"] = full | (a._direct_ytd & reported)
     methods = a.get("reported_revenue_method", pd.Series(index=a.index, dtype=object))
     raw = a.get("reported_q_revenue", pd.Series(np.nan, index=a.index))
     numeric = raw.map(lambda v: isinstance(v, (Real, Decimal)) and not isinstance(v, (bool, np.bool_, np.timedelta64)))
@@ -288,12 +310,12 @@ def _firm(d, fix_units=False):
         ytd = ytd.astype(float).where(a._direct_ytd.eq(1))
         return ytd.where(a.quarter.eq(1), ytd.diff().where(prev_ok))
 
-    def ttm(ytd, quarter):
+    def ttm(ytd, quarter, section="income"):
         ytd = ytd.where(a._direct_ytd.eq(1))
         rolling = quarter.rolling(4, min_periods=4).sum().where(roll_ok)
         alternate = (ytd + prev_fy(ytd) - ytd.shift(4)).where(alt_ok)
         # Prioritise the current filing's FY; no other filing is needed.
-        return ytd.where(a.quarter.eq(4)).combine_first(rolling).combine_first(alternate.where(a.quarter.ne(4)))
+        return ytd.where(a.quarter.eq(4) & a[f"_fy_{section}"].eq(True)).combine_first(rolling).combine_first(alternate.where(a.quarter.ne(4)))
 
     # Older item tables do not carry the two optional A1 flows. Never bypass the basis guard.
     q = {c: quarter_flow(a[c]) for c in FLOWS if c in a}
@@ -316,8 +338,8 @@ def _firm(d, fix_units=False):
     # Never switch parent and total income for different terms of a single sum.
     o["ttm_net_income"] = ttm(a.ytd_net_income_parent, q["ytd_net_income_parent"]).combine_first(ttm(a.ytd_net_income, q["ytd_net_income"]))
     o["ttm_ebit"] = ttm(ebit, quarter_flow(ebit))
-    o["ttm_dep_plus_wc"] = ttm(ytd_dpwc, q_dpwc.combine_first(with_bs))
-    o["ttm_capex"] = ttm(a.ytd_capex, q["ytd_capex"])
+    o["ttm_dep_plus_wc"] = ttm(ytd_dpwc, q_dpwc.combine_first(with_bs), "cashflow")
+    o["ttm_capex"] = ttm(a.ytd_capex, q["ytd_capex"], "cashflow")
     o["wc_from_balance_sheet"] = q_dpwc.isna() & with_bs.notna()
     return o.loc[a.total_assets.notna()]
 
@@ -326,8 +348,8 @@ def quarterly_panel(items: pd.DataFrame, fix_units: bool = False) -> pd.DataFram
     """Build one whole-filing row per (code, year, quarter) with reported assets, in TL.
 
     Cross-filing arithmetic needs the explicit evidence described in docs/AS_OF_UNITS.md.
-    Standard inputs lacking it retain direct values but cannot substantiate differences or TTM
-    across reports. The optional legacy cross-history scale estimate is not point-in-time.
+    A direct FY needs a documented twelve-month filing or statement interval; a Q4 label
+    alone is not proof. Inputs without comparison evidence cannot substantiate cross-report TTM. The optional legacy cross-history scale estimate is not point-in-time.
     """
     if items.empty:
         return pd.DataFrame()
@@ -383,7 +405,7 @@ def quarterly_panel_as_of(
     if not known_scope.all():
         ids = selected.loc[~known_scope, "notification_id"].tolist()
         raise ValueError(f"unknown statement_type for notification(s) {ids}")
-    scopes = selected.groupby("code", observed=True).statement_type.nunique()
+    scopes = selected.statement_type.map(_scope).groupby(selected.code, observed=True).nunique()
     if scopes.gt(1).any():
         raise ValueError(f"select one statement_type across periods for: {scopes[scopes.gt(1)].index.tolist()}")
     _check_periods(selected)
@@ -413,7 +435,8 @@ def quarterly_panel_as_of(
         raise ValueError(f"nonfinite converted monetary items for notification(s) {ids}")
 
     meta = ["code", "year", "quarter", "source", "statement_type", "notification_id", "published_at", "period_start", "period_end",
-            "measurement_basis", "comparison_scope", "comparison_ref", "current_3m_start", "current_3m_end", "reported_revenue_method"]
+            "fy_income_interval", "fy_cashflow_interval", "measurement_basis", "comparison_scope", "comparison_ref",
+            "current_3m_start", "current_3m_end", "reported_revenue_method"]
     identity = selected.reindex(columns=meta)
     identity["published"] = selected.published_at.dt.strftime("%d.%m.%Y %H:%M:%S")
     return quarterly_panel(pd.concat([identity, normalized], axis=1), fix_units=False)

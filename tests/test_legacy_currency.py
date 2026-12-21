@@ -145,3 +145,49 @@ def test_previous_only_header_does_not_leave_old_current_column_active():
     ]
     with pytest.raises(ValueError, match="legacy period header without current"):
         legacy.parse_bytes(xlsx_bytes(rows), "MT_SYNTH.xls")
+
+
+def _a6_legacy(rows):
+    head = ["KURGU / FICT , 2013/3 Aylık [Konsolide] 30.04.2013 12:00:00"]
+    return legacy.parse_bytes(xlsx_bytes([head, *rows]), "MT_FICT.xls").set_index("label")
+
+
+def test_legacy_adjacent_units_before_period_header_identify_physical_columns():
+    # An XLS-like rectangular grid: no previous data block, no column shift and no default.
+    f = _a6_legacy([["Bilanço"], ["Raporlama Birimi", "Bin TL", "USD"],
+                 [None, "Cari Dönem", "Önceki Dönem"], ["TOPLAM VARLIKLAR", 2, 9]])
+    assert f.loc["TOPLAM VARLIKLAR", "current"] == 2_000
+    assert pd.isna(f.loc["TOPLAM VARLIKLAR", "previous"])
+
+
+@pytest.mark.parametrize("between", [[None], ["Raporlama Birimi", "Milyon TL", "TL"], ["unrelated", 11, 13]])
+def test_legacy_unit_preamble_cannot_jump_a_row_or_choose_one_of_competing_scales(between):
+    f = _a6_legacy([["Bilanço"], ["Raporlama Birimi", "Bin TL", "TL"], between,
+                    [None, "Cari Dönem", "Önceki Dönem"], ["TOPLAM VARLIKLAR", 2, 9]])
+    assert f.loc["TOPLAM VARLIKLAR", ["current", "previous", "verified_current_tl", "verified_previous_tl"]].isna().all()
+
+
+def test_legacy_preamble_uses_named_physical_cells_not_first_currency_or_previous_section():
+    f = _a6_legacy([["Bilanço"], ["RAPORLAMA BİRİMİ", "USD", "Bin TL"],
+                    [None, "ÖNCEKİ DÖNEM", "CARİ DÖNEM"], ["TOPLAM VARLIKLAR", 2, 9],
+                    ["Gelir Tablosu"], [None, "Önceki Dönem", "Cari Dönem"], ["Hasılat", 12, 15]])
+    assert f.loc["TOPLAM VARLIKLAR", "current"] == f.loc["TOPLAM VARLIKLAR", "verified_current_tl"] == 9000
+    assert pd.isna(f.loc["TOPLAM VARLIKLAR", "previous"]) and pd.isna(f.loc["Hasılat", "current"])
+
+
+@pytest.mark.parametrize("span,annual", [("01.07.2013 - 31.12.2013", False), ("01.01.2013 - 31.12.2013", True)])
+def test_legacy_annual_heading_cannot_overrule_an_explicit_h2_for_current_or_previous(span, annual):
+    from bistpanel import panel
+
+    profit = "Esas Faaliyet Karı (Zararı)"
+    rows = [["KURGU / FICT , 2013/Yıllık [Konsolide] 30.01.2014 12:00:00"],
+            ["Bilanço"], ["", "Cari Dönem", "Önceki Dönem"], ["Raporlama Birimi", "TL", "TL"], ["TOPLAM VARLIKLAR", 160, 150],
+            ["Gelir Tablosu"], ["", "Cari Dönem", "Önceki Dönem"], ["Raporlama Birimi", "TL", "TL"],
+            ["Dönem", span, "01.01.2012 - 31.12.2012"], [profit, 41, 38], ["Hasılat", 491, 302]]
+    d = legacy.parse_bytes(xlsx_bytes(rows), "MT_FICT.xls")
+    p = d.loc[d.label.eq(profit)].iloc[0]
+    assert p.previous == p.verified_previous_tl == 38
+    assert p.current_tl_status == ("ok" if annual else "unverified_period")
+    assert p.current == 41 if annual else pd.isna(p.current)
+    out = panel.quarterly_panel(items.from_legacy(d)).iloc[0]
+    assert out.ttm_revenue == 491 if annual else pd.isna(out.ttm_revenue)

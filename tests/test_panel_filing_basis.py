@@ -63,13 +63,13 @@ def test_default_future_or_superseded_median_does_not_rewrite_winning_report():
     pd.testing.assert_series_equal(result(*other, a, *future).iloc[0], expected)
 
 
-def test_original_schema_keeps_q1_and_fy_but_no_implicit_cross_filing_comparison():
+def test_original_schema_keeps_q1_but_q4_filename_is_not_proof_of_a_full_year():
     xs = [row(2024, q, 100. * q, q) for q in range(1, 5)]
     for x in xs:
         for key in ("period_start", "period_end", "measurement_basis", "comparison_scope", "comparison_ref"):
             del x[key]
     p = result(*xs)
-    assert p.q_revenue.iloc[0] == 100 and p.ttm_revenue.iloc[-1] == 400
+    assert p.q_revenue.iloc[0] == 100 and pd.isna(p.ttm_revenue.iloc[-1])
     assert p.q_revenue.iloc[1:].isna().all()
 
 
@@ -330,3 +330,73 @@ def test_reference_components_cannot_be_placeholders(field, value):
     a, b = row(2024, 1, 100., 1), row(2024, 2, 260., 2)
     a[field] = b[field] = value
     assert pd.isna(result(a, b).q_revenue.iloc[-1])
+
+
+def _a6_filing(year, q, nid, revenue, release, **changes):
+    end = pd.Period(f"{year}Q{q}", freq="Q-DEC").end_time.strftime("%Y-%m-%d")
+    return {**dict.fromkeys(items.ITEMS, np.nan), "code": "FICT", "year": year, "quarter": q,
+            "source": "kap_legacy", "source_file": f"mock-{nid}", "notification_id": nid,
+            "published": pd.Timestamp(release).strftime("%d.%m.%Y %H:%M:%S"), "statement_type": "Konsolide",
+            "total_assets": 900., "ytd_revenue": revenue, "unit_to_tl": 1.,
+            "period_start": f"{year}-01-01", "period_end": end, "measurement_basis": "TRY:nominal",
+            "comparison_scope": "FICT:perimeter-A", "comparison_ref": f"fiction-{nid}#note1", **changes}
+
+
+def test_snapshot_cannot_retime_a_known_future_revision_before_cutoff():
+    a = _a6_filing(2023, 1, 11, 72., "2023-04-25T13:00:00")
+    b = _a6_filing(2023, 1, 12, 900., "2023-04-25T17:00:00")
+    # The external map disagrees with the revision's own explicitly timestamped row.
+    times = {11: "2023-04-25T13:00:00", 12: "2023-04-25T15:00:00"}
+    try:
+        f = panel.quarterly_panel_as_of(pd.DataFrame([b, a]), times, "2023-04-25T16:00:00")
+    except ValueError:
+        return
+    assert f.empty or pd.isna(f.q_revenue.item()) or f.q_revenue.item() == 72.
+
+
+def test_uppercase_turkish_consolidated_label_is_not_an_unknown_scope():
+    ts = "2023-04-25T13:00:00"
+    a = _a6_filing(2023, 1, 11, 72., ts, statement_type="KONSOLİDE")
+    f = panel.quarterly_panel_as_of(pd.DataFrame([a]), {11: ts}, ts)
+    assert f.q_revenue.item() == 72.
+
+
+@pytest.mark.parametrize("field", ["published", "published_at"])
+@pytest.mark.parametrize("source_late", [True, False])
+def test_later_independent_timestamp_sets_inclusive_floor_with_timezone_equivalence(field, source_late):
+    early, late = "2023-04-25T12:00:00Z", "2023-04-25T14:00:00Z"  # 15:00 and 17:00 local
+    old = _a6_filing(2023, 1, 11, 72., "2023-04-25T13:00:00")
+    rev = _a6_filing(2023, 1, 12, 900., "2023-04-25T13:00:00", published=None)
+    rev[field] = late if source_late else early
+    times = {11: "2023-04-25T10:00:00Z", 12: early if source_late else late}
+    for at, expected in [("2023-04-25T16:59:59+03:00", 72), ("2023-04-25T17:00:00+03:00", 900)]:
+        p = panel.quarterly_panel_as_of(pd.DataFrame([rev, old]), times, at)
+        assert p.q_revenue.item() == expected
+    same = {11: times[11], 12: "2023-04-25T17:00:00+03:00"}
+    rev[field] = "2023-04-25T14:00:00Z"
+    assert panel.quarterly_panel_as_of(pd.DataFrame([old, rev]), same, late).q_revenue.item() == 900
+
+
+@pytest.mark.parametrize("alias", ["KONSOLİDE", "KONSOLIDE", "KONSOlİDE", "KONSOLI\u0307DE"])
+def test_scope_spelling_does_not_split_revisions_or_mix_solo_with_group(alias):
+    times = {11: "2023-04-25T13:00:00", 12: "2023-04-25T17:00:00"}
+    a = _a6_filing(2023, 1, 11, 72., times[11], statement_type="Konsolide")
+    b = _a6_filing(2023, 1, 12, 90., times[12], statement_type=alias)
+    assert panel.filings_as_of(pd.DataFrame([b, a]), times, times[12]).notification_id.tolist() == [12]
+    assert panel.quarterly_panel_as_of(pd.DataFrame([b, a]), times, times[12]).q_revenue.item() == 90
+    assert panel.quarterly_panel_as_of(pd.DataFrame([{**b, "statement_type": "SOLO"}]), times, times[12]).q_revenue.item() == 90
+    with pytest.raises(ValueError, match="statement_type"):
+        panel.quarterly_panel_as_of(pd.DataFrame([{**b, "statement_type": "SOLO"}, a]), times, times[12])
+
+
+@pytest.mark.parametrize("fraction", ["125000", "000001", "999999"])
+def test_equivalent_fractional_source_and_embedded_timestamps_preserve_the_exact_cutoff(fraction):
+    local = f"2024-04-20T15:30:00.{fraction}+03:00"
+    utc = f"2024-04-20T12:30:00.{fraction}Z"
+    a = _a6_filing(2024, 1, 71, 74., "2024-04-20T15:30:00", published=local, published_at=utc)
+    df = pd.DataFrame([a])
+    assert panel.filings_as_of(df, {71: utc}, pd.Timestamp(utc) - pd.Timedelta(microseconds=1)).empty
+    assert panel.quarterly_panel_as_of(df, {71: utc}, local).q_revenue.item() == 74
+    # Native evidence at two materially different instants must not be silently identified.
+    with pytest.raises(ValueError, match="contradictory"):
+        panel.filings_as_of(df.assign(published_at=pd.Timestamp(utc) - pd.Timedelta(seconds=1)), {71: utc}, local)

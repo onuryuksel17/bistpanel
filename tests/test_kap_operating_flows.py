@@ -411,3 +411,101 @@ def test_items_rejects_ok_status_mixed_with_nan_duplicate():
     with pytest.warns(UserWarning, match="inconsistent ok status"):
         frame = items.from_html(long)
     assert pd.isna(frame.iloc[0].ytd_cfo)
+
+
+def test_one_polarity_unqualified_operating_profit_is_usable():
+    # A8 oracle from test/redteam-a1@ad9a1c9. Same section, local unit, amounts and distractor.
+    source = """<table>
+        <tr><td></td><td>Kar veya Zarar Tablosu</td></tr>
+        <tr><td>Sunum Para Birimi</td><td>Bin TL</td></tr>
+        <tr><td></td><td>Esas Faaliyet Kârı</td><td></td><td>7</td><td>6</td></tr>
+        <tr><td></td><td>Finansman Gideri Öncesi Faaliyet Kârı</td><td></td><td>19</td><td>18</td></tr>
+        </table>"""
+    assert items.from_html(html.parse_bytes(source.encode(), "FICT_961_2022_4.xls")).iloc[0].ytd_operating_profit == 7_000
+
+
+@pytest.mark.parametrize("format_", ["html", "legacy"])
+@pytest.mark.parametrize(("label", "reported", "expected"), [
+    ("Esas Faaliyet Karı", "-4", -4_000),
+    ("esas faaliyet kârı:", "(3)", -3_000),
+    (unicodedata.normalize("NFD", "ESAS FAALİYET KÂRI"), 0, 0),
+    ("  Esas Faaliyet Kârı [7]:  ", 6, 6_000),
+    ("ESAS FAALİYET KÂRI (12)", 5, 5_000),
+    ("Esas Faaliyet Kârı (Dipnot: 17)", 4, 4_000),
+    ("Esas Faaliyet Kârı 8", 3, 3_000),
+    ("Esas Faaliyet Kârı¹²:", 2, 2_000),
+    ("Esas Faaliyet Kârı (Zararı) [7]:", -1, -1_000),
+])
+def test_a9_exact_modern_labels_keep_signed_total(format_, label, reported, expected):
+    result = item_rows(format_, [("Kar veya Zarar Tablosu", [(label, reported, 1)])])
+    assert result.iloc[0].ytd_operating_profit == expected
+
+
+def test_a9_html_superscript_and_separate_note_are_not_amounts():
+    doc = """<table>
+        <tr><td></td><td>Kar veya Zarar Tablosu</td></tr>
+        <tr><td>Sunum Para Birimi</td><td>TL</td></tr>
+        <tr><td></td><td>Esas Faaliyet Kârı<sup>9</sup></td><td>17</td><td>11</td><td>13</td></tr>
+        </table>"""
+    assert items.from_html(html.parse_bytes(doc.encode(), "FICT_962_2022_4.xls")).iloc[0].ytd_operating_profit == 11
+
+
+@pytest.mark.parametrize("format_", ["html", "legacy"])
+@pytest.mark.parametrize(("value", "answer"), [("-7", -7_000), ("(8)", -8_000), (0, 0)])
+def test_a9_loss_only_respects_explicit_negative_or_zero(format_, value, answer):
+    result = item_rows(format_, [("Kar veya Zarar Tablosu", [("ESAS FAALİYET ZARARI [8]:", value, -1)])])
+    assert result.iloc[0].ytd_operating_profit == answer
+
+
+@pytest.mark.parametrize("format_", ["html", "legacy"])
+@pytest.mark.parametrize("other", [[], [("Esas Faaliyet Karı (Zararı)", 5, -2)]])
+def test_a9_positive_loss_magnitude_cannot_be_used_as_signed_profit(format_, other):
+    parts = [("Kar veya Zarar Tablosu", [("Esas Faaliyet Zararı", 5, "(2)"), *other]),
+             ("Nakit Akış Tablosu", [(SPELLINGS[0][1], 3, 4)])]
+    with pytest.warns(UserWarning, match=r"ytd_operating_profit.*ambiguous sign.*\(current\)"):
+        result = item_rows(format_, parts)
+    assert pd.isna(result.iloc[0].ytd_operating_profit)
+    assert result.iloc[0].ytd_cfo == 3_000
+    if format_ == "legacy":
+        assert result.iloc[2].ytd_operating_profit == -2_000
+
+
+@pytest.mark.parametrize("format_", ["html", "legacy"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a9_conflicting_bare_and_bipolar_totals_are_not_ranked(format_, reverse):
+    totals = [("Esas Faaliyet Kârı", 7, -3), ("Esas Faaliyet Kârı (Zararı)", 9, -3)]
+    with pytest.warns(UserWarning, match=r"ytd_operating_profit.*conflicting reported total.*\(current\)"):
+        result = item_rows(format_, [("Kar veya Zarar Tablosu", totals[::-1] if reverse else totals)])
+    assert pd.isna(result.iloc[0].ytd_operating_profit)
+    if format_ == "legacy":
+        assert result.iloc[2].ytd_operating_profit == -3_000
+
+
+@pytest.mark.parametrize("format_", ["html", "legacy"])
+def test_a9_agreeing_signed_totals_are_not_a_conflict(format_):
+    records = item_rows(format_, [("Kar veya Zarar Tablosu", [
+        ("Esas Faaliyet Karı", -7, -6), ("Esas Faaliyet Kârı (Zararı)", "(7)", -6), ("Esas Faaliyet Zararı", "(7)", -6),
+    ])])
+    assert records.iloc[0].ytd_operating_profit == -7_000
+
+
+@pytest.mark.parametrize("format_", ["html", "legacy"])
+def test_a9_other_accounts_qualifiers_and_subitems_never_match(format_):
+    others = [
+        "Esas Faaliyet Dışı", "Esas Faaliyet Dışı Kârı", "Finansman Gideri Öncesi Faaliyet Kârı",
+        "Sürdürülen Faaliyetler Vergi Öncesi Kârı", "- Esas Faaliyet Kârı", "Esas Faaliyet Kârı (Ana Ortaklık Payı)",
+        "Esas Faaliyet Kârı [7] devam eden işler", "Esas Faaliyet Kârı 2023", "FAALİYET KARI", "FAALİYET ZARARI",
+    ]
+    rows = [(label, 20 + idx, 31 + idx) for idx, label in enumerate(others)]
+    # All distractors must be ignored: even one false positive would conflict with the legitimate seven.
+    got = item_rows(format_, [("Kar veya Zarar Tablosu", [("Esas Faaliyet Kârı", 7, 6), *rows])])
+    assert got.iloc[0].ytd_operating_profit == 7_000
+    no_total = item_rows(format_, [("Kar veya Zarar Tablosu", rows)])
+    assert pd.isna(no_total.iloc[0].ytd_operating_profit)
+
+
+@pytest.mark.parametrize("format_", ["html", "legacy"])
+def test_a9_new_label_still_requires_tl_unit_evidence(format_):
+    with pytest.warns(UserWarning, match="ytd_operating_profit.*unverified unit"):
+        got = item_rows(format_, [("Kar veya Zarar Tablosu", [("Esas Faaliyet Kârı", 7, 6)])], currency="USD")
+    assert pd.isna(got.iloc[0].ytd_operating_profit)
