@@ -21,6 +21,12 @@ def history():
         "ytd_revenue": [10.0, 0.025, 45.0, 70.0, 12.0],
         "cash": [1.0, 0.005, np.nan, 8.0, 9.0],
     })
+    # Evidence from the fictional originals, not inferred by the library from their TL scale.
+    rows["period_start"] = [f"{y}-01-01" for y in rows.year]
+    rows["period_end"] = [panel.quarter_end(y, q).strftime("%Y-%m-%d") for y, q in zip(rows.year, rows.quarter)]
+    rows["measurement_basis"] = "TRY:nominal"
+    rows["comparison_scope"] = "TEST:unchanged-group"
+    rows["comparison_ref"] = [f"fixture-{n}#nominal-and-period" for n in rows.notification_id]
     times = {
         10: "2025-05-02T12:00:00+03:00",
         20: "2025-08-02T12:00:00+03:00",
