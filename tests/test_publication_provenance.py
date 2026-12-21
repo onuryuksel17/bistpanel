@@ -158,3 +158,33 @@ def test_turkish_legacy_fractional_release_survives_earlier_mapping_and_utc(help
 def test_no_helper_can_publish_a_whole_quarter_before_it_has_ended(helper):
     with pytest.raises(ValueError, match="precedes"):
         helper(pd.DataFrame([record()]), {41: "2024-02-15T12:00:00"}, "2024-02-15T12:00:00")
+
+
+@pytest.mark.parametrize("helper", [panel.filings_as_of, panel.quarterly_panel_as_of])
+@pytest.mark.parametrize("origin,target", [("UTC", "Europe/Istanbul"), ("Europe/Istanbul", "UTC"), ("UTC", "Asia/Tokyo")])
+def test_tz_conversion_cannot_turn_a_display_day_into_proof_of_an_intraday_release(helper, origin, target):
+    day = pd.Timestamp("2024-06-25").tz_localize(origin)
+    for displayed in (day, day.tz_convert(target)):
+        assert displayed.value == day.value
+        data = pd.DataFrame([record(published=displayed)])
+        with pytest.raises(ValueError, match="timestamp"):
+            helper(data, {}, "2024-06-25T10:00:00+03:00")
+        assert helper(data, {}, "2024-06-25T23:59:59+03:00", allow_estimated_publication=True).empty
+        assert helper(data, {}, "2024-06-26T00:00:00+03:00", allow_estimated_publication=True).publication_date_source.item() == "estimate"
+        actual = day  # Independent evidence for this same instant, including true civil midnight.
+        assert helper(data.assign(published_at=actual), {}, actual).published_at.item() == actual
+        assert helper(data, {41: actual}, actual).published_at.item() == actual
+
+@pytest.mark.parametrize("helper", [panel.filings_as_of, panel.quarterly_panel_as_of])
+@pytest.mark.parametrize("zone", ["Europe/Istanbul", "UTC"])
+def test_untagged_typed_clock_can_veto_backdating_but_is_not_proof_of_release(helper, zone):
+    clock = pd.Timestamp("2024-06-25T17:48:00+03:00").tz_convert(zone)
+    data = pd.DataFrame([record(published=clock)])
+    with pytest.raises(ValueError, match="timestamp"):
+        helper(data, {}, "2024-06-25T19:00:00")
+    with pytest.raises(ValueError, match="contradict"):
+        helper(data, {41: "2024-06-25T09:00:00"}, "2024-06-25T10:00:00")
+    assert helper(data, {41: clock}, clock).published_at.item() == clock
+    # An explicitly labelled estimate must never veto an independently known actual release.
+    approximate = data.assign(publication_date_source="estimate")
+    assert helper(approximate, {41: "2024-06-25T09:00:00"}, "2024-06-25T10:00:00").publication_date_source.item() == "actual"
