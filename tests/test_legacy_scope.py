@@ -30,11 +30,11 @@ def test_conflicting_legacy_scope_is_not_extracted_as_one_filing(scope_rows):
 
 
 @pytest.mark.parametrize(("scope_rows", "bracket", "expected"), [
-    ([("Konsolide", "KONSOLİDE "), (" konsolide ", "Konsolide")], "Konsolide", "Konsolide"),
-    ([("Solo", "Konsolide Olmayan"), ("SOLO", "")], "Solo", "Solo"),
-    ([("Konsolide", ""), None], "SENTETİK", "Konsolide"),
+    ([("Konsolide", "KONSOLİDE "), (" konsolide ", "Konsolide")], "Konsolide", "consolidated"),
+    ([("Solo", "Konsolide Olmayan"), ("SOLO", "")], "Solo", "solo"),
+    ([("Konsolide", ""), None], "SENTETİK", "consolidated"),
     ([None, None], "SENTETİK", None),
-    ([None, None], "Konsolide", None),  # do not invent a new output label from the header alone
+    ([None, None], "Konsolide", "consolidated"),  # a recognized bracket is explicit scope evidence
 ])
 def test_consistent_or_absent_legacy_scope_preserves_declared_amounts(scope_rows, bracket, expected):
     raw = legacy.parse_bytes(_filing(scope_rows, bracket=bracket), "MT_SYNTH.xls")
@@ -58,7 +58,7 @@ def test_one_current_scope_kept_without_mislabeling_previous_filing(scopes):
     with pytest.warns(UserWarning, match="previous.*scope"):
         raw = legacy.parse_bytes(_filing(scopes), "MT_SYNTH.xls")
     assert raw.current.tolist() == [100, 7]
-    assert raw.statement_type.unique().tolist() == ["Konsolide"]
+    assert raw.statement_type.unique().tolist() == ["consolidated"]
     assert raw.previous.isna().all() and raw.verified_previous_tl.isna().all()
     assert raw.previous_tl_status.eq("unverified_scope").all()
     assert raw.current_tl_status.eq("ok").all()
@@ -158,7 +158,7 @@ def test_scope_text_in_the_note_column_of_an_ordinary_row_is_not_a_declaration(l
         [label, "Finansal Tablo Türü", cur, prev],
     ]
     raw = legacy.parse_bytes(xlsx_bytes(rows), "MT_SYNTH.xls")
-    assert raw.statement_type.eq("Konsolide").all() and raw.loc[raw.label.eq("TOPLAM VARLIKLAR"), "current"].item() == 163
+    assert raw.statement_type.eq("consolidated").all() and raw.loc[raw.label.eq("TOPLAM VARLIKLAR"), "current"].item() == 163
     if label == "Satış Gelirleri":
         assert raw.loc[raw.label.eq(label), ["current", "previous"]].iloc[0].tolist() == [11, 9]
 
@@ -188,7 +188,7 @@ def test_four_period_income_scope_accepts_repeated_consistent_declarations():
     row = raw.loc[raw.label.eq("Satış Gelirleri")].iloc[0]
     assert row.current == row.verified_current_tl == 120
     assert row.previous == row.verified_previous_tl == 110
-    assert row.statement_type == "Konsolide"
+    assert row.statement_type == "consolidated"
 
 
 def test_four_period_income_scope_still_rejects_a_current_contradiction():
@@ -206,7 +206,7 @@ def test_bank_total_tp_yp_layout_binds_scope_to_total_columns():
     row = raw.loc[raw.label.eq("TOPLAM VARLIKLAR")].iloc[0]
     assert row.current == row.verified_current_tl == 120
     assert row.previous == row.verified_previous_tl == 110
-    assert row.statement_type == "Konsolide"
+    assert row.statement_type == "consolidated"
 
 
 def test_bank_layout_rejects_scope_contradiction_in_an_auxiliary_current_column():

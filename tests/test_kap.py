@@ -39,7 +39,7 @@ def test_legacy_parse(legacy_xlsx):
     assert d.code.iloc[0] == "ABCDE"
     assert d.year.iloc[0] == 2009 and d.quarter.iloc[0] == 1
     assert d.published.iloc[0] == "30.04.2009 18:01:02"
-    assert d.statement_type.iloc[0] == "Konsolide"
+    assert d.statement_type.iloc[0] == "consolidated"
     assert set(d.section) == {"balance", "income", "cashflow"}
 
 
