@@ -22,13 +22,13 @@ import random
 import re
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 import warnings
 import zipfile
 from collections.abc import Callable, Iterable
 from datetime import date, timedelta
-from itertools import groupby
 from pathlib import Path
 
 import numpy as np
@@ -42,13 +42,17 @@ URL = "https://www.borsaistanbul.com/data/thb/{y}/{m}/thb{y}{m}{d}{s}.zip"
 USER_AGENT = "bistpanel (academic research; low request rate)"
 
 #: Output columns of the parser. ``ca``, ``ref``, ``b100`` and ``mkt`` exist only in the CSV era.
-COLUMNS = ["code", "date", "prev", "open", "low", "high", "close", "vwap", "value", "volume", "ca", "ref", "b100", "mkt"]
-COLUMNS += ["zero_close", "session_issue"]
+COLUMNS = ["code", "date", "prev", "open", "low", "high", "close", "vwap", "value", "volume", "ca", "ref", "b100", "mkt", "zero_close", "session_issue"]
 _NUMERIC = ["prev", "open", "low", "high", "close", "vwap", "daily_vwap", "value", "volume", "ref"]
+_MERGED = ["prev", "open", "low", "high", "value", "volume"]
 _CODE = re.compile(r"^[A-Z0-9]{3,6}\.[A-Z]{1,2}$")
+_FILE_RE = re.compile(r"^thb(\d{8})([12])\.zip$")
+_NOTICE_RE = re.compile(r"\b(?:2\.?|IKINCI)\s*SEANS\b.*\b(?:YAPILMAMIS|IPTAL|GERCEKLESMEMIS|ACILMAMIS)")
+_TOTALS = {"", "TOPLAM", "ARA TOPLAM", "GENEL TOPLAM", "BULTEN TOPLAMI", "TOTAL", "SUBTOTAL", "GRAND TOTAL"}
 _CSV_START = "20151130"
 _CACHE = ".thb-validated-v1.json"
 _NO_SECOND = "notice: second session cancelled"
+_RECENT_DAYS = 7
 
 
 class _SessionNotice(ValueError):
@@ -57,6 +61,15 @@ class _SessionNotice(ValueError):
 
 class _SheetConflict(ValueError):
     """Two workbook sheets supply contradictory observations."""
+
+
+def _norm_header(value: object) -> str:
+    """Normalize header/code text to NFC before Turkish ASCII upper-casing."""
+    return ascii_upper(unicodedata.normalize("NFC", str(value)))
+
+
+def _to_numeric(series: pd.Series) -> pd.Series:
+    return pd.to_numeric(series.astype(str).str.strip().str.replace(",", ".", regex=False), errors="coerce")
 
 
 # --------------------------------------------------------------------------- download
@@ -80,9 +93,8 @@ def _read_bulletin_member(archive: zipfile.ZipFile) -> pd.DataFrame:
                 raise ValueError(f"unreadable bulletin {kind} ({type(exc).__name__})") from exc
             # A summary/footer is not evidence of an instrument. Keep original rows unchanged,
             # and do not require equity-only codes or a nonmissing trade/price.
-            totals = {"", "TOPLAM", "ARA TOPLAM", "GENEL TOPLAM", "TOTAL", "SUBTOTAL", "GRAND TOTAL"}
-            codes = rows["code"].dropna().map(ascii_upper).str.rstrip(" :") if not rows.empty else ()
-            if not any(code not in totals for code in codes):
+            codes = rows["code"].dropna().map(_norm_header).str.rstrip(" :") if not rows.empty else ()
+            if not any(code not in _TOTALS for code in codes):
                 raise ValueError(f"empty or unrecognized bulletin {kind}: no instrument rows")
             return rows
         except _SheetConflict:
@@ -163,10 +175,11 @@ def _inspect_cache(dest: Path, key: str, entries: dict) -> tuple[dict[int, Path]
     return healthy, invalid
 
 
-def _retire_invalid_siblings(invalid: list[Path], replaced: Path | None = None) -> None:
+def _retire_invalid_siblings(invalid: list[Path], replaced: set[Path] | Path | None = None) -> None:
     """Only after a good session is available, preserve stale siblings outside parse_dir's ZIP glob."""
+    skip = {replaced} if isinstance(replaced, Path) else (replaced or set())
     for path in invalid:
-        if path != replaced:
+        if path not in skip:
             fd, backup = tempfile.mkstemp(prefix=path.name + ".invalid-", dir=path.parent)
             os.close(fd)
             try:
@@ -218,14 +231,13 @@ def download(
 ) -> dict:
     """Download daily bulletins for business days in ``[start, end]`` into ``dest``.
 
-    Days with a readable cached bulletin and known non-trading days (``dest/missing.txt``) are skipped, so the
-    function can be re-run to resume. A custom fetch returns a readable bulletin ZIP on
-    success, None only for confirmed absence, or 'FAIL' for uncertain retrieval.
-    The default fetcher recognizes HTTP 404 as absence; unrecognized response bodies,
-    network errors and other HTTP statuses are not negative-cached. Both session
-    variants must be confirmed absent. If an old invalid session has a usable sibling,
-    its bytes are preserved in a distinct ``.invalid-*`` file outside the parser glob.
-    Please keep the waits: the archive is a public service.
+    Days with a complete readable cached bulletin and known non-trading days (``dest/missing.txt``)
+    are skipped, so the function can be re-run to resume. In the Excel era (before 30 November 2015),
+    both sessions are downloaded whenever available so daily OHLC, volume and value can be merged
+    accurately; single-session days confirmed by a 404 or cancellation notice are remembered in the
+    validation cache. Recent 404s (within the last 7 calendar days) are not persisted to ``missing.txt``.
+    A custom fetch returns a readable bulletin ZIP on success, None only for confirmed absence, or
+    'FAIL' for uncertain retrieval. Please keep the waits: the archive is a public service.
 
     Returns a summary dict with counts of ``downloaded``, ``missing``, ``skipped`` and ``failed`` days.
     """
@@ -233,51 +245,135 @@ def download(
     dest.mkdir(parents=True, exist_ok=True)
     miss_file = dest / "missing.txt"
     missing = set(miss_file.read_text().split()) if miss_file.exists() else set()
+    missing_changed = False
+    cache = _load_cache(dest)
+    initial_cache_json = json.dumps(cache, sort_keys=True)
+    recent_after = date.today() - timedelta(days=_RECENT_DAYS)
     out = {"downloaded": 0, "missing": 0, "skipped": 0, "failed": 0}
+
+    def _fetch_session(t: pd.Timestamp, key: str, session: int) -> tuple[str, bytes | None]:
+        url = URL.format(y=t.strftime("%Y"), m=t.strftime("%m"), d=t.strftime("%d"), s=session)
+        try:
+            b = fetch(url)
+        except urllib.error.HTTPError as exc:  # injected fetcher may raise rather than classify
+            b = None if exc.code == 404 else "FAIL"
+        except (OSError, http.client.HTTPException):
+            b = "FAIL"
+        time.sleep(random.uniform(min_wait, max_wait))
+        if b is None:
+            return "absent", None
+        if b == _NO_SECOND:
+            return ("absent", None) if session == 2 else ("failed", None)
+        # The default fetcher already checked the member while deciding whether to retry.
+        reason = None if fetch is _fetch and isinstance(b, bytes) else _zip_problem(b)
+        if reason == _NO_SECOND and session == 2:
+            return "absent", None
+        if reason is not None:
+            log.warning("Bulletin %s session %s: %s", key, session, reason)
+            return "failed", None
+        return "ok", b
+
     for t in pd.bdate_range(start, end):
         key = t.strftime("%Y%m%d")
+        is_recent = t.date() > recent_after
         if key in missing:
-            out["skipped"] += 1
+            if not is_recent:
+                out["skipped"] += 1
+                continue
+            missing.discard(key)
+            missing_changed = True
+        healthy, invalid = _inspect_cache(dest, key, cache)
+
+        if key >= _CSV_START:
+            if healthy:
+                _retire_invalid_siblings(invalid)
+                out["skipped"] += 1
+                continue
+            got: bool | None = False
+            for s in (1, 2):
+                status, body = _fetch_session(t, key, s)
+                if status == "absent":
+                    continue
+                if status == "failed":
+                    got = None
+                    break
+                target = dest / f"thb{key}{s}.zip"
+                target.write_bytes(body)
+                cache[target.name] = _stamp(target)
+                _retire_invalid_siblings(invalid, replaced=target)
+                got = True
+                break
+            if got is True:
+                out["downloaded"] += 1
+            elif got is None:
+                log.warning("Bulletin %s not confirmed; left retryable for a subsequent run", key)
+                out["failed"] += 1
+            else:
+                out["missing"] += 1
+                if not is_recent:
+                    missing.add(key)
+                    missing_changed = True
             continue
-        healthy, invalid = _inspect_cache(dest, key)
-        if healthy:
+
+        # Excel era (before 2015-11-30): try session 2 then session 1, retaining both when present.
+        s1_single = 1 in healthy and cache.get(healthy[1].name) == _stamp(healthy[1], single=True)
+        if (1 in healthy and 2 in healthy) or s1_single:
             _retire_invalid_siblings(invalid)
             out["skipped"] += 1
             continue
-        got: bool | None = False
-        # up to 2016 the end-of-day file is session 2; afterwards there is a single session (1)
-        for s in ((2, 1) if t.year <= 2016 else (1, 2)):
-            url = URL.format(y=t.strftime("%Y"), m=t.strftime("%m"), d=t.strftime("%d"), s=s)
-            try:
-                b = fetch(url)
-            except urllib.error.HTTPError as exc:  # injected fetcher may raise rather than classify
-                b = None if exc.code == 404 else "FAIL"
-            except (OSError, http.client.HTTPException):
-                b = "FAIL"
-            time.sleep(random.uniform(min_wait, max_wait))
-            if b is None:  # only affirmative absence lets us try another session or record the day
-                continue
-            # The default fetcher already checked the member while deciding whether to retry.
-            reason = None if fetch is _fetch and isinstance(b, bytes) else _zip_problem(b)
-            if reason is not None:
-                log.warning("Bulletin %s session %s: %s", key, s, reason)
-                got = None
-                break
-            target = dest / f"thb{key}{s}.zip"
-            target.write_bytes(b)
-            _retire_invalid_siblings(invalid, replaced=target)
-            got = True
-            break
-        if got is True:
+
+        downloaded_any = False
+        replaced: set[Path] = set()
+        if 2 in healthy:
+            s2_status = "cached"
+        else:
+            s2_status, b2 = _fetch_session(t, key, 2)
+            if s2_status == "ok":
+                target = dest / f"thb{key}2.zip"
+                target.write_bytes(b2)
+                cache[target.name] = _stamp(target)
+                healthy[2] = target
+                replaced.add(target)
+                downloaded_any = True
+
+        if 1 in healthy:
+            s1_status = "cached"
+        else:
+            s1_status, b1 = _fetch_session(t, key, 1)
+            if s1_status == "ok":
+                target = dest / f"thb{key}1.zip"
+                target.write_bytes(b1)
+                cache[target.name] = _stamp(target, single=(s2_status == "absent"))
+                healthy[1] = target
+                replaced.add(target)
+                downloaded_any = True
+
+        if 1 in healthy and s2_status == "absent":
+            cache[healthy[1].name] = _stamp(healthy[1], single=True)
+        if healthy:
+            _retire_invalid_siblings(invalid, replaced=replaced)
+
+        if downloaded_any:
             out["downloaded"] += 1
-        elif got is None:
+        elif 1 in healthy and s2_status == "absent":
+            out["skipped"] += 1
+        elif s2_status == "absent" and s1_status == "absent":
+            out["missing"] += 1
+            if not is_recent:
+                missing.add(key)
+                missing_changed = True
+        else:
             log.warning("Bulletin %s not confirmed; left retryable for a subsequent run", key)
             out["failed"] += 1
-        else:
-            out["missing"] += 1
-            missing.add(key)
-            with miss_file.open("a") as f:
-                f.write(key + "\n")
+
+    if missing_changed:
+        if missing:
+            _write_text(miss_file, "\n".join(sorted(missing)) + "\n")
+        elif miss_file.exists():
+            miss_file.unlink()
+    cache_json = json.dumps(cache, sort_keys=True)
+    if cache_json != initial_cache_json:
+        _write_text(dest / _CACHE, cache_json + "\n")
     return out
 
 
@@ -285,7 +381,7 @@ def download(
 def _map_columns(header: Iterable) -> dict[str, int]:
     m: dict[str, int] = {}
     for j, h in enumerate(header):
-        h = ascii_upper(h)
+        h = _norm_header(h)
         if "KODU" in h and "code" not in m:
             m["code"] = j
         elif "ONCEKI KAPANIS" in h:
@@ -298,6 +394,8 @@ def _map_columns(header: Iterable) -> dict[str, int]:
             m["high"] = j
         elif h.startswith("KAPANIS FIYATI") and "close" not in m:
             m["close"] = j
+        elif h.startswith("GUNLUK AGIRLIKLI ORTALAMA") and "daily_vwap" not in m:
+            m["daily_vwap"] = j
         elif h.startswith("AGIRLIKLI ORTALAMA") and "vwap" not in m:
             m["vwap"] = j
         elif h.startswith("TOPLAM ISLEM HACMI"):
@@ -307,20 +405,73 @@ def _map_columns(header: Iterable) -> dict[str, int]:
     return m
 
 
+def _merge_sheet_copies(combined: pd.DataFrame) -> pd.DataFrame:
+    """Merge duplicate rows from complementary workbook sheets; raise on any conflict."""
+    combined = combined.copy()
+    combined["code"] = combined["code"].astype(str).str.strip()
+    if not combined["code"].duplicated().any():
+        return combined
+    for col in _NUMERIC:
+        if col in combined:
+            combined[col] = _to_numeric(combined[col])
+    merged_rows = []
+    for code, grp in combined.groupby("code", sort=False):
+        if len(grp) == 1:
+            merged_rows.append(grp.iloc[0].to_dict())
+            continue
+        row: dict[str, object] = {"code": code}
+        for col in combined.columns:
+            if col in ("code", "sheet"):
+                continue
+            vals = grp[col].dropna()
+            if vals.empty:
+                row[col] = np.nan
+            elif col in _NUMERIC:
+                arr = vals.to_numpy(dtype=float)
+                if not np.all(np.isclose(arr, arr[0], rtol=1e-9, atol=1e-9)):
+                    raise _SheetConflict(f"conflicting duplicate sheet rows for {code} ({col})")
+                row[col] = float(arr[0])
+            else:
+                uniq = vals.astype(str).str.strip().unique()
+                if len(uniq) > 1:
+                    raise _SheetConflict(f"conflicting duplicate sheet rows for {code} ({col})")
+                row[col] = vals.iloc[0]
+        if "sheet" in combined.columns:
+            sheets = grp["sheet"].dropna().astype(str).tolist()
+            primary = next((name for name in sheets if not name.strip().endswith("(2)")), sheets[0] if sheets else "")
+            row["sheet"] = primary
+        merged_rows.append(row)
+    return pd.DataFrame(merged_rows, columns=combined.columns)
+
+
 def _parse_excel(b: bytes) -> pd.DataFrame:
     out = []
+    nonempty: list[str] = []
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         sheets = pd.read_excel(io.BytesIO(b), sheet_name=None, header=None)
     for name, v in sheets.items():
         if str(name).strip().upper().startswith("BDTSP"):  # off-exchange block sales, not prices
             continue
-        s = v.astype(str)
-        is_hdr = s.apply(lambda c: c.str.contains("KAPANI", na=False)).any(axis=1)
+        if v.empty:
+            continue
+        s = v.apply(lambda col: col.map(lambda x: "" if pd.isna(x) else str(x)))
+        u = v.apply(lambda col: col.map(lambda x: "" if pd.isna(x) else _norm_header(x)))
+        is_hdr = u.apply(lambda col: col.str.contains("KAPANI", na=False)).any(axis=1)
         if not is_hdr.any():
+            for cell in u.to_numpy().ravel():
+                if cell:
+                    nonempty.append(cell)
+                    if len(nonempty) > 8:
+                        break
             continue
         m = _map_columns(v.loc[is_hdr.idxmax()].tolist())
         if "code" not in m or "close" not in m:
+            for cell in u.to_numpy().ravel():
+                if cell:
+                    nonempty.append(cell)
+                    if len(nonempty) > 8:
+                        break
             continue
         r = v[s[m["code"]].str.strip().str.match(_CODE)]
         if r.empty:
@@ -328,15 +479,25 @@ def _parse_excel(b: bytes) -> pd.DataFrame:
         d = pd.DataFrame({c: r[j].values for c, j in m.items()})
         d["sheet"] = str(name)
         out.append(d)
-    return pd.concat(out, ignore_index=True) if out else pd.DataFrame()
+    if not out:
+        if 1 <= len(nonempty) <= 5 and _NOTICE_RE.search(" ".join(nonempty)):
+            raise _SessionNotice(_NO_SECOND)
+        return pd.DataFrame()
+    return _merge_sheet_copies(pd.concat(out, ignore_index=True))
 
 
 def _parse_csv(b: bytes, *, require_header: bool = False) -> pd.DataFrame:
-    txt = b[3:].decode("utf-8") if b[:3] == b"\xef\xbb\xbf" else b.decode("utf-8", errors="replace")
+    raw = b[3:] if b[:3] == b"\xef\xbb\xbf" else b
+    try:
+        txt = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        txt = raw.decode("cp1254")
     lines = txt.splitlines()
+    if not lines:
+        raise ValueError("empty bulletin CSV")
     # line 0: Turkish header, line 1: English header, then data
     d = pd.read_csv(io.StringIO("\n".join([lines[0]] + lines[2:])), sep=";", dtype=str)
-    d.columns = [ascii_upper(c) for c in d.columns]
+    d.columns = [_norm_header(c) for c in d.columns]
     if require_header and not {"ISLEM KODU", "KAPANIS FIYATI"}.issubset(d.columns):
         raise ValueError("unrecognized bulletin CSV header")
 
@@ -359,44 +520,189 @@ def parse_bytes(b: bytes, member_name: str, date: pd.Timestamp | str) -> pd.Data
     return _with_date_and_numbers(d, date)
 
 
-def _with_date_and_numbers(d: pd.DataFrame, date: pd.Timestamp | str) -> pd.DataFrame:
+def _with_date_and_numbers(d: pd.DataFrame, date: pd.Timestamp | str, *, session: int | None = None) -> pd.DataFrame:
     if d.empty:
         return d
+    d = d.copy()
     d["code"] = d["code"].astype(str).str.strip()
     d["date"] = pd.Timestamp(date)
     for c in _NUMERIC:
         if c in d:
-            d[c] = pd.to_numeric(d[c].astype(str).str.replace(",", ".", regex=False), errors="coerce")
+            d[c] = _to_numeric(d[c])
+    if "close" in d:
+        zero = d["close"].eq(0)
+        d["zero_close"] = zero
+        d.loc[zero, "close"] = np.nan
+    else:
+        d["zero_close"] = False
+    if session is not None:
+        d["session"] = session
     return d
 
 
 def parse_zip(path: str | os.PathLike) -> pd.DataFrame:
-    """Parse one ``thbYYYYMMDD{s}.zip`` file. The trading date is taken from the file name."""
+    """Parse one ``thbYYYYMMDD{s}.zip`` file. The trading date and session are taken from the file name."""
     path = Path(path)
-    date = pd.Timestamp(path.name[3:11])
+    match = _FILE_RE.match(path.name)
+    day_str = match.group(1) if match else path.name[3:11]
+    session = int(match.group(2)) if match else (int(path.name[11]) if len(path.name) >= 12 and path.name[11] in "12" else None)
     with zipfile.ZipFile(path) as z:
         rows = _read_bulletin_member(z)
-    return _with_date_and_numbers(rows, date)
+    return _with_date_and_numbers(rows, pd.Timestamp(day_str), session=session)
+
+
+def _merge_excel_day(
+    s1: pd.DataFrame | None,
+    s2: pd.DataFrame | None,
+    *,
+    confirmed_single: bool,
+    day: pd.Timestamp,
+) -> pd.DataFrame:
+    """Combine up to two Excel sessions into one daily row per instrument; fail closed on gaps or mismatches."""
+    def _val(row: pd.Series | None, col: str) -> float:
+        if row is None or col not in row.index:
+            return np.nan
+        return row[col]
+
+    if s1 is not None and s2 is None:
+        d = s1.copy()
+        d["date"] = day
+        if confirmed_single:
+            if "daily_vwap" in d:
+                d["vwap"] = d["daily_vwap"].combine_first(d["vwap"]) if "vwap" in d else d["daily_vwap"]
+            d["session_issue"] = np.nan
+        else:
+            for col in (*_MERGED, "close", "vwap"):
+                d[col] = np.nan
+            d["zero_close"] = False
+            d["session_issue"] = "missing_second_session"
+        return d.drop(columns=["daily_vwap", "session"], errors="ignore")
+
+    if s1 is None and s2 is not None:
+        d = s2.copy()
+        d["date"] = day
+        for col in _MERGED:
+            d[col] = np.nan
+        d["vwap"] = d["daily_vwap"] if "daily_vwap" in d else np.nan
+        d["session_issue"] = "missing_first_session"
+        return d.drop(columns=["daily_vwap", "session"], errors="ignore")
+
+    assert s1 is not None and s2 is not None
+    m1 = s1.drop_duplicates("code").set_index("code")
+    m2 = s2.drop_duplicates("code").set_index("code")
+    codes = list(dict.fromkeys([*m1.index.tolist(), *m2.index.tolist()]))
+    records = []
+    for code in codes:
+        r1 = m1.loc[code] if code in m1.index else None
+        r2 = m2.loc[code] if code in m2.index else None
+        sheet = r2["sheet"] if (r2 is not None and "sheet" in r2.index) else (r1["sheet"] if (r1 is not None and "sheet" in r1.index) else np.nan)
+        rec: dict[str, object] = {
+            "code": code, "date": day, "prev": np.nan, "open": np.nan, "low": np.nan, "high": np.nan,
+            "close": np.nan, "vwap": np.nan, "value": np.nan, "volume": np.nan,
+            "zero_close": False, "session_issue": np.nan,
+        }
+        if pd.notna(sheet):
+            rec["sheet"] = sheet
+
+        if r2 is None:
+            rec["session_issue"] = "missing_second_session"
+        elif r1 is None:
+            rec["close"] = _val(r2, "close")
+            rec["vwap"] = _val(r2, "daily_vwap")
+            rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
+            rec["session_issue"] = "missing_first_session"
+        else:
+            rec["close"] = _val(r2, "close")
+            rec["vwap"] = _val(r2, "daily_vwap")
+            rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
+            c1, p2 = _val(r1, "close"), _val(r2, "prev")
+            matched = pd.notna(c1) and pd.notna(p2) and c1 > 0 and p2 > 0 and bool(np.isclose(p2, c1, rtol=1e-6, atol=1e-6))
+            if not matched:
+                rec["session_issue"] = "session_mismatch"
+            else:
+                rec["prev"] = _val(r1, "prev")
+                rec["open"] = _val(r1, "open")
+                l1, l2 = _val(r1, "low"), _val(r2, "low")
+                h1, h2 = _val(r1, "high"), _val(r2, "high")
+                v1, v2 = _val(r1, "value"), _val(r2, "value")
+                q1, q2 = _val(r1, "volume"), _val(r2, "volume")
+                rec["low"] = min(l1, l2) if pd.notna(l1) and pd.notna(l2) else np.nan
+                rec["high"] = max(h1, h2) if pd.notna(h1) and pd.notna(h2) else np.nan
+                rec["value"] = (v1 + v2) if pd.notna(v1) and pd.notna(v2) else np.nan
+                rec["volume"] = (q1 + q2) if pd.notna(q1) and pd.notna(q2) else np.nan
+        records.append(rec)
+    return pd.DataFrame(records)
 
 
 def parse_dir(
     folder: str | os.PathLike, limit: int | None = None, equities_only: bool = False
 ) -> tuple[pd.DataFrame, list[tuple[str, str]]]:
-    """Parse every bulletin zip in ``folder``.
+    """Parse every bulletin zip in ``folder`` into one row per instrument and trading day.
 
     Returns ``(table, errors)``. With ``equities_only=True`` only ``.E`` instruments (shares) are kept.
-    Duplicate (code, date) rows, e.g. from two sessions, keep the first occurrence.
+    In the Excel era (before 30 November 2015), session 1 and session 2 archives for the same day are
+    merged per instrument when continuity holds (``s2.prev == s1.close``); missing sessions or mismatches
+    fail closed with ``NA`` and ``session_issue``. ``limit`` bounds the number of trading days read.
     """
-    files = sorted(Path(folder).glob("thb*.zip"))[:limit]
+    folder = Path(folder)
+    cache = _load_cache(folder)
+    grouped: dict[str, list[Path]] = {}
+    for f in sorted(folder.glob("thb*.zip")):
+        m = _FILE_RE.match(f.name)
+        key = m.group(1) if m else f.name[3:11]
+        grouped.setdefault(key, []).append(f)
+    day_items = list(grouped.items())[:limit]
+
     parts, bad = [], []
-    for f in files:
-        try:
-            parts.append(parse_zip(f))
-        except Exception as e:  # keep going; report at the end
-            bad.append((str(f), repr(e)))
+    for key, paths in day_items:
+        if key >= _CSV_START:
+            day_parts = []
+            for f in paths:
+                try:
+                    df = parse_zip(f).drop(columns=["daily_vwap", "session"], errors="ignore")
+                    df["session_issue"] = np.nan
+                    day_parts.append(df)
+                except Exception as e:  # keep going; report at the end
+                    bad.append((str(f), repr(e)))
+            if day_parts:
+                parts.append(pd.concat(day_parts, ignore_index=True).drop_duplicates(["code", "date"]))
+            continue
+
+        by_session: dict[int, Path] = {}
+        for f in paths:
+            m = _FILE_RE.match(f.name)
+            sess = int(m.group(2)) if m else (int(f.name[11]) if len(f.name) >= 12 and f.name[11] in "12" else 2)
+            by_session[sess] = f
+        f1, f2 = by_session.get(1), by_session.get(2)
+        s1 = s2 = None
+        notice_s2 = False
+        if f1 is not None:
+            try:
+                s1 = parse_zip(f1)
+            except Exception as e:
+                bad.append((str(f1), repr(e)))
+        if f2 is not None:
+            try:
+                s2 = parse_zip(f2)
+            except _SessionNotice as e:
+                notice_s2 = True
+                if f1 is None:
+                    bad.append((str(f2), repr(e)))
+            except Exception as e:
+                bad.append((str(f2), repr(e)))
+        confirmed_single = notice_s2 or (f1 is not None and cache.get(f1.name) == _stamp(f1, single=True))
+        if s1 is not None or s2 is not None:
+            parts.append(_merge_excel_day(s1, s2, confirmed_single=confirmed_single, day=pd.Timestamp(key)))
+
     if not parts:
         return pd.DataFrame(columns=COLUMNS), bad
-    out = pd.concat(parts, ignore_index=True).drop_duplicates(["code", "date"])
+    out = pd.concat(parts, ignore_index=True)
+    if "zero_close" in out:
+        out["zero_close"] = out["zero_close"].fillna(False).astype(bool)
+    else:
+        out["zero_close"] = False
+    if "session_issue" not in out:
+        out["session_issue"] = np.nan
     if equities_only:
         out = out[out["code"].str.endswith(".E")]
     return out.reset_index(drop=True), bad
