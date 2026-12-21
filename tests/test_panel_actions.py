@@ -15,6 +15,17 @@ def _items(rows):
     return d
 
 
+def _comparable(rows):
+    # These invented calendar-year reports explicitly state nominal TL on one
+    # unchanged reporting perimeter and have actual (not statutory) release times.
+    d = _items(rows)
+    ends = [panel.quarter_end(y, q) for y, q in zip(d.year, d.quarter)]
+    return d.assign(statement_type="group", comparison_scope="ABCDE:group-A", measurement_basis="TRY:nominal",
+                    comparison_ref=[f"fixture-{i}#accounting-note" for i in range(len(d))],
+                    period_start=[f"{y}-01-01" for y in d.year], period_end=[t.strftime("%Y-%m-%d") for t in ends],
+                    published=[(t + pd.Timedelta(days=29)).strftime("%d.%m.%Y 13:00:00") for t in ends])
+
+
 def test_publication_date():
     assert panel.publication_date("28.08.2009 15:41:24", 2009, 2) == pd.Timestamp("2009-08-28")
     assert panel.publication_date("", 2019, 1) == pd.Timestamp("2019-03-31") + pd.Timedelta(days=60)
@@ -26,7 +37,7 @@ def test_quarterly_flows_and_ttm():
     for y in (2018, 2019):
         for q in (1, 2, 3, 4):
             rows.append(["ABCDE", y, q, "kap_html", "", 1000, 100, 100 * q, 10 * q, 0, 5 * q])
-    p = panel.quarterly_panel(_items(rows)).set_index(["year", "quarter"])
+    p = panel.quarterly_panel(_comparable(rows)).set_index(["year", "quarter"])
     assert p.loc[(2019, 2), "q_revenue"] == 100
     assert p.loc[(2018, 4), "ttm_revenue"] == 400       # Q4: TTM = fiscal year
     assert p.loc[(2019, 3), "ttm_revenue"] == 400       # rolling four quarters
@@ -40,7 +51,7 @@ def test_ttm_uses_ytd_identity_for_semiannual_reporters():
         ["ABCDE", 2018, 4, "kap_html", "", 1000, 100, 400, 0, 0, 1],
         ["ABCDE", 2019, 2, "kap_html", "", 1000, 100, 260, 0, 0, 1],
     ]
-    p = panel.quarterly_panel(_items(rows)).set_index(["year", "quarter"])
+    p = panel.quarterly_panel(_comparable(rows)).set_index(["year", "quarter"])
     # TTM(2019H1) = YTD(2019H1) + FY2018 - YTD(2018H1) = 260 + 400 - 180
     assert p.loc[(2019, 2), "ttm_revenue"] == 480
     assert (2019, 1) not in p.index  # quarters without a balance sheet are dropped
@@ -52,7 +63,7 @@ def test_duplicate_filings_prefer_primary_then_latest():
         ["ABCDE", 2008, 4, "kap_legacy", "01.03.2009 10:00:00", 1000, 100, 400, 40, 0, 4],
         ["ABCDE", 2008, 4, "kap_legacy", "15.04.2009 10:00:00", 1010, 100, 400, 40, 0, 4],
     ]
-    p = panel.quarterly_panel(_items(rows))
+    p = panel.quarterly_panel(_items(rows).assign(statement_type="group", source_file=["previous", "original", "amendment"]))
     assert p.total_assets.iloc[0] == 1010
     assert p.published.iloc[0] == pd.Timestamp("2009-04-15")
 
