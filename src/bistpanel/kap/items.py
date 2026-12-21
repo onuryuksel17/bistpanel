@@ -20,7 +20,7 @@ from numbers import Integral, Real
 import numpy as np
 import pandas as pd
 
-from .._text import ascii_upper, norm_label
+from .._text import ascii_upper, norm_label, number_status
 
 
 def _header_key(value):
@@ -93,10 +93,10 @@ def _flow_window(label, role, year, quarter):
 _EVIDENCE = ["verified_current_tl", "current_tl_status", "verified_previous_tl", "previous_tl_status"]
 
 
-def _tl_observation(raw, normalized, proven):
+def _tl_observation(raw, normalized, proven, *, token=None):
     """Describe an A0 parser amount; a zero is not exempt from the proof requirement."""
     if np.isnan(raw):
-        return np.nan, "missing"
+        return np.nan, number_status(token, raw)
     if not proven:
         return np.nan, "unverified_unit"
     if not np.isfinite(normalized):
