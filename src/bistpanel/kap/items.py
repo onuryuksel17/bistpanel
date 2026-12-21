@@ -201,17 +201,29 @@ def _first(d, rx, col, after=None, before=None):
 
 # Full-label matches, not "contains": finance-before-tax, operating cash before
 # interest/tax, notes and investing subtotals are different financial measures.
-_OPERATING_PROFIT = r"(?:ESAS )?FAALIYET KARI *(?:\( *ZARARI *\)|/ *ZARARI)"
-_CFO = r"(?:A[.)] *)?ISLETME FAALIYETLERINDEN (?:NAKIT AKISLARI|(?:KAYNAKLANAN|SAGLANAN) NET NAKIT)"
+_BIPOLAR = r" *(?:\( *ZARARI *\)|/ *ZARARI)"
+# One numeric note, not an arbitrary parenthesis, year or qualifying subtitle.
+_NOTE_NO = r"(?:(?:DIPNOT|NOT) *:? *)?[1-9][0-9]{0,2}"
+_OP_END = rf"(?: +{_NOTE_NO}| *\[ *{_NOTE_NO} *\]| *\( *{_NOTE_NO} *\)| *[¹²³⁴⁵⁶⁷⁸⁹][⁰¹²³⁴⁵⁶⁷⁸⁹]{{0,2}})? *:?"
+_OPERATING_PROFIT = re.compile(
+    rf"ESAS FAALIYET (?:KARI(?:{_BIPOLAR})?|(?P<loss_only>ZARARI)){_OP_END}"
+    rf"|FAALIYET KARI{_BIPOLAR}"  # preserve the old bipolar spelling; no new legacy aliases
+)
+_CFO = re.compile(r"(?:A[.)] *)?ISLETME FAALIYETLERINDEN (?:NAKIT AKISLARI|(?:KAYNAKLANAN|SAGLANAN) NET NAKIT)")
 
 
 def _reported_total(section, pattern, col, item):
     if section.empty:
         return np.nan
-    # Use the original label, not the debt/notes matcher that strips sub-item
-    # hyphens. Preserve the distinction between a statement total and a child.
-    labels = section.label.map(lambda s: ascii_upper(unicodedata.normalize("NFC", str(s))).replace("Â", "A"))
-    matched = section.loc[labels.str.fullmatch(pattern)]
+    # Do not strip leading sub-item markers. Remember which exact total was a
+    # loss-only label: an unsigned positive magnitude cannot establish a sign.
+    def label_kind(label):
+        m = pattern.fullmatch(_header_key(label).replace("Â", "A"))
+        return None if m is None else (m.lastgroup or "signed")
+
+    kinds = section.label.map(label_kind)
+    selected = kinds.notna()
+    matched = section.loc[selected].assign(total_kind=kinds[selected])
     if matched.empty:
         return np.nan
     verified, status = f"verified_{col}_tl", f"{col}_tl_status"
@@ -231,9 +243,12 @@ def _reported_total(section, pattern, col, item):
                 reason = "inconsistent ok status with missing or nonfinite value"
             else:
                 values = ok_rows[verified].unique()
-                if len(values) == 1:
+                if len(values) != 1:
+                    reason = "conflicting reported total"
+                elif values[0] > 0 and ok_rows.total_kind.eq("loss_only").any():
+                    reason = "ambiguous sign for positive amount on loss-only label"
+                else:
                     return values[0]
-                reason = "conflicting reported total"
     # A batch user needs to find the filing, without logging its values or local file paths.
     keys = ("codes", "notification_id") if "notification_id" in section else ("code", "year", "quarter")
     origin = ", ".join(f"{key}={section[key].iloc[0]}" for key in keys if key in section)
@@ -334,6 +349,8 @@ def extract(lines: pd.DataFrame, value_col: str = "current") -> dict[str, float]
     (as produced by :func:`bistpanel.kap.legacy.parse_bytes` or :func:`bistpanel.kap.html.parse_bytes`).
     Operating profit and operating cash flow also require the explicit TL-unit
     evidence produced by the parsers; reparse older long tables for those items.
+    The operating total retains the reported sign. A positive number on a loss-only
+    label or conflicting signed totals gives a warning and a missing value.
     """
     d = lines.sort_values("row").assign(k=lines["label"].map(norm_label).astype(str))
     bil = d[d.section == "balance"]
