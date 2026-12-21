@@ -256,7 +256,7 @@ def _check_periods(data):
         data[field] = numeric.astype(int)
 
 
-def _whole_filings(d, mapping):
+def _whole_filings(d, mapping=None):
     """Return one existing, complete physical row for each calendar period."""
     d = d.copy().reset_index(drop=True)
     _check_periods(d)
