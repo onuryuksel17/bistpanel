@@ -137,6 +137,25 @@ def test_a_partial_span_in_the_current_column_counts_under_any_label(label, cell
     assert evidence == ["conflict"] and pd.isna(r.ytd_cfo)
 
 
+@pytest.mark.parametrize("label", ["Raporlama Dönemi", "Ait Olduğu Dönem", "Dönem", None])
+@pytest.mark.parametrize("cell", ["6Aylık", "3AYLIK", "6Ay", "Altıaylık", "Bağımsız Denetimden Geçmiş 6Aylık"])
+def test_a_span_written_without_a_space_counts(label, cell):
+    evidence, r = result(income=None, extra=[[label, cell, None]])
+    assert evidence == ["conflict"] and pd.isna(r.ytd_revenue) and pd.isna(r.ytd_cfo)
+
+
+@pytest.mark.parametrize("label", ["Raporlama Dönemi", "Dönem", None])
+@pytest.mark.parametrize("first,second", [
+    ("31.12.2013", "01.07.2013 - 31.12.2013"), ("31.12.2013", "6 Aylık"), ("31.12.2012", "01.07.2013 - 31.12.2013"),
+    ("Denetimden Geçmiş 31.12.2013", "01.07.2013 - 31.12.2013"),
+])
+def test_a_date_does_not_hide_the_partial_span_beside_it(label, first, second):
+    d = legacy.parse_bytes(xlsx_bytes([
+        ["ÖRNEK / TEST , 2013/Yıllık [Solo] 20.02.2014 10:00:00"], ["Bilanço"], HEAD, ["Dönem", "31.12.2013", "31.12.2012"], UNIT,
+        ["TOPLAM VARLIKLAR", 900, 800], ["Gelir Tablosu"], [label, first, second], HEAD, UNIT, ["Hasılat", 150, 90]]), "MT_TEST.xls")
+    assert d.filing_period_evidence.unique().tolist() == ["conflict"] and pd.isna(items.from_legacy(d).iloc[0].ytd_revenue)
+
+
 @pytest.mark.parametrize("amount", [-12104567, 12104567, "12.104.567"])
 def test_an_amount_that_looks_like_a_compact_date_is_an_amount(amount):
     evidence, r = result(extra=[["Cari Dönem Vergi Gideri", amount, 5]])
