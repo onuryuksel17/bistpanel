@@ -32,12 +32,15 @@ def test_only_a_whole_zero_template_yields_to_a_reported_row(label, metric, sect
 
 
 @pytest.mark.parametrize("label,metric", [("BRÜT KAR (ZARAR)", "ytd_gross_profit"), ("DÖNEM KARI (ZARARI)", "ytd_net_income")])
-@pytest.mark.parametrize("pairs", [[(0., 5.), (42., 32.)], [(42., 32.), (0., 5.)], [(0., 5.), (42., 5.)],
-                                  [(42., 32.), (42., 30.)], [(0., None), (42., 32.)], [(None, 0.), (42., 32.)]])
-def test_different_whole_rows_or_partial_missing_are_never_joined(label, metric, pairs):
+@pytest.mark.parametrize("pairs,expected", [
+    ([(0., 5.), (42., 32.)], [None, None]), ([(42., 32.), (0., 5.)], [None, None]), ([(0., 5.), (42., 5.)], [None, 5.]),
+    ([(42., 32.), (42., 30.)], [42., None]), ([(0., None), (42., 32.)], [None, 32.]), ([(None, 0.), (42., 32.)], [42., None]),
+])
+def test_a_conflict_is_judged_in_the_column_being_read(label, metric, pairs, expected):
+    # A22/K45: a disagreement or a blank in the comparative column says nothing about the current one.
     with pytest.warns(UserWarning, match="conflicting.*candidate"):
         found = _pair(_long(label, pairs), metric)
-    assert all(pd.isna(found))
+    assert [None if pd.isna(v) else v for v in found] == expected
 
 
 @pytest.mark.parametrize("pairs,expected", [([(0., 0.)], [0., 0.]), ([(0., 5.)], [0., 5.]),
@@ -113,6 +116,8 @@ def test_revenue_helpers_agree_on_the_whole_filing_candidate(conflict):
 
 
 def test_template_period_net_cannot_obscure_valid_zero_parent_attribution():
-    d = _long(["DÖNEM KARI", "DÖNEM KARI", "Dönem Kârının Dağılımı", "Ana Ortaklık Payları", "Azınlık Payları"],
-              [(0., 0.), (42., 32.), (None, None), (0., 0.), (42., 32.)])
+    d = _long(["DÖNEM KARI", "DÖNEM KARI", "Dönem Kârının Dağılımı", "Ana Ortaklık Payları", "Azınlık Payları",
+               "Toplam Kapsamlı Gelirin Dağılımı", "Ana Ortaklık Payları", "Azınlık Payları"],
+              [(0., 0.), (42., 32.), (None, None), (0., 0.), (42., 32.), (None, None), (0., 0.), (40., 30.)])
+    d = pd.concat([d, _long("Azınlık Payları", [(500., 450.)], "balance").assign(row=90)], ignore_index=True)
     assert _pair(d, "ytd_net_income_parent") == [0., 0.]

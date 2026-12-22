@@ -263,14 +263,57 @@ def _without_zero_templates(rows, columns):
     return rows.loc[~zero]
 
 
+def _unread(rows, col):
+    """Cells that hold something the parser refused. They are not blank, so they still compete."""
+    status = f"{col}_tl_status"
+    if status not in rows:
+        return pd.Series(False, index=rows.index)
+    return rows[col].isna() & ~rows[status].eq("missing").fillna(False).astype(bool)
+
+
 def _candidate_value(source, rows, col, item):
+    # A blank cell offers no amount for this column, whatever its neighbour holds. Only
+    # the column being read can contradict it; the comparative column is judged on its own.
+    unread = _unread(rows, col)
+    rows = rows.loc[rows[col].notna() | unread]
     if len(rows) > 1:
-        columns = _candidate_columns(source, col)
-        rows = _without_zero_templates(rows, columns)
-        if len(rows[columns].drop_duplicates()) > 1:
+        rows = _without_zero_templates(rows, _candidate_columns(source, col))
+        if unread.loc[rows.index].any() or rows[col].nunique() > 1:
             warnings.warn(f"{item}: conflicting financial candidate rows ({col}); left missing", UserWarning, stacklevel=3)
             return np.nan
     return rows[col].iloc[0] if len(rows) and pd.notna(rows[col].iloc[0]) else np.nan
+
+
+def _states_amount(rows, col):
+    """A nonzero or refused amount, as opposed to a blank or zero template line."""
+    return bool((rows[col].notna() & rows[col].ne(0)).any() or _unread(rows, col).any())
+
+
+def _gross_profit(gel, keys, col):
+    gross = r"BRUT KAR(?:I)?(?: *\( *ZARAR(?:I)? *\)| */ *ZARAR(?:I)?| VEYA ZARAR(?:I)?)?"
+    total = gel.loc[keys.str.fullmatch(gross)]
+    trading = gel.loc[keys.str.fullmatch(r"TICARI FAALIYETLERDEN " + gross)]
+    if total.empty:
+        return _candidate_value(gel, trading, col, "ytd_gross_profit")
+    if _states_amount(total, col) or not _states_amount(trading, col):
+        return _candidate_value(gel, total, col, "ytd_gross_profit")
+    # The full total is an unfilled template line. The trading subtotal equals it only
+    # when the financial-sector line adds nothing of its own.
+    value = _candidate_value(gel, trading, col, "ytd_gross_profit")
+    finance = gel.loc[keys.str.fullmatch(r"FINANS SEKTORU FAALIYETLERINDEN " + gross)]
+    if pd.notna(value) and _states_amount(finance, col) and _candidate_value(gel, finance, col, "ytd_gross_profit") != value:
+        warnings.warn(f"ytd_gross_profit: blank total beside trading and financial-sector subtotals ({col}); left missing",
+                      UserWarning, stacklevel=3)
+        return np.nan
+    return value
+
+
+def _revenue(gel, col):
+    # The 2009-2013 workbook puts the whole P&L under "Kapsamlı Gelir Tablosu". HTML
+    # filings keep separate statements, as does reported_revenue.
+    html = any(k in gel and gel[k].notna().any() for k in ("codes", "notification_id"))
+    source = gel.loc[gel.section.eq("income")] if html else gel
+    return _candidate_value(source, source.loc[source.k.str.fullmatch(_REVENUE)], col, "ytd_revenue")
 
 
 def _first(d, rx, col, after=None, before=None):
@@ -338,14 +381,121 @@ def _legacy_cash_origin(section):
         return False
 
 
+# Deliberately wider than _LEGACY_CFO: any other operating total is recognized to
+# question the first one, even when its spelling alone would not earn a value.
+_ACTIVITY_CASH = re.compile(r"\bFAA?L\w*.*NAKIT|NAKIT.*\bFAA?L")
+_OPERATING_NAME = re.compile(r"\b(?:ISLETME|ESAS|ANA)\b")
+# Steps and parts of the operating section. "... oluşan nakit" is the 2009 template's own step
+# before payments; receipts and payments belong to the direct method.
+_CASH_COMPONENT = re.compile(
+    r"DURDURUL|SINIF|DIGER|ONCE|SATILMAK|DUZELT|MUTABAKAT|SERMAYE|OLUSAN|ODE(?:NEN|ME)|TAHSIL|(?<!NET )NAKIT (?:GIRISLERI|CIKISLARI)\b"
+)
+# Wording of a result, even where a component word stands beside it.
+_CASH_RESULT = re.compile(r"GIRISLERI ?/? ?\( ?CIKISLARI|NET NAKIT|SAGLANAN|KAYNAKLANAN|KULLANILAN|ELDE EDILEN|OLUSAN")
+_CASH_PART = re.compile(r"DURDURUL|SINIF|DIGER|ONCE\b|ONCESI|SERMAYE")
+_CASH_HEADING_TOTAL = re.compile(rf"(?:A *[.)] *)?{_CFO_ACTIVITY} (?:NET )?NAKIT AKISLARI *:?")
+_NEXT_CASH_BLOCK = re.compile(r"(?P<ordinal>\(?(?:[BC]|II|III|2|3) *[-.)]+ *)?(?:YATIRIM|FINANSMAN) FAA?L")
+_PAYMENT = re.compile(r"ODE(?:NEN|ME|NMIS)|FAIZ|VERGI|TEMETTU|KAR PAYI|ALINAN|TAHSIL|KIDEM")
+
+
+def _final_operating_cash(section, labels, col, seed):
+    """Settle several operating cash totals of one statement by arithmetic, not by wording.
+
+    Workbooks print "cash from operations, interest/tax/severance paid, actual total", or the
+    actual total above its components. A total is final if the printed rows lead from one to
+    the other. Returns None when nothing questions the ordinary reading, NaN when totals
+    differ and no sequence of rows explains them.
+    """
+    verified, status = f"verified_{col}_tl", f"{col}_tl_status"
+    other = "verified_previous_tl" if col == "current" else "verified_current_tl"
+    if verified not in section or status not in section or not labels.str.fullmatch(seed, na=False).any():
+        return None
+    comparative = section[other] if other in section else pd.Series(np.nan, index=section.index)
+    totals, items = [], []  # (position, amount or None, strong, heading on top, step), (position, amount or None)
+    for at, (label, amount, state, beside) in enumerate(zip(labels, section[verified], section[status], comparative)):
+        blank = state == "missing"
+        usable = state == "ok" and pd.notna(amount)
+        if (block := _NEXT_CASH_BLOCK.match(label)) and (block["ordinal"] or not _PAYMENT.search(label)) and (blank or "NAKIT" in label):
+            if totals:
+                break
+            continue
+        absent = blank and (pd.isna(beside) or beside == 0)
+        if absent or (usable and amount == 0 and (pd.isna(beside) or beside == 0)):
+            continue  # a heading or an unfilled template line
+        if _ACTIVITY_CASH.search(label) and not re.search(r"\b(?:YATIRIM|FINANSMAN) FAA?L", label):
+            part = bool(_CASH_COMPONENT.search(label))
+            named = bool(_OPERATING_NAME.search(label))
+            # Only a heading with nothing above it is the total of what follows.
+            on_top = not items and not totals and bool(_CASH_HEADING_TOTAL.fullmatch(label))
+            step = part and bool(_CASH_PART.search(label) or not _CASH_RESULT.search(label))
+            totals.append((at, amount if usable else None, named and not part, on_top, step))
+        elif not blank:
+            items.append((at, amount if usable else None))
+    def between(low, high):
+        amounts = [v for at, v in items if low < at < high]
+        return None if any(v is None for v in amounts) else sum(amounts)
+
+    def leads(start, stop, goal):
+        """The rows after total ``start`` (up to ``stop``) turn it into ``goal``."""
+        moved = between(start[0], stop) if start[1] else None
+        if not moved or goal is None:
+            return False
+        # Printed figures are rounded to the reporting unit.
+        unit = 1000.0 if all(v % 1000 == 0 for v in (start[1], moved, goal)) else 1.0
+        return abs(start[1] + moved - goal) <= min(2 * unit, max(2.0, 0.01 * max(abs(start[1]), abs(goal))))
+
+    # Below a total, a payment or partial step moves it, unless the rows already lead to that line.
+    kept = []
+    for total in totals:
+        if total[4] and any(t[2] for t in kept):
+            base = next((t for t in reversed(kept) if t[1] is not None), None)
+            if base is None or not leads(base, total[0], total[1]):
+                items.append(total[:2])
+                continue
+        kept.append(total)
+    totals = kept
+    strong = [t for t in totals if t[2]]
+    if not strong or (len(totals) == 1 and strong[0][1] is None):
+        return None  # a single refused total has its own, more precise reason
+
+    first, end = strong[0], len(labels)
+    later = [t for t in totals if t[0] > first[0]]
+    # The actual total printed on top: a later subtotal plus the remaining rows confirms it.
+    if first[1] is not None and any(t[1] is not None and t[1] != first[1] and leads(t, end, first[1]) for t in later):
+        return first[1]
+    # Otherwise walk down. An unnamed or component line takes part only if the rows lead to it.
+    here, proven, moved_on = first, first[1] is not None, False
+    for total in later:
+        if total[1] is not None and total[1] == here[1]:
+            here = total
+        elif leads(here, total[0], total[1]):
+            here, moved_on = total, True
+        elif total[2] or not first[3]:
+            here, proven = total, False
+    if first[3] and first[1] is not None and proven and not moved_on:
+        return None  # nothing below disputes the stated total
+    if first[3] and first[1] is not None or not proven:
+        why = "several operating cash totals do not reconcile"
+        if any(t[1] is None for t in strong):
+            why = "an operating cash total is blank, unparseable or unverified in this column"
+        warnings.warn(f"ytd_cfo: conflicting reported total; {why} ({col}); left missing", UserWarning, stacklevel=4)
+        return np.nan
+    return here[1] if moved_on else None
+
+
 def _reported_cfo(section, col):
     if section.empty:
         return np.nan
     labels = section.label.map(_header_key)
     original = labels.str.fullmatch(_CFO, na=False)
     new = labels.str.fullmatch(_LEGACY_CFO, na=False) & ~original
-    if not new.any() or not _legacy_cash_origin(section):
+    legacy = _legacy_cash_origin(section)
+    if any(k in section and section[k].notna().any() for k in ("codes", "notification_id", "distribution_region")):
         return _reported_total(section, _CFO, col, "ytd_cfo")
+    if not legacy or not new.any():
+        # The file name decides which spellings earn a value, never whether totals must agree.
+        final = _final_operating_cash(section, labels, col, _LEGACY_CFO if legacy else _CFO)
+        return _reported_total(section, _CFO, col, "ytd_cfo") if final is None else final
     if labels.str.fullmatch(_OTHER_CASH_BLOCK, na=False).any():
         # A blank unnumbered investing/financing total is a heading; a filled
         # unnumbered line is not proof of a block change. Malformed is not blank.
@@ -365,7 +515,10 @@ def _reported_cfo(section, col):
             elif (operating and (operating["ordinal"] or empty)) or (re.match(r"A[.)]", label) and _LEGACY_CFO.fullmatch(label)):
                 blocked = False
             keep.append(not (blocked and is_new))
-        section = section.loc[keep]
+        section, labels = section.loc[keep], labels.loc[keep]
+    final = _final_operating_cash(section, labels, col, _LEGACY_CFO)
+    if final is not None:
+        return final
     # Keep the reported sign; "(Kullanılan)" is not a second numeric minus.
     return _reported_total(section, _LEGACY_CFO, col, "ytd_cfo")
 
@@ -437,6 +590,8 @@ def _rowpos(d, rx):
 _PARENT_BLOCK = re.compile(
     r"DONEM (?:NET )?KAR(?:I|ININ)(?: *\( *ZARAR(?:I|ININ) *\)| */ *ZARAR(?:I|ININ)| VEYA ZARAR(?:I|ININ))? DAGILIMI"
 )
+_OCI_BLOCK = re.compile(r"TOPLAM KAPSAMLI (?:GELIR|KAR)(?:IN|ININ|I)?(?: *\( *(?:GIDER|ZARAR)(?:IN|ININ|I)? *\)| */ *(?:GIDER|ZARAR)(?:IN|ININ|I)?)? DAGILIMI")
+_REFUSED = object()  # a filled cell without a usable amount
 _NET_TOTAL = re.compile(r"(?:NET DONEM|DONEM(?: NET)?) KARI(?: *\( *ZARARI *\)| */ *ZARARI| VEYA ZARARI)?")
 _PARENT_MEMBER = "ANA ORTAKLIK PAYLARI"
 _MINORITY_MEMBERS = {"AZINLIK PAYLARI", "KONTROL GUCU OLMAYAN PAYLAR", "ANA ORTAKLIK DISI PAYLAR"}
@@ -446,15 +601,16 @@ def _allocation_key(label):
     return _header_key(norm_label(label)).replace("Â", "A").rstrip(":").rstrip()
 
 
-def _parent_income(gel, col):
-    """Select parent income inside a P&L distribution only, separately for each value column."""
+def _distributions(gel, col, opening):
+    """Amounts (parents, minorities) of each allocation block opened by a matching heading.
+
+    ``None`` is a blank cell; an amount the parser refused stays visible as ``_REFUSED``.
+    """
     blocks = []
-    net_values = set()
-    active = None
-    prev_scope = None
+    active = prev_scope = None
     has_region = "distribution_region" in gel
     regions = gel["distribution_region"] if has_region else [0] * len(gel)
-    for section, region, label, amount in zip(gel.section, regions, gel.k, gel[col]):
+    for section, region, label, amount, refused in zip(gel.section, regions, gel.k, gel[col], _unread(gel, col)):
         key = _allocation_key(label)
         if has_region and pd.isna(region):
             active = prev_scope = None
@@ -463,38 +619,57 @@ def _parent_income(gel, col):
         if scope != prev_scope:
             active = None
         prev_scope = scope
-        value = float(amount) if isinstance(amount, Real) and not isinstance(amount, (bool, np.bool_)) and np.isfinite(amount) else None
-        if _NET_TOTAL.fullmatch(key) and value is not None:
-            net_values.add(value)
-        if _PARENT_BLOCK.fullmatch(key):
+        if opening.fullmatch(key):
             active = ([], [])
             blocks.append(active)
-        elif active is not None and key == _PARENT_MEMBER:
-            active[0].append(value)
-        elif active is not None and key in _MINORITY_MEMBERS:
-            active[1].append(value)
+        elif active is not None and (key == _PARENT_MEMBER or key in _MINORITY_MEMBERS):
+            active[key != _PARENT_MEMBER].append(_REFUSED if refused else _amount(amount))
         else:
             active = None
+    # A wholly blank block is an unused template copy, not a competing distribution.
+    return [b for b in blocks if any(v is not None for members in b for v in members)]
 
+
+def _amount(value):
+    ok = isinstance(value, Real) and not isinstance(value, (bool, np.bool_)) and np.isfinite(value)
+    return float(value) if ok else None
+
+
+def _parent_income(gel, col, balance_minority=np.nan):
+    """Select parent income inside a P&L distribution only, separately for each value column."""
+    blocks = _distributions(gel, col, _PARENT_BLOCK)
     candidates = {v for parents, _ in blocks for v in parents}
-    if not candidates or candidates == {None}:
+    if not candidates or candidates <= {None, _REFUSED}:
         return np.nan
     if len(candidates) != 1:
         warnings.warn(f"ytd_net_income_parent: ambiguous parent distributions ({col}); left missing", UserWarning, stacklevel=3)
         return np.nan
     value = candidates.pop()
+    if value != 0:
+        return value
     # A reported zero is possible, e.g. 100% of a nonzero result attributed to NCI.
     # Evidence for that explanation must come from the very same allocation block.
-    if value == 0 and any(net != 0 for net in net_values):
-        net_rows = gel[gel.k.map(_allocation_key).str.fullmatch(_NET_TOTAL)]
-        if has_region:
-            net_rows = net_rows[net_rows.distribution_region.notna()]
-        # A template is not a second net total. Parent ownership evidence itself
-        # remains specific to its original physical allocation block.
-        net = _candidate_value(gel, net_rows, col, "ytd_net_income")
-        if pd.isna(net) or any(set(minority) != {net} for parents, minority in blocks if parents):
-            warnings.warn(f"ytd_net_income_parent: unexplained zero in profit allocation ({col}); left missing", UserWarning, stacklevel=3)
-            return np.nan
+    net_rows = gel[gel.k.map(_allocation_key).str.fullmatch(_NET_TOTAL)]
+    if "distribution_region" in gel:
+        net_rows = net_rows[net_rows.distribution_region.notna()]
+    if net_rows[col].eq(0).any() and not _states_amount(net_rows, col):
+        return value
+    # A template is not a second net total. Parent ownership evidence itself
+    # remains specific to its original physical allocation block.
+    net = _candidate_value(gel, net_rows, col, "ytd_net_income")
+    if pd.isna(net) or any(set(minority) != {net} for parents, minority in blocks if parents):
+        warnings.warn(f"ytd_net_income_parent: unexplained zero in profit allocation ({col}); left missing", UserWarning, stacklevel=3)
+        return np.nan
+    # Attributing a whole result to minorities is also what a transposed pair of cells
+    # looks like. The OCI allocation and the balance sheet have to tell the same story.
+    oci = _distributions(gel, col, _OCI_BLOCK)
+    agrees = bool(oci) and all(
+        set(parents) == {0.0} and minority and all(isinstance(v, float) and v * net > 0 for v in minority) for parents, minority in oci
+    )
+    if not agrees or pd.isna(balance_minority) or balance_minority == 0:
+        warnings.warn(f"ytd_net_income_parent: result attributed wholly to minorities without corroboration ({col}); left missing",
+                      UserWarning, stacklevel=3)
+        return np.nan
     return value
 
 
@@ -548,16 +723,12 @@ def _extract_short(bil: pd.DataFrame, gel: pd.DataFrame, nak: pd.DataFrame, col:
     o["c_op"] = _reported_total(pnl if not pnl.empty else gel, _OPERATING_PROFIT, col, "ytd_operating_profit")
     o["c_cfo"] = _reported_cfo(nak, col)
     # income statement (YTD)
-    o["c_sat"] = _first(pnl, _REVENUE, col)
+    o["c_sat"] = _revenue(gel, col)
     keys = gel.k.map(_allocation_key)
-    gross = r"BRUT KAR(?:I)?(?: *\( *ZARAR(?:I)? *\)| */ *ZARAR(?:I)?| VEYA ZARAR(?:I)?)?"
-    gross_rows = gel.loc[keys.str.fullmatch(gross)]
-    if gross_rows.empty:  # trading subtotal is a fallback, not an override for disputed full totals
-        gross_rows = gel.loc[keys.str.fullmatch(r"TICARI FAALIYETLERDEN " + gross)]
-    o["c_bk"] = _candidate_value(gel, gross_rows, col, "ytd_gross_profit")
+    o["c_bk"] = _gross_profit(gel, keys, col)
     o["c_pt"] = _first(gel, r"^SÜRDÜRÜLEN FAALİYETLER VERGİ ÖNCESİ", col)
     o["c_nkt"] = _candidate_value(gel, gel.loc[keys.str.fullmatch(_NET_TOTAL)], col, "ytd_net_income")
-    o["c_nk"] = _parent_income(gel, col)
+    o["c_nk"] = _parent_income(gel, col, o["mi"])
     o["c_fi"] = _first(gel, r"^(Esas Faaliyet Dışı Finansal Gelirler|Finansman Gelirleri|Finansal Gelirler|Finansman Geliri)( \(\+\))?$", col)
     o["c_fe"] = _first(gel, r"^(Esas Faaliyet Dışı Finansal Giderler|Finansman Giderleri|Finansal Giderler)( \(-\))?$", col)
     # cash flow (YTD)
@@ -622,6 +793,15 @@ def _unique_rows(d):
         raise ValueError("ambiguous or repeated source row in filing")
 
 
+def _annual_claim(d):
+    """What an annual workbook as a whole says about its period, or None when that is not established.
+
+    Older long tables lack the parser's evidence column and therefore cannot lend it to a statement.
+    """
+    claims = d.get("filing_period_evidence", pd.Series(dtype=object)).drop_duplicates().tolist()
+    return claims[0] if len(claims) == 1 and claims[0] in ("dated", "title_only") else None
+
+
 def from_legacy(long: pd.DataFrame, include_2008: bool = True) -> pd.DataFrame:
     """Standard items for every statement in a legacy long table (output of the legacy parser).
 
@@ -648,19 +828,26 @@ def from_legacy(long: pd.DataFrame, include_2008: bool = True) -> pd.DataFrame:
                     published=r.published, statement_type=r.statement_type, source_file=f)
         current = d
         if q == 4:
-            # Only a source-local explicit interval can certify a calendar FY. In particular,
-            # an annual workbook title, a year-end point date or a sibling's dates are not proof.
+            # An explicit interval certifies its own statement. A statement without one keeps the
+            # workbook's annual period only when no section of the filing contradicts it. A year-end
+            # date somewhere in the file is needed on top before other quarters may be derived.
             expected = f"{year:04d}-01-01/{year:04d}-12-31"
-            base.update(fy_income_interval=None, fy_cashflow_interval=None)
+            base.update(fy_income_interval=None, fy_cashflow_interval=None, period_evidence=None)
             current = d.copy()
             intervals = d.get("current_flow_interval", pd.Series(index=d.index, dtype=object))
+            claim = _annual_claim(d)
             for section in ("income", "comprehensive", "cashflow"):
                 use = d.section.eq(section) & d.current.notna()
                 if not use.any():
                     continue
-                if intervals[use].fillna("").eq(expected).all():
+                explicit = intervals[use].fillna("").eq(expected).all()
+                if explicit or claim == "dated":
                     target = "cashflow" if section == "cashflow" else "income"
                     base[f"fy_{target}_interval"] = expected
+                    if not explicit:
+                        base["period_evidence"] = "file_annual"
+                elif claim == "title_only":
+                    base["period_evidence"] = "file_header_only"
                 else:
                     # Never blend unsupported amounts with a proved table or promote old long
                     # extracts (no interval column). Stocks and comparative columns are unchanged.

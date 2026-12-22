@@ -62,22 +62,28 @@ def test_oci_cannot_supply_parent_or_minority_across_a_region_boundary():
 
 @pytest.mark.parametrize("net_label", ["DÖNEM KARI (ZARARI)", "Dönem Net Kârı", "Net Dönem Kârı/Zararı"])
 def test_zero_parent_requires_explaining_same_block_minority(net_label):
-    d = _lines([(net_label, 100., -90.), BLOCK, (MINORITY, 0., -90.), (PARENT, 0., 0.), OCI, (MINORITY, 100., -90.)])
+    d = _lines([(net_label, 100., -90.), BLOCK, (MINORITY, 0., -90.), (PARENT, 0., 0.), OCI, (MINORITY, 100., -90.), (PARENT, 0., 0.)])
+    d = pd.concat([d, _lines([(MINORITY, 700., 600.)], "balance").assign(row=90)], ignore_index=True)
     with pytest.warns(UserWarning, match="ytd_net_income_parent"):
         cur, prev = _parents(d)
     assert pd.isna(cur) and prev == 0.
 
 
 def test_zero_net_zero_parent_and_explained_zero_are_kept():
-    d = _lines([("DÖNEM KARI", 0., 100.), BLOCK, (PARENT, 0., 0.), (MINORITY, 0., 100.)])
+    d = _lines([("DÖNEM KARI", 0., 100.), BLOCK, (PARENT, 0., 0.), (MINORITY, 0., 100.), OCI, (PARENT, 0., 0.), (MINORITY, 5., 95.)])
+    d = pd.concat([d, _lines([(MINORITY, 700., 600.)], "balance").assign(row=90)], ignore_index=True)
     assert _parents(d) == [0., 0.]
 
 
-def test_revenue_never_borrows_standalone_oci():
+def test_revenue_in_the_combined_legacy_statement_counts_but_never_overrides_the_income_statement():
+    # A22/K45: 2009-2013 workbooks hold the whole P&L under "Kapsamlı Gelir Tablosu".
     d = _lines([("Hasılat", 77., 66.)], "comprehensive")
-    assert pd.isna(items.extract(d)["ytd_revenue"])
-    d = pd.concat([d, _lines([("Hasılat", 42., 32.)]).assign(row=1)], ignore_index=True)
-    assert items.extract(d)["ytd_revenue"] == 42.
+    assert items.extract(d)["ytd_revenue"] == 77.
+    assert pd.isna(items.extract(d.assign(notification_id=5, codes="FICT"))["ytd_revenue"])
+    d = pd.concat([d, _lines([("Hasılat", 42., 66.)]).assign(row=1)], ignore_index=True)
+    with pytest.warns(UserWarning, match="ytd_revenue"):
+        assert pd.isna(items.extract(d)["ytd_revenue"])
+    assert items.extract(d, "previous")["ytd_revenue"] == 66.
 
 
 @pytest.mark.parametrize("note", ["Esas Faaliyet Kârı: (3)", "Esas Faaliyet Kârı: [3]", "Esas Faaliyet Kârı:(3)",
