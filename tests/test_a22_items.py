@@ -168,6 +168,48 @@ def test_a_final_total_without_a_usable_current_amount_withholds_the_subtotal(fi
         assert pair(d, "ytd_cfo") == [None, 74.]
 
 
+FINAL = "İşletme Faaliyetlerinden Elde Edilen Nakit"
+
+
+@pytest.mark.parametrize("top", [FINAL, "İşletme Faaliyetlerinden Kaynaklanan Net Nakit", "A. İŞLETME FAALİYETLERİNDEN NAKİT AKIŞLARI"])
+@pytest.mark.parametrize("sub", [SUB, "Faaliyetlerden Elde Edilen Nakit Akışları"])
+def test_total_printed_above_its_components_is_confirmed_by_them(top, sub):
+    if top == FINAL and sub != SUB:
+        return  # neither label alone earns a value
+    d = cash([(top, 88., 74.), ("Dönem Karı", 50., 40.), ("Düzeltmeler", 50., 40.), (sub, 100., 80.), TAX, INTEREST, *INVEST])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert pair(d, "ytd_cfo") == [88., 74.]
+
+
+@pytest.mark.parametrize("top", [FINAL, "A. İŞLETME FAALİYETLERİNDEN NAKİT AKIŞLARI"])
+@pytest.mark.parametrize("state", ["missing", "unparseable"])
+def test_top_total_without_a_usable_current_amount_withholds_the_subtotal(top, state):
+    d = cash([(top, None, 74.), (SUB, 100., 80.), TAX, INTEREST, *INVEST])
+    d.loc[0, "current_tl_status"] = state
+    with pytest.warns(UserWarning, match="ytd_cfo.*current"):
+        assert pair(d, "ytd_cfo") == [None, 74.]
+
+
+@pytest.mark.parametrize("row", [
+    ("Finansman Faaliyetlerine İlişkin Ödenen Faiz", None, None), ("Finansman Faaliyetlerine İlişkin Nakit Faiz Ödemeleri", 0., 0.),
+])
+def test_only_a_real_heading_ends_the_operating_block(row):
+    assert pair(cash([(SUB, 100., 80.), row, TAX, INTEREST, (FINAL, 88., 74.), *INVEST]), "ytd_cfo") == [88., 74.]
+
+
+@pytest.mark.parametrize("final", ["İşletme Faaliyetlerinden Net Nakit Girişleri", "İşletme Faaliyetlerinden Net Nakit Değişimi",
+                                   "İşletme Faaliyetlerinden Nakit Artışı / (Azalışı)", "A- " + FINAL, "(A) " + FINAL, "Net " + FINAL])
+def test_an_exact_bridge_outranks_the_wording(final):
+    assert pair(cash([(SUB, 100., 80.), TAX, INTEREST, (final, 88., 74.), *INVEST]), "ytd_cfo") == [88., 74.]
+
+
+@pytest.mark.parametrize("name", ["MT_FICT (1).xls", "MT_FICT_2011.xls", "MT_OTHER.xls", "other.xls"])
+def test_the_file_name_never_hides_a_second_operating_total(name):
+    d = cash([("İşletme Faaliyetlerinden Kaynaklanan Net Nakit", 100., 80.), TAX, INTEREST, (FINAL, 88., 74.), *INVEST], source_file="a.zip::" + name)
+    assert pair(d, "ytd_cfo") == [88., 74.]
+
+
 def test_unfilled_rows_are_neither_totals_nor_headings():
     heading, final = "A. İŞLETME FAALİYETLERİNDEN NAKİT AKIŞLARI", "İşletme Faaliyetlerinden Elde Edilen Nakit"
     assert pair(cash([(SUB, 100., 80.), (final, 0., 0.), *INVEST]), "ytd_cfo") == [100., 80.]
