@@ -1,4 +1,4 @@
-"""K36/K38: visible balance-sheet evidence quarantines the smaller filing; never auto-rescale."""
+"""K36/K49: neighbouring filings decide which side of a ~1,000x step is quarantined; never auto-rescale."""
 import warnings
 
 import numpy as np
@@ -30,10 +30,19 @@ def run(rows, *, pit=False, cutoff="2027-04-01T15:00:00", fix=False):
 
 @pytest.mark.parametrize("amounts,flags", [
     ([1e8, 1e8, 1e5, 1e8], [False, False, True, False]),
-    ([1e8, 1e5, 1e5, 1e8], [False, True, True, False]),
-    ([1e5, 1e8, 1e5], [True, False, True]),
+    ([1e8, 1e5, 1e5, 1e8], [True, True, True, True]),       # two filings against two
+    ([1e8, 1e8, 1e5, 1e5, 1e8], [False, False, True, True, False]),
+    ([1e5, 1e8, 1e5], [False, True, False]),
     ([1e5, 1e8, 1e8], [True, False, False]),
-    ([1e8, 1e5, 1e5], [False, True, True]),
+    ([1e8, 1e5, 1e5], [True, False, False]),
+    ([1e8, 1e8, 1e5], [False, True, True]),                 # the next filing has to decide
+    ([1e5, 1e5, 1e8, 1e8], [True, True, True, True]),
+    ([1e8, 1e8, 1e8, 1e5, 1e5], [False, False, True, True, True]),
+    ([1e8, 1e8, 1e8, 1e5, 1e5, 1e5, 2.5e8], [False, False, False, True, True, True, False]),
+    ([1e5, 2.27e8, 3.27e5, 4e8], [False, True, True, True]),  # levels alternate without a majority
+    ([1e8, 1e5, 1e8, 1e8, 1e5, 1e8], [False, True, False, False, True, False]),
+    ([1e8, 1e5, 3.1e8, 3.1e8], [True, True, False, False]),  # the return is not close enough to clear 1e8
+    ([1e5, 1e8, 1e8, 1e8, 1e8, 1e5], [True, False, False, False, True, True]),
     ([1e5, 3e5, 3e6], [False, False, False]),
 ])
 @pytest.mark.parametrize("path", ["ordered", "shuffled", "pit", "opted_scale"])
@@ -46,7 +55,7 @@ def test_only_suspect_filings_are_retained_as_empty_rows_and_never_reused(amount
     assert {"total_assets", "cash", "paid_in_capital", "q_revenue", "q_cfo", "ttm_operating_profit"} <= set(amounts_out)
     assert p.loc[p.unit_suspect_1000, amounts_out].isna().all().all()
     assert p.loc[~p.unit_suspect_1000, "total_assets"].tolist() == [n for n, f in zip(amounts, flags) if not f]
-    assert p.quarter.tolist() == list(range(1, len(rows) + 1))
+    assert p.quarter.tolist() == [i % 4 + 1 for i in range(len(rows))]
     assert p.published.notna().all()
 
 
@@ -55,7 +64,7 @@ def test_only_suspect_filings_are_retained_as_empty_rows_and_never_reused(amount
                                          (3., False), (10., False)])
 def test_inclusive_ratio_and_reciprocal_boundaries(factor, flag):
     p, _ = run([make(1, 1_000_000.), make(2, 1_000_000. * factor)])
-    assert p.unit_suspect_1000.tolist() == [flag and factor > 1, flag and factor < 1]
+    assert p.unit_suspect_1000.tolist() == [flag, flag]  # two filings cannot tell which one is wrong
 
 
 def test_last_clean_baseline_spans_missing_periods_but_never_unknown_scope_or_company():
@@ -64,7 +73,7 @@ def test_last_clean_baseline_spans_missing_periods_but_never_unknown_scope_or_co
             make(4, 1e5, code="ZZOTHER", notification_id=204)]
     p, _ = run(rows)
     assert dict(zip(zip(p.code, p.quarter), p.unit_suspect_1000)) == {
-        ("ZZTEST", 1): False, ("ZZTEST", 2): False, ("ZZTEST", 3): False, ("ZZTEST", 4): True, ("ZZOTHER", 4): False}
+        ("ZZTEST", 1): True, ("ZZTEST", 2): False, ("ZZTEST", 3): False, ("ZZTEST", 4): True, ("ZZOTHER", 4): False}
 
 
 @pytest.mark.parametrize("invalid", [np.nan, 0., -7., np.inf, True])
@@ -81,21 +90,21 @@ def test_vintage_selection_precedes_screening_and_ignores_visible_unit_scale_cha
     earlier, _ = run([later, bad, good], pit=True, cutoff="2024-08-19T22:00:00")
     expected, _ = run([good, bad], pit=True, cutoff="2024-08-19T22:00:00")
     pd.testing.assert_frame_equal(earlier, expected)
-    assert earlier.unit_suspect_1000.tolist() == [False, True]
+    assert earlier.unit_suspect_1000.tolist() == [True, True]
     current, notes = run([good, bad, later], pit=True, cutoff="2024-08-20T11:00:00")
     assert current.unit_suspect_1000.tolist() == [False, False] and not notes
     assert current.total_assets.tolist() == [100_000_000., 103_000_000.]
 
 
 @pytest.mark.parametrize("pit", [False, True])
-def test_first_late_previous_period_can_only_screen_the_smaller_filing_once_both_exist(pit):
+def test_late_previous_period_opens_the_question_only_once_both_exist(pit):
     q1 = make(1, 1e8, published="25.09.2024 17:30:00")
     q2 = make(2, 1e5, published="25.08.2024 10:30:00")
     if pit:
         early, notes = run([q2, q1], pit=True, cutoff="2024-09-25T17:29:59")
         assert early.unit_suspect_1000.tolist() == [False] and not notes
     p, notes = run([q2, q1], pit=pit)
-    assert p.unit_suspect_1000.tolist() == [False, True] and notes
+    assert p.unit_suspect_1000.tolist() == [True, True] and notes
 
 
 def test_suspect_period_is_not_an_operand_in_a_future_known_quarter_or_ttm():
@@ -116,16 +125,15 @@ def test_quarantine_wins_even_when_the_old_capital_heuristic_would_scale_the_row
 
 
 @pytest.mark.parametrize("pit", [False, True])
-@pytest.mark.parametrize("amended_q1", [100_000_000., 101_000_000., 100_000.])
-def test_later_q1_amendment_cannot_unmask_an_unchanged_q2(pit, amended_q1):
+@pytest.mark.parametrize("amended_q1,flags", [(100_000_000., [True, True]), (101_000_000., [True, True]), (100_000., [False, False])])
+def test_a_q1_amendment_settles_the_step_only_by_agreeing_with_q2(pit, amended_q1, flags):
     q1 = make(1, 1e8, published="30.04.2024 10:00:00")
     q2 = make(2, 1e5, published="30.07.2024 10:00:00")
     later = {**q1, "notification_id": 901, "source_file": "ZZTEST_901", "published": "20.09.2024 10:00:00", "total_assets": amended_q1}
     early, _ = run([q1, q2], pit=pit, cutoff="2024-08-02T12:00:00")
     seen, _ = run([later, q2, q1], pit=pit, cutoff="2024-09-21T12:00:00")
-    assert early.unit_suspect_1000.tolist() == [False, True]
-    assert seen.total_assets.iloc[0] == amended_q1
-    assert seen.unit_suspect_1000.tolist() == [False, True] and pd.isna(seen.total_assets.iloc[1])
+    assert early.unit_suspect_1000.tolist() == [True, True]
+    assert seen.unit_suspect_1000.tolist() == flags and seen.total_assets.isna().tolist() == flags
 
 
 @pytest.mark.parametrize("pit", [False, True])
@@ -148,8 +156,11 @@ def test_smaller_first_period_is_not_quarantined_until_larger_filing_becomes_vis
     assert before.total_assets.tolist() == [100_000.] and before.unit_suspect_1000.tolist() == [False] and not notes
     at, notes = run(inputs, pit=True, cutoff="2024-07-30T11:20:01.125Z")
     if include_future:
-        assert at.unit_suspect_1000.tolist() == [True, False] and notes
-        assert pd.isna(at.total_assets.iloc[0]) and at.total_assets.iloc[1] == 100_000_000.
+        assert at.unit_suspect_1000.tolist() == [True, True] and notes
+        assert at.total_assets.isna().all()
+        third = make(3, 101_000_000., published="30.10.2024 10:00:00")
+        solved, _ = run([*inputs, third], pit=True, cutoff="2024-10-30T10:00:00")
+        assert solved.unit_suspect_1000.tolist() == [True, False, False] and solved.total_assets.iloc[1] == 100_000_000.
         assert pd.isna(at.q_cfo.iloc[1])  # Never use the quarantined previous CFO to compute a change.
     else:
         pd.testing.assert_frame_equal(before, at)
@@ -162,10 +173,43 @@ def test_visible_larger_successor_preserves_a_reissued_small_prior_but_allows_a_
     high = make(2, 100_000_000., published="30.07.2024 10:00:00")
     reissued = {**low, "notification_id": 930, "source_file": "ZZTEST_930", "total_assets": new_prior, "published": "20.09.2024 10:00:00"}
     p, _ = run([reissued, high, low], pit=pit, cutoff="2024-09-21T10:00:00")
-    assert p.unit_suspect_1000.tolist() == [expected, False]
+    assert p.unit_suspect_1000.tolist() == [expected, expected]
     assert pd.isna(p.total_assets.iloc[0]) if expected else p.total_assets.iloc[0] == new_prior
 
 def test_a_large_disclosure_does_not_recursively_quarantine_every_previous_small_quarter():
     xs = [100_000., 100_001., 100_000_000.]
     result, _ = run([make(i, value) for i, value in enumerate(xs, 1)])
-    assert result.unit_suspect_1000.tolist() == [False, True, False]
+    assert result.unit_suspect_1000.tolist() == [False, True, True]
+
+
+@pytest.mark.parametrize("capital,flags", [
+    ([1e7, 1e7, 1e4, 1e7], [False, False, True, False]), ([1e4, 1e4, 1e7, 1e4], [False, False, True, False]),
+    ([1e7, 1e4], [True, True]), ([5e7, 5e4, 5e4], [True, False, False]),
+    ([1e7, 1e7, 4.01e9, 4.01e9], [False] * 4), ([1e7, 1e7, 9.9e9, 1e7], [False] * 4), ([1e7, 1e7, 1.006e10, 1e7], [False] * 4),
+])
+@pytest.mark.parametrize("pit", [False, True])
+def test_exact_thousandfold_capital_alone_blanks_only_that_field(capital, flags, pit):
+    rows = [make(i, 1e8 + i, paid_in_capital=c) for i, c in enumerate(capital, 1)]
+    p, notes = run(rows, pit=pit)
+    assert not notes and not p.unit_suspect_1000.any() and p.total_assets.notna().all()
+    assert p.capital_suspect_1000.tolist() == flags
+    assert p.paid_in_capital.isna().tolist() == flags
+
+
+def test_a_quarantined_filing_is_no_baseline_for_the_capital_screen():
+    rows = [make(1, 1e8, paid_in_capital=1e7), make(2, 1e5, paid_in_capital=1e4), make(3, 1e8, paid_in_capital=1e7)]
+    p, _ = run(rows)
+    assert p.unit_suspect_1000.tolist() == [False, True, False] and not p.capital_suspect_1000.any()
+    assert p.paid_in_capital.iloc[[0, 2]].tolist() == [1e7, 1e7]
+
+
+@pytest.mark.parametrize("pit", [False, True])
+def test_no_snapshot_uses_a_filing_released_after_its_cutoff(pit):
+    amounts = [1e8, 1e8, 1e5, 1e5, 1e5, 1.2e8]
+    rows = [make(i, x, published=f"{10 + i}.0{i}.2026 10:00:00") for i, x in enumerate(amounts, 1)]
+    for seen in range(1, len(rows) + 1):
+        cut = f"2026-0{seen}-{10 + seen}T10:00:00"
+        full, _ = run(rows, pit=True, cutoff=cut)
+        only, _ = run(rows[:seen], pit=True, cutoff=cut)
+        pd.testing.assert_frame_equal(full, only)
+    assert run(rows, pit=pit, cutoff="2026-06-16T10:00:00")[0].unit_suspect_1000.tolist() == [False] + [True] * 5

@@ -99,14 +99,15 @@ def test_inclusive_cutoff_uses_one_whole_revision_and_no_field_fill(history):
     assert pd.isna(revised.iloc[-1].cash)
 
 
-def test_true_thousandfold_capital_change_in_known_tl_is_untouched(history):
+def test_exact_thousandfold_capital_step_blanks_only_the_unsupported_capital(history):
+    # A22/K49: total assets prove the filing's scale, so only the capital cell is in doubt.
     filings, times = history
     filings = filings.iloc[[0, 2, 3, 4]].copy()
     filings.loc[filings.notification_id.ne(10), "paid_in_capital"] *= 1000
     q = panel.quarterly_panel_as_of(filings, times, CUTOFF)
-    assert q.paid_in_capital.tolist() == [100, 100_000, 100_000, 100_000]
+    assert pd.isna(q.paid_in_capital.iloc[0]) and q.paid_in_capital.iloc[1:].tolist() == [100_000, 100_000, 100_000]
     assert q.total_assets.tolist() == [1000, 1200, 1300, 1400]
-    assert not q.unit_suspect_1000.any()
+    assert not q.unit_suspect_1000.any() and q.capital_suspect_1000.tolist() == [True, False, False, False]
 
 
 def test_declared_tl_does_not_exempt_a_thousandfold_total_asset_jump(history):
