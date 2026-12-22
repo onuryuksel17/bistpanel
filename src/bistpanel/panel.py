@@ -19,9 +19,11 @@ trailing-twelve-month (TTM) flows, plus a point-in-time publication date.
 from __future__ import annotations
 
 import re
+import warnings
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from itertools import groupby
 from numbers import Real
 
 import numpy as np
@@ -73,6 +75,11 @@ def filings_as_of(
     preserves that constraint without promoting it to an observed release.
     Select one statement type per firm before passing rows to quarterly_panel.
     """
+    return _vintages_as_of(filings, published_at, cutoff, allow_estimated_publication)[0]
+
+
+def _vintages_as_of(filings, published_at, cutoff, allow_estimated_publication):
+    """Return the selected whole rows and eligible visible history; the latter is not a financial fill source."""
     if type(allow_estimated_publication) is not bool:
         raise ValueError("allow_estimated_publication must be True or False")
     mapping = _publication_map(published_at)
@@ -111,7 +118,7 @@ def filings_as_of(
         data["publication_not_before"] = pd.DatetimeIndex(floors, tz="Europe/Istanbul")
     data["statement_type"] = data.statement_type.map(statement_scope)
     if data.empty:
-        return data
+        return data, data
     visible = data.loc[data.published_at <= cutoff_time].copy()
     _check_periods(visible)
     if any(days[i] < quarter_end(row.year, row.quarter) for i, row in visible.iterrows()):
@@ -135,7 +142,7 @@ def filings_as_of(
         raise ValueError("ambiguous filings at the latest publication timestamp")
     # The next local midnight is an availability boundary for selection, not an observed release.
     result.loc[result.publication_date_source.eq("date_only"), "published_at"] = pd.NaT
-    return result.reset_index(drop=True)
+    return result.reset_index(drop=True), visible
 
 
 def quarter_end(year: int, quarter: int) -> pd.Timestamp:
@@ -304,8 +311,8 @@ def _check_periods(data):
         data[field] = numeric.astype(int)
 
 
-def _whole_filings(d, mapping=None):
-    """Return one existing, complete physical row for each calendar period."""
+def _whole_filings(d, mapping=None, *, with_history=False):
+    """Select one whole filing per period, optionally retaining vintage context for the unit screen."""
     d = d.copy().reset_index(drop=True)
     _check_periods(d)
     publications = [_publication(r, mapping) for _, r in d.iterrows()]
@@ -347,7 +354,7 @@ def _whole_filings(d, mapping=None):
     for r in selected.itertuples():
         if pd.notna(r.pub) and r.pub < quarter_end(r.year, r.quarter):
             raise ValueError("publication precedes the end of the reported period")
-    return selected
+    return (selected, d) if with_history else selected
 
 
 def _iso_day(value):
@@ -397,8 +404,93 @@ def _standard_money(raw):
     return numeric
 
 
-def _firm(d, fix_units=False, mapping=None):
-    a = _whole_filings(d, mapping)
+def _positive_amount(raw):
+    if not isinstance(raw, (str, Real, Decimal)) or isinstance(raw, (bool, np.bool_, np.timedelta64)):
+        return None
+    try:
+        value = float(raw)
+    except (ValueError, OverflowError):
+        return None
+    return value if np.isfinite(value) and value > 0 else None
+
+
+def _unit_suspects(history, *, pit):
+    """Quarantine the smaller side only when both asset observations are available."""
+    events = []
+    for idx, row in history.iterrows():
+        scope = row.statement_type if pit else row["_scope"]
+        if not isinstance(scope, str):
+            continue
+        known = row.published_at if pit else row["_release"]
+        if pd.isna(known):
+            if pit or pd.isna(row.pub):
+                continue  # No known availability for an undated retrospective comparative.
+            known = (row.pub + pd.DateOffset(days=1)).tz_localize("Europe/Istanbul")
+        scale = _positive_amount(row.get("unit_to_tl")) if pit else 1.
+        assets = _positive_amount(row.get("total_assets"))
+        amount = assets * scale if assets is not None and scale is not None else None
+        if amount is not None and not np.isfinite(amount):
+            amount = None
+        rank = 0 if pit else SOURCE_PRIORITY.get(row.get("source"), 0)
+        events.append((known, row.code, scope, (int(row.year), int(row.quarter)), rank, idx, amount))
+    # Process each known filing in publication order. A subsequently disclosed
+    # larger amount can quarantine its smaller neighbour, but never before both
+    # are visible. Equal-time disclosures of different periods are ordered by period.
+    events.sort(key=lambda e: e[:4])
+    states, flagged = {}, set()
+
+    def quarantine(active, p):
+        rank, index, _ = active[p]
+        flagged.add(index)
+        active[p] = (rank, index, None)
+
+    for (_, code, scope, period), batch in groupby(events, key=lambda e: e[:4]):
+        active = states.setdefault((code, scope), {})
+        group = list(batch)
+        priority = min(e[4] for e in group)
+        if period in active and priority > active[period][0]:
+            continue  # A lower-priority retrospective cannot displace the plain panel's primary.
+        top = [e for e in group if e[4] == priority]
+        idx, amount = top[0][5:7]
+        first = period not in active
+        previous = max((p for p, (_, _, v) in active.items() if p < period and v is not None), default=None)
+        following = min((p for p, (_, _, v) in active.items() if p > period and v is not None), default=None)
+        # A tied leading disclosure or missing unit proof is not a numeric baseline.
+        active[period] = (priority, idx, amount if len(top) == 1 else None)
+        if len(top) != 1 or amount is None:
+            continue
+
+        if previous is not None:
+            base = active[previous][2]
+            if 500 <= base / amount <= 2000:
+                quarantine(active, period)
+                continue
+            if 500 <= amount / base <= 2000:
+                quarantine(active, previous)  # Only the last clean earlier observation; never cascade backwards.
+        if following is not None:
+            later = active[following][2]
+            if 500 <= later / amount <= 2000:
+                quarantine(active, period)  # A late or reissued smaller prior now has a visible larger successor.
+            elif first and 500 <= amount / later <= 2000:
+                quarantine(active, following)  # First-ever late period; never rewrite a later vintage from a restatement alone.
+    return flagged
+
+
+def _firm(d, fix_units=False, mapping=None, pit_suspects=None):
+    a, history = _whole_filings(d, mapping, with_history=True)
+    # Never borrow cells from superseded filings. Only the unit-screen baseline
+    # considers the vintage of assets that actually existed on each release date.
+    a["_with_assets"] = a.total_assets.notna()
+    if pit_suspects is None:
+        a["unit_suspect_1000"] = a.index.isin(_unit_suspects(history, pit=False))
+    else:
+        a["unit_suspect_1000"] = a.notification_id.map(_source_number).isin(pit_suspects)
+    for _, row in a.loc[a.unit_suspect_1000].iterrows():
+        warnings.warn(f"unit_suspect_1000: {row.code} {int(row.year)}Q{int(row.quarter)} ({row['_scope']}); "
+                      "monetary fields left missing, not rescaled", UserWarning, stacklevel=3)
+    raw_money = a.columns.intersection([*BALANCE, *FLOWS, "reported_q_revenue"])
+    if a.unit_suspect_1000.any():
+        a.loc[a.unit_suspect_1000, raw_money] = np.nan
     if fix_units and a.paid_in_capital.notna().any():
         a = fix_scale(a)
     a["_basis"] = pd.Series([_comparison_key(r) for _, r in a.iterrows()], index=a.index, dtype=object)
@@ -497,7 +589,13 @@ def _firm(d, fix_units=False, mapping=None):
     o["ttm_dep_plus_wc"] = ttm(ytd_dpwc, q_dpwc.combine_first(with_bs), "cashflow")
     o["ttm_capex"] = ttm(a.ytd_capex, q["ytd_capex"], "cashflow")
     o["wc_from_balance_sheet"] = q_dpwc.isna() & with_bs.notna()
-    return o.loc[a.total_assets.notna()]
+    o["unit_suspect_1000"] = a.unit_suspect_1000.eq(True)
+    # Derived metrics must remain missing even if a formula could otherwise
+    # recover one from neighbouring periods. Metadata and the reason survive.
+    if o.unit_suspect_1000.any():
+        monetary = [c for c in o if c in BALANCE or c.startswith(("q_", "ytd_", "ttm_"))]
+        o.loc[o.unit_suspect_1000, monetary] = np.nan
+    return o.loc[a._with_assets.eq(True)]
 
 
 def quarterly_panel(items: pd.DataFrame, fix_units: bool = False, *, published_at: Mapping[int, str | pd.Timestamp] | None = None) -> pd.DataFrame:
@@ -511,8 +609,16 @@ def quarterly_panel(items: pd.DataFrame, fix_units: bool = False, *, published_a
     workbook title is not proof of a full income or cash-flow statement. Operating
     profit and operating cash flow each have distinct YTD, quarterly and TTM columns.
     Inputs without comparison evidence cannot substantiate cross-report TTM.
-    The optional legacy cross-history scale estimate is not point-in-time.
+    A 500–2,000× asset contrast in the same known scope quarantines the smaller
+    filing: all its money is missing and unit_suspect_1000=True. On an upward jump
+    this is the *prior* filing, only in snapshots where the larger amount is visible.
+    The smaller filing is never auto-rescaled or used as a baseline. The optional legacy
+    cross-history scale estimate for other filings is not point-in-time.
     """
+    return _quarterly_build(items, fix_units, published_at)
+
+
+def _quarterly_build(items, fix_units, published_at, pit_suspects=None):
     mapping = _publication_map(published_at)
     if mapping and not items.empty and "notification_id" not in items:
         raise ValueError("notification_id is required to apply a publication timestamp mapping")
@@ -527,7 +633,7 @@ def quarterly_panel(items: pd.DataFrame, fix_units: bool = False, *, published_a
             raise ValueError("one notification has conflicting company or period")
     parts = []
     for code, d in items.groupby("code", sort=True):
-        p = _firm(d, fix_units, mapping)
+        p = _firm(d, fix_units, mapping, pit_suspects)
         p.insert(0, "code", code)
         parts.append(p)
     if not parts:
@@ -548,8 +654,10 @@ def quarterly_panel_as_of(
 
     Supply standard item rows with ``code``, the filing identity columns and
     a positive finite ``unit_to_tl`` per selected row (1 for already-normalized
-    TL, 1,000 for raw thousand-TL). Unit evidence for unselected rows is not
-    used. Select one known, consistently labeled statement scope per company
+    TL, 1,000 for raw thousand-TL). Only the selected row's unit scales its
+    returned amounts. An earlier visible vintage's unit can substantiate the
+    asset-unit quarantine, never a financial fill. No future unit is consulted.
+    Select one known, consistently labeled statement scope per company
     across periods. Missing units, unknown scopes, ambiguous ties and
     nonfinite monetary values are errors; missing financial cells stay
     missing under the ordinary quarterly/TTM conventions.
@@ -560,7 +668,7 @@ def quarterly_panel_as_of(
     """
     if "code" not in filings:
         raise ValueError("quarterly_panel_as_of requires the standard item 'code' column")
-    selected = filings_as_of(filings, published_at, cutoff, allow_estimated_publication=allow_estimated_publication)
+    selected, history = _vintages_as_of(filings, published_at, cutoff, allow_estimated_publication)
     if selected.empty:
         return quarterly_panel(selected, fix_units=False)
     missing = {"unit_to_tl", "total_assets"}.difference(selected)
@@ -599,4 +707,6 @@ def quarterly_panel_as_of(
             "period_start", "period_end", "fy_income_interval", "fy_cashflow_interval", "measurement_basis", "comparison_scope", "comparison_ref",
             "current_3m_start", "current_3m_end", "reported_revenue_method"]
     identity = selected.reindex(columns=meta)
-    return quarterly_panel(pd.concat([identity, normalized], axis=1), fix_units=False)
+    flagged = _unit_suspects(history, pit=True)
+    suspect_ids = set(history.loc[history.index.isin(flagged), "notification_id"].map(_source_number))
+    return _quarterly_build(pd.concat([identity, normalized], axis=1), False, None, suspect_ids)

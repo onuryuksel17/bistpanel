@@ -164,7 +164,9 @@ def test_snapshot_scales_new_flows_without_filling_a_winning_vintage(empty):
     cut = "2024-09-12T13:30:00"
     prior = filing(2024, 1, 1, ytd_cfo=5., ytd_operating_profit=9.)
     old = filing(2024, 2, 2, ytd_cfo=20., ytd_operating_profit=90., published="01.09.2024 13:30:00")
-    new = filing(2024, 2, 3, ytd_cfo=0.023, ytd_operating_profit=0.019, unit_to_tl=1000., published="12.09.2024 13:30:00")
+    # All reported amounts on the revision, including assets, are in thousands:
+    # the comparison is between two genuine 124 TL balances, not a K38 unit jump.
+    new = filing(2024, 2, 3, total_assets=0.124, ytd_cfo=0.023, ytd_operating_profit=0.019, unit_to_tl=1000., published="12.09.2024 13:30:00")
     new[empty] = np.nan
     frame = pd.DataFrame([old, new, prior])
     p = panel.quarterly_panel_as_of(frame, cutoff=cut).iloc[-1]
