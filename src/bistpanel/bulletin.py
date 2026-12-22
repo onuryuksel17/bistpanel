@@ -42,12 +42,24 @@ URL = "https://www.borsaistanbul.com/data/thb/{y}/{m}/thb{y}{m}{d}{s}.zip"
 USER_AGENT = "bistpanel (academic research; low request rate)"
 
 #: Output columns of the parser. ``ca``, ``ref``, ``b100`` and ``mkt`` exist only in the CSV era.
-COLUMNS = ["code", "date", "prev", "open", "low", "high", "close", "vwap", "value", "volume", "ca", "ref", "b100", "mkt", "zero_close", "session_issue"]
+COLUMNS = ["code", "date", "prev", "open", "low", "high", "close", "vwap", "value", "volume", "ca", "ref", "b100", "mkt", "zero_close", "session_issue", "vwap_source"]
 _NUMERIC = ["prev", "open", "low", "high", "close", "vwap", "daily_vwap", "value", "volume", "ref"]
 _MERGED = ["prev", "open", "low", "high", "value", "volume"]
 _CODE = re.compile(r"^[A-Z0-9]{3,6}\.[A-Z]{1,2}$")
 _FILE_RE = re.compile(r"^thb(\d{8})([12])\.zip$")
-_NOTICE_RE = re.compile(r"\b(?:2\.?|IKINCI)\s*SEANS\b.*\b(?:YAPILMAMIS|IPTAL|GERCEKLESMEMIS|ACILMAMIS)")
+_NOTICE_RE = re.compile(
+    r"\b(?:2\.?|IKINCI)\s*SEANS\b.*\b(?:"
+    r"YAPILMAMIS(?:TIR)?|YAPILMADI|YAPILMAYACAK(?:TIR)?|"
+    r"GERCEKLESMEMIS(?:TIR)?|GERCEKLESTIRILMEMIS(?:TIR)?|"
+    r"ACILMAMIS(?:TIR)?|ACILMADI|ACILMAYACAK(?:TIR)?|"
+    r"IPTAL\s+EDILMIS(?:TIR)?|IPTAL\s+EDILDI|IPTAL\s+OLMUS(?:TUR)?"
+    r")\b"
+)
+_NOTICE_EXCLUDE_RE = re.compile(
+    r"\b(?:EGER|ISE|HALINDE|DURUMUNDA|TAKDIRDE|OLURSA|OLMAZSA|EDILIRSE|EDILMEZSE|"
+    r"YAPILIRSA|YAPILMAZSA|ACILIRSA|ACILMAZSA|GERCEKLESIRSE|GERCEKLESMEZSE|"
+    r"IPTAL\s+EDILME\w*)\b"
+)
 _TOTALS = {"", "TOPLAM", "ARA TOPLAM", "GENEL TOPLAM", "BULTEN TOPLAMI", "TOTAL", "SUBTOTAL", "GRAND TOTAL"}
 _CSV_START = "20151130"
 _CACHE = ".thb-validated-v1.json"
@@ -69,7 +81,42 @@ def _norm_header(value: object) -> str:
 
 
 def _to_numeric(series: pd.Series) -> pd.Series:
-    return pd.to_numeric(series.astype(str).str.strip().str.replace(",", ".", regex=False), errors="coerce")
+    if pd.api.types.is_float_dtype(series) or pd.api.types.is_integer_dtype(series):
+        out = pd.to_numeric(series, errors="coerce")
+    else:
+        out = pd.to_numeric(series.astype(str).str.strip().str.replace(",", ".", regex=False), errors="coerce")
+    return out.where(np.isfinite(out))
+
+
+def _is_finite(value: object) -> bool:
+    return pd.notna(value) and bool(np.isfinite(value))
+
+
+def _finite_pos(value: object) -> bool:
+    return _is_finite(value) and float(value) > 0
+
+
+def _price_match(a: object, b: object) -> bool:
+    return _finite_pos(a) and _finite_pos(b) and abs(float(a) - float(b)) <= 1e-6
+
+
+def _is_blank_cell(value: object) -> bool:
+    if pd.isna(value):
+        return True
+    return isinstance(value, str) and value.strip() in {"", "-"}
+
+
+def _is_second_session_only_sheet(sheet: object) -> bool:
+    if pd.isna(sheet):
+        return False
+    return bool(re.match(r"^W2(?:\b|[-_\s])", str(sheet).strip().upper()))
+
+
+def _official_vwap_source(series: pd.Series) -> pd.Series:
+    out = pd.Series(np.nan, index=series.index, dtype=object)
+    valid = series.notna() & np.isfinite(series) & series.gt(0)
+    out.loc[valid] = "official"
+    return out
 
 
 # --------------------------------------------------------------------------- download
@@ -316,8 +363,13 @@ def download(
             continue
 
         # Excel era (before 2015-11-30): try session 2 then session 1, retaining both when present.
-        s1_single = 1 in healthy and cache.get(healthy[1].name) == _stamp(healthy[1], single=True)
-        if (1 in healthy and 2 in healthy) or s1_single:
+        if 1 in healthy and 2 in healthy:
+            cache[healthy[1].name] = _stamp(healthy[1], single=False)
+            _retire_invalid_siblings(invalid)
+            out["skipped"] += 1
+            continue
+        s1_single = 1 in healthy and not invalid and cache.get(healthy[1].name) == _stamp(healthy[1], single=True)
+        if s1_single:
             _retire_invalid_siblings(invalid)
             out["skipped"] += 1
             continue
@@ -348,7 +400,9 @@ def download(
                 replaced.add(target)
                 downloaded_any = True
 
-        if 1 in healthy and s2_status == "absent":
+        if 1 in healthy and 2 in healthy:
+            cache[healthy[1].name] = _stamp(healthy[1], single=False)
+        elif 1 in healthy and s2_status == "absent":
             cache[healthy[1].name] = _stamp(healthy[1], single=True)
         if healthy:
             _retire_invalid_siblings(invalid, replaced=replaced)
@@ -394,7 +448,7 @@ def _map_columns(header: Iterable) -> dict[str, int]:
             m["high"] = j
         elif h.startswith("KAPANIS FIYATI") and "close" not in m:
             m["close"] = j
-        elif h.startswith("GUNLUK AGIRLIKLI ORTALAMA") and "daily_vwap" not in m:
+        elif (h.startswith("GUNLUK AGIRLIKLI ORTALAMA") or re.match(r"^G\.\s*AGIRLIKLI ORTALAMA", h)) and "daily_vwap" not in m:
             m["daily_vwap"] = j
         elif h.startswith("AGIRLIKLI ORTALAMA") and "vwap" not in m:
             m["vwap"] = j
@@ -411,9 +465,6 @@ def _merge_sheet_copies(combined: pd.DataFrame) -> pd.DataFrame:
     combined["code"] = combined["code"].astype(str).str.strip()
     if not combined["code"].duplicated().any():
         return combined
-    for col in _NUMERIC:
-        if col in combined:
-            combined[col] = _to_numeric(combined[col])
     merged_rows = []
     for code, grp in combined.groupby("code", sort=False):
         if len(grp) == 1:
@@ -423,19 +474,24 @@ def _merge_sheet_copies(combined: pd.DataFrame) -> pd.DataFrame:
         for col in combined.columns:
             if col in ("code", "sheet"):
                 continue
-            vals = grp[col].dropna()
-            if vals.empty:
+            raw_vals = [v for v in grp[col] if not _is_blank_cell(v)]
+            if not raw_vals:
                 row[col] = np.nan
             elif col in _NUMERIC:
-                arr = vals.to_numpy(dtype=float)
-                if not np.all(np.isclose(arr, arr[0], rtol=1e-9, atol=1e-9)):
+                nums: list[float] = []
+                for raw in raw_vals:
+                    num = pd.to_numeric(str(raw).strip().replace(",", "."), errors="coerce")
+                    if pd.isna(num) or not np.isfinite(num):
+                        raise _SheetConflict(f"conflicting non-numeric duplicate sheet value for {code} ({col}): {raw!r}")
+                    nums.append(float(num))
+                if any(abs(v - nums[0]) > 1e-9 for v in nums[1:]):
                     raise _SheetConflict(f"conflicting duplicate sheet rows for {code} ({col})")
-                row[col] = float(arr[0])
+                row[col] = nums[0]
             else:
-                uniq = vals.astype(str).str.strip().unique()
+                uniq = {str(v).strip() for v in raw_vals}
                 if len(uniq) > 1:
                     raise _SheetConflict(f"conflicting duplicate sheet rows for {code} ({col})")
-                row[col] = vals.iloc[0]
+                row[col] = raw_vals[0]
         if "sheet" in combined.columns:
             sheets = grp["sheet"].dropna().astype(str).tolist()
             primary = next((name for name in sheets if not name.strip().endswith("(2)")), sheets[0] if sheets else "")
@@ -480,7 +536,8 @@ def _parse_excel(b: bytes) -> pd.DataFrame:
         d["sheet"] = str(name)
         out.append(d)
     if not out:
-        if 1 <= len(nonempty) <= 5 and _NOTICE_RE.search(" ".join(nonempty)):
+        notice_text = " ".join(nonempty)
+        if 1 <= len(nonempty) <= 5 and _NOTICE_RE.search(notice_text) and not _NOTICE_EXCLUDE_RE.search(notice_text):
             raise _SessionNotice(_NO_SECOND)
         return pd.DataFrame()
     return _merge_sheet_copies(pd.concat(out, ignore_index=True))
@@ -504,7 +561,7 @@ def _parse_csv(b: bytes, *, require_header: bool = False) -> pd.DataFrame:
     def g(c: str):
         return d[c] if c in d else np.nan
 
-    return pd.DataFrame(
+    out = pd.DataFrame(
         {
             "code": g("ISLEM KODU"), "prev": g("ONCEKI KAPANIS FIYATI"), "open": g("ACILIS FIYATI"),
             "low": g("EN DUSUK FIYAT"), "high": g("EN YUKSEK FIYAT"), "close": g("KAPANIS FIYATI"),
@@ -512,6 +569,8 @@ def _parse_csv(b: bytes, *, require_header: bool = False) -> pd.DataFrame:
             "ca": g("OZSERMAYE HALI"), "ref": g("REFERANS FIYAT"), "b100": g("BIST 100 ENDEKS"), "mkt": g("PAZAR"),
         }
     )
+    norm_codes = out["code"].fillna("").map(_norm_header).str.rstrip(" :")
+    return out[~norm_codes.isin(_TOTALS)].reset_index(drop=True)
 
 
 def parse_bytes(b: bytes, member_name: str, date: pd.Timestamp | str) -> pd.DataFrame:
@@ -529,6 +588,9 @@ def _with_date_and_numbers(d: pd.DataFrame, date: pd.Timestamp | str, *, session
     for c in _NUMERIC:
         if c in d:
             d[c] = _to_numeric(d[c])
+    for price_col in ("open", "low", "high", "vwap", "daily_vwap"):
+        if price_col in d:
+            d.loc[d[price_col].eq(0), price_col] = np.nan
     if "close" in d:
         zero = d["close"].eq(0)
         d["zero_close"] = zero
@@ -557,12 +619,28 @@ def _merge_excel_day(
     *,
     confirmed_single: bool,
     day: pd.Timestamp,
+    compute_missing_vwap: bool = False,
 ) -> pd.DataFrame:
     """Combine up to two Excel sessions into one daily row per instrument; fail closed on gaps or mismatches."""
-    def _val(row: pd.Series | None, col: str) -> float:
+    def _val(row: pd.Series | None, col: str) -> object:
         if row is None or col not in row.index:
             return np.nan
         return row[col]
+
+    def _is_untraded(row: pd.Series) -> bool:
+        vol = _val(row, "volume")
+        val = _val(row, "value")
+        if not (_is_finite(vol) and float(vol) == 0.0):
+            return False
+        if pd.notna(val) and not (_is_finite(val) and float(val) == 0.0):
+            return False
+        return all(pd.isna(_val(row, col)) for col in ("open", "low", "high", "close"))
+
+    def _first_vwap(*values: object) -> tuple[object, object]:
+        for value in values:
+            if _finite_pos(value):
+                return value, "official"
+        return np.nan, np.nan
 
     if s1 is not None and s2 is None:
         d = s1.copy()
@@ -570,10 +648,12 @@ def _merge_excel_day(
         if confirmed_single:
             if "daily_vwap" in d:
                 d["vwap"] = d["daily_vwap"].combine_first(d["vwap"]) if "vwap" in d else d["daily_vwap"]
+            d["vwap_source"] = _official_vwap_source(d["vwap"]) if "vwap" in d else np.nan
             d["session_issue"] = np.nan
         else:
             for col in (*_MERGED, "close", "vwap"):
                 d[col] = np.nan
+            d["vwap_source"] = np.nan
             d["zero_close"] = False
             d["session_issue"] = "missing_second_session"
         return d.drop(columns=["daily_vwap", "session"], errors="ignore")
@@ -584,10 +664,14 @@ def _merge_excel_day(
         for col in _MERGED:
             d[col] = np.nan
         d["vwap"] = d["daily_vwap"] if "daily_vwap" in d else np.nan
+        d["vwap_source"] = _official_vwap_source(d["vwap"])
         d["session_issue"] = "missing_first_session"
         return d.drop(columns=["daily_vwap", "session"], errors="ignore")
 
     assert s1 is not None and s2 is not None
+    s1_has_watchlist = "sheet" in s1.columns and any(
+        str(sh).strip().upper().startswith("W") for sh in s1["sheet"].dropna().unique()
+    )
     m1 = s1.drop_duplicates("code").set_index("code")
     m2 = s2.drop_duplicates("code").set_index("code")
     codes = list(dict.fromkeys([*m1.index.tolist(), *m2.index.tolist()]))
@@ -599,7 +683,7 @@ def _merge_excel_day(
         rec: dict[str, object] = {
             "code": code, "date": day, "prev": np.nan, "open": np.nan, "low": np.nan, "high": np.nan,
             "close": np.nan, "vwap": np.nan, "value": np.nan, "volume": np.nan,
-            "zero_close": False, "session_issue": np.nan,
+            "zero_close": False, "session_issue": np.nan, "vwap_source": np.nan,
         }
         if pd.notna(sheet):
             rec["sheet"] = sheet
@@ -607,35 +691,85 @@ def _merge_excel_day(
         if r2 is None:
             rec["session_issue"] = "missing_second_session"
         elif r1 is None:
-            rec["close"] = _val(r2, "close")
-            rec["vwap"] = _val(r2, "daily_vwap")
-            rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
-            rec["session_issue"] = "missing_first_session"
-        else:
-            rec["close"] = _val(r2, "close")
-            rec["vwap"] = _val(r2, "daily_vwap")
-            rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
-            c1, p2 = _val(r1, "close"), _val(r2, "prev")
-            matched = pd.notna(c1) and pd.notna(p2) and c1 > 0 and p2 > 0 and bool(np.isclose(p2, c1, rtol=1e-6, atol=1e-6))
-            if not matched:
-                rec["session_issue"] = "session_mismatch"
+            if _is_second_session_only_sheet(_val(r2, "sheet")) and not s1_has_watchlist:
+                for col in (*_MERGED, "close"):
+                    rec[col] = _val(r2, col)
+                rec["vwap"], rec["vwap_source"] = _first_vwap(_val(r2, "daily_vwap"), _val(r2, "vwap"))
+                rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
             else:
-                rec["prev"] = _val(r1, "prev")
-                rec["open"] = _val(r1, "open")
-                l1, l2 = _val(r1, "low"), _val(r2, "low")
-                h1, h2 = _val(r1, "high"), _val(r2, "high")
-                v1, v2 = _val(r1, "value"), _val(r2, "value")
-                q1, q2 = _val(r1, "volume"), _val(r2, "volume")
-                rec["low"] = min(l1, l2) if pd.notna(l1) and pd.notna(l2) else np.nan
-                rec["high"] = max(h1, h2) if pd.notna(h1) and pd.notna(h2) else np.nan
-                rec["value"] = (v1 + v2) if pd.notna(v1) and pd.notna(v2) else np.nan
-                rec["volume"] = (q1 + q2) if pd.notna(q1) and pd.notna(q2) else np.nan
+                rec["close"] = _val(r2, "close")
+                rec["vwap"], rec["vwap_source"] = _first_vwap(_val(r2, "daily_vwap"))
+                rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
+                rec["session_issue"] = "missing_first_session"
+        else:
+            u1, u2 = _is_untraded(r1), _is_untraded(r2)
+            p1, c1, p2 = _val(r1, "prev"), _val(r1, "close"), _val(r2, "prev")
+            if not u1 and u2:
+                if _price_match(c1, p2):
+                    for col in (*_MERGED, "close"):
+                        rec[col] = _val(r1, col)
+                    rec["vwap"], rec["vwap_source"] = _first_vwap(
+                        _val(r2, "daily_vwap"), _val(r1, "daily_vwap"), _val(r1, "vwap")
+                    )
+                    rec["zero_close"] = False
+                else:
+                    rec["close"] = _val(r2, "close")
+                    rec["vwap"], rec["vwap_source"] = _first_vwap(_val(r2, "daily_vwap"))
+                    rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
+                    rec["session_issue"] = "session_mismatch"
+            elif u1 and not u2:
+                if _price_match(p1, p2):
+                    for col in (*_MERGED, "close"):
+                        rec[col] = _val(r2, col)
+                    rec["prev"] = p1
+                    rec["vwap"], rec["vwap_source"] = _first_vwap(_val(r2, "daily_vwap"), _val(r2, "vwap"))
+                    rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
+                else:
+                    rec["close"] = _val(r2, "close")
+                    rec["vwap"], rec["vwap_source"] = _first_vwap(_val(r2, "daily_vwap"))
+                    rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
+                    rec["session_issue"] = "session_mismatch"
+            elif u1 and u2:
+                if _price_match(p1, p2):
+                    rec["prev"] = p1
+                    rec["value"] = 0.0
+                    rec["volume"] = 0.0
+                    rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
+                else:
+                    rec["close"] = _val(r2, "close")
+                    rec["vwap"], rec["vwap_source"] = _first_vwap(_val(r2, "daily_vwap"))
+                    rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
+                    rec["session_issue"] = "session_mismatch"
+            else:
+                rec["close"] = _val(r2, "close")
+                rec["vwap"], rec["vwap_source"] = _first_vwap(_val(r2, "daily_vwap"))
+                rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
+                if not _price_match(c1, p2):
+                    rec["session_issue"] = "session_mismatch"
+                else:
+                    rec["prev"] = _val(r1, "prev")
+                    rec["open"] = _val(r1, "open")
+                    l1, l2 = _val(r1, "low"), _val(r2, "low")
+                    h1, h2 = _val(r1, "high"), _val(r2, "high")
+                    v1, v2 = _val(r1, "value"), _val(r2, "value")
+                    q1, q2 = _val(r1, "volume"), _val(r2, "volume")
+                    rec["low"] = min(l1, l2) if _finite_pos(l1) and _finite_pos(l2) else np.nan
+                    rec["high"] = max(h1, h2) if _finite_pos(h1) and _finite_pos(h2) else np.nan
+                    rec["value"] = (v1 + v2) if _is_finite(v1) and _is_finite(v2) else np.nan
+                    rec["volume"] = (q1 + q2) if _is_finite(q1) and _is_finite(q2) else np.nan
+                    if pd.isna(rec["vwap"]) and compute_missing_vwap and _is_finite(rec["value"]) and _finite_pos(rec["volume"]):
+                        rec["vwap"] = float(rec["value"]) / float(rec["volume"])
+                        rec["vwap_source"] = "computed"
         records.append(rec)
     return pd.DataFrame(records)
 
 
 def parse_dir(
-    folder: str | os.PathLike, limit: int | None = None, equities_only: bool = False
+    folder: str | os.PathLike,
+    limit: int | None = None,
+    equities_only: bool = False,
+    *,
+    compute_missing_vwap: bool = False,
 ) -> tuple[pd.DataFrame, list[tuple[str, str]]]:
     """Parse every bulletin zip in ``folder`` into one row per instrument and trading day.
 
@@ -643,6 +777,8 @@ def parse_dir(
     In the Excel era (before 30 November 2015), session 1 and session 2 archives for the same day are
     merged per instrument when continuity holds (``s2.prev == s1.close``); missing sessions or mismatches
     fail closed with ``NA`` and ``session_issue``. ``limit`` bounds the number of trading days read.
+    Set ``compute_missing_vwap=True`` to compute ``value / volume`` (tagged ``vwap_source="computed"``)
+    when a matched two-session day has no official daily VWAP column.
     """
     folder = Path(folder)
     cache = _load_cache(folder)
@@ -661,6 +797,7 @@ def parse_dir(
                 try:
                     df = parse_zip(f).drop(columns=["daily_vwap", "session"], errors="ignore")
                     df["session_issue"] = np.nan
+                    df["vwap_source"] = _official_vwap_source(df["vwap"]) if "vwap" in df else np.nan
                     day_parts.append(df)
                 except Exception as e:  # keep going; report at the end
                     bad.append((str(f), repr(e)))
@@ -690,9 +827,14 @@ def parse_dir(
                     bad.append((str(f2), repr(e)))
             except Exception as e:
                 bad.append((str(f2), repr(e)))
-        confirmed_single = notice_s2 or (f1 is not None and cache.get(f1.name) == _stamp(f1, single=True))
+        confirmed_single = notice_s2 or (f1 is not None and f2 is None and cache.get(f1.name) == _stamp(f1, single=True))
         if s1 is not None or s2 is not None:
-            parts.append(_merge_excel_day(s1, s2, confirmed_single=confirmed_single, day=pd.Timestamp(key)))
+            parts.append(
+                _merge_excel_day(
+                    s1, s2, confirmed_single=confirmed_single, day=pd.Timestamp(key),
+                    compute_missing_vwap=compute_missing_vwap,
+                )
+            )
 
     if not parts:
         return pd.DataFrame(columns=COLUMNS), bad
@@ -703,6 +845,8 @@ def parse_dir(
         out["zero_close"] = False
     if "session_issue" not in out:
         out["session_issue"] = np.nan
+    if "vwap_source" not in out:
+        out["vwap_source"] = np.nan
     if equities_only:
         out = out[out["code"].str.endswith(".E")]
     return out.reset_index(drop=True), bad

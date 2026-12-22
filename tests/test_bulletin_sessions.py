@@ -361,3 +361,206 @@ def test_d1_13_invalid_second_session_still_tries_first_session(tmp_path):
     assert get(tmp_path, retry_fetch)["downloaded"] == 1
     assert retry_calls == ["2"]
     assert daily(tmp_path).loc["SYNTH.E", "close"] == 13
+
+
+@pytest.mark.parametrize("msg", [
+    "İkinci seans iptal edilmemiştir.",
+    "2. seans iptal edilirse ayrıca duyurulacaktır.",
+    "İkinci seans iptal edilirse yapılmayacaktır.",
+])
+def test_tur2_b1_non_cancellation_or_conditional_notice_does_not_confirm_single_session(tmp_path, msg):
+    notice = zip_bytes("note.xlsx", xlsx_bytes([[msg]]))
+    assert get(tmp_path, lambda url: notice if url.endswith("2.zip") else book(AM))["downloaded"] == 1
+    row = daily(tmp_path).loc["SYNTH.E"]
+    assert row[[*MERGED, "close", "vwap"]].isna().all()
+    assert row.session_issue == "missing_second_session"
+    calls = []
+    assert get(tmp_path, lambda url: calls.append(url[-5]) or book(PM))["downloaded"] == 1
+    assert calls == ["2"]
+    assert daily(tmp_path).loc["SYNTH.E", "close"] == 13
+
+
+@pytest.mark.parametrize("after", ["removed", "corrupt"])
+def test_tur2_b2_valid_second_session_retires_stale_single_session_proof(tmp_path, after):
+    assert get(tmp_path, lambda url: None if url.endswith("2.zip") else book(AM))["downloaded"] == 1
+    assert daily(tmp_path).loc["SYNTH.E", "close"] == 11
+    pm_path = save(tmp_path, 2, book(PM))
+    assert get(tmp_path, no_fetch)["skipped"] == 1
+    assert daily(tmp_path).loc["SYNTH.E", "close"] == 13
+
+    if after == "removed":
+        pm_path.unlink()
+    else:
+        pm_path.write_bytes(b"corrupt")
+    rows, bad = bulletin.parse_dir(tmp_path)
+    row = rows.set_index("code").loc["SYNTH.E"]
+    assert row[[*MERGED, "close", "vwap"]].isna().all()
+    assert row.session_issue == "missing_second_session"
+    if after == "corrupt":
+        assert len(bad) == 1
+    calls = []
+    assert get(tmp_path, lambda url: calls.append(url[-5]) or book(PM))["downloaded"] == 1
+    assert calls == ["2"]
+    assert daily(tmp_path).loc["SYNTH.E", "close"] == 13
+
+
+@pytest.mark.parametrize(("c1", "p2"), [(20000.00, 20000.01), ("Infinity", "inf")])
+def test_tur2_b3_strict_finite_price_continuity(tmp_path, c1, p2):
+    save(tmp_path, 1, book([*AM[:5], c1, *AM[6:]]))
+    save(tmp_path, 2, book([PM[0], p2, *PM[2:]]))
+    row = daily(tmp_path).loc["SYNTH.E"]
+    assert row[MERGED].isna().all()
+    assert row.session_issue == "session_mismatch"
+
+
+@pytest.mark.parametrize(("idx", "field"), [(4, "high"), (6, "value"), (7, "volume")])
+def test_tur2_b4_nonfinite_numeric_values_become_na_without_hiding_close_or_vwap(tmp_path, idx, field):
+    pm = PM.copy()
+    pm[idx] = "Infinity"
+    save(tmp_path, 1, book(AM))
+    save(tmp_path, 2, book(pm))
+    row = daily(tmp_path).loc["SYNTH.E"]
+    assert pd.isna(row[field])
+    assert row.close == 13 and row.vwap == pytest.approx(11.2)
+
+
+@pytest.mark.parametrize(("v1", "v2"), [(1_000_000_000, 1_000_000_001), (20, "metin"), (20, "Infinity")])
+def test_tur2_b5_duplicate_sheet_exact_tolerance_and_nonempty_unparseable_conflict(tmp_path, v1, v2):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "N2- 1 (2)"
+    ws.append(HEADER)
+    ws.append([*PM[:7], v2, *PM[8:]])
+    ws = wb.create_sheet("N2- 1")
+    ws.append(HEADER)
+    ws.append([*PM[:7], v1, *PM[8:]])
+    out = io.BytesIO()
+    wb.save(out)
+    path = save(tmp_path, 2, zip_bytes("dup.xlsx", out.getvalue()))
+    with pytest.raises(ValueError, match="conflicting"):
+        bulletin.parse_zip(path)
+
+
+@pytest.mark.parametrize("entry", ["bytes", "zip", "dir"])
+def test_tur2_b6_csv_totals_filtered_everywhere_preserving_nonequity(tmp_path, entry):
+    text = (
+        "İŞLEM KODU;KAPANIŞ FİYATI;A.O.F;TOPLAM İŞLEM HACMİ;TOPLAM İŞLEM ADEDİ\n"
+        "CODE;CLOSE;VWAP;VALUE;VOLUME\n"
+        "SYNTH.E;10,50;10,25;10250;1000\n"
+        "BÜLTEN TOPLAMI:;99,00;99,00;99999;9999\n"
+        "ARA TOPLAM;88,00;88,00;88888;8888\n"
+        "OPT.F1;2,50;2,40;2400;1000\n"
+    )
+    raw = text.encode("cp1254")
+    path = save(tmp_path, 1, zip_bytes("q.csv", raw), "20200102")
+    if entry == "bytes":
+        df = bulletin.parse_bytes(raw, "q.csv", "2020-01-02")
+    elif entry == "zip":
+        df = bulletin.parse_zip(path)
+    else:
+        df, bad = bulletin.parse_dir(tmp_path)
+        assert not bad
+    assert df["code"].tolist() == ["SYNTH.E", "OPT.F1"]
+
+
+def test_tur2_k6b_1_traded_first_session_untraded_second_session_uses_first_session(tmp_path):
+    s2_untraded = ["SYNTH.E", 11, 0, 0, 0, 0, 0, 0, 0, 0]
+    save(tmp_path, 1, book(AM))
+    save(tmp_path, 2, book(s2_untraded))
+    row = daily(tmp_path).loc["SYNTH.E"]
+    assert row[MERGED].tolist() == [9, 10, 8, 12, 300, 30]
+    assert row.close == 11 and not row.zero_close
+    assert row.vwap == pytest.approx(10.0)
+    assert pd.isna(row.session_issue)
+
+
+def test_tur2_k6b_2_abbreviated_daily_vwap_header_recognized(tmp_path):
+    abbr_header = [*HEADER[:-1], "G.AĞIRLIKLI ORTALAMA FİYAT"]
+    save(tmp_path, 1, zip_bytes("s1.xlsx", xlsx_bytes([abbr_header[:len(AM)], AM])))
+    save(tmp_path, 2, zip_bytes("s2.xlsx", xlsx_bytes([abbr_header, PM])))
+    row = daily(tmp_path).loc["SYNTH.E"]
+    assert row.vwap == pytest.approx(11.2)
+    assert row.vwap_source == "official"
+
+
+def test_tur2_k6b_3_watchlist_w2_only_sheet_promoted_when_s1_is_valid(tmp_path):
+    wb1 = Workbook()
+    ws1 = wb1.active
+    ws1.title = "N1- 1"
+    ws1.append(HEADER[:len(AM)])
+    ws1.append(AM)
+    out1 = io.BytesIO()
+    wb1.save(out1)
+
+    wb2 = Workbook()
+    ws2 = wb2.active
+    ws2.title = "N2- 1"
+    ws2.append(HEADER)
+    ws2.append(PM)
+    ws2.append(["OTHER.E", 5, 5, 4.9, 5.2, 5.1, 100, 20, 5.0, 5.0])
+    ws_w = wb2.create_sheet("W2- 1")
+    ws_w.append(HEADER)
+    ws_w.append(["WATCH.E", 2.0, 2.05, 1.95, 2.15, 2.10, 205, 100, 2.05, 2.05])
+    out2 = io.BytesIO()
+    wb2.save(out2)
+
+    save(tmp_path, 1, zip_bytes("s1.xlsx", out1.getvalue()))
+    save(tmp_path, 2, zip_bytes("s2.xlsx", out2.getvalue()))
+    rows = daily(tmp_path)
+    watch = rows.loc["WATCH.E"]
+    assert watch[MERGED].tolist() == [2.0, 2.05, 1.95, 2.15, 205, 100]
+    assert watch.close == pytest.approx(2.10) and watch.vwap == pytest.approx(2.05)
+    assert pd.isna(watch.session_issue)
+    # Regular non-W2 sheet missing from session 1 still fails closed.
+    assert rows.loc["OTHER.E", "session_issue"] == "missing_first_session"
+    assert rows.loc["OTHER.E", MERGED].isna().all()
+
+
+def test_tur2_k6b_4_untraded_first_session_preserves_second_session_or_both_untraded(tmp_path):
+    s1_untraded_a = ["SYNTH.E", 10, 0, 0, 0, 0, 0, 0, 0]
+    s2_traded_a = ["SYNTH.E", 10, 10.2, 10.0, 10.6, 10.5, 520, 50, 10.4, 10.4]
+    s1_untraded_b = ["QUIET.E", 7.5, 0, 0, 0, 0, 0, 0, 0]
+    s2_untraded_b = ["QUIET.E", 7.5, 0, 0, 0, 0, 0, 0, 0, 0]
+    s1_untraded_bad = ["MISM.E", 7.5, 0, 0, 0, 0, 0, 0, 0]
+    s2_traded_bad = ["MISM.E", 8.0, 8.1, 8.0, 8.2, 8.2, 162, 20, 8.1, 8.1]
+    save(tmp_path, 1, book(s1_untraded_a, s1_untraded_b, s1_untraded_bad))
+    save(tmp_path, 2, book(s2_traded_a, s2_untraded_b, s2_traded_bad))
+    rows = daily(tmp_path)
+
+    a = rows.loc["SYNTH.E"]
+    assert a[MERGED].tolist() == [10, 10.2, 10.0, 10.6, 520, 50]
+    assert a.close == pytest.approx(10.5) and a.vwap == pytest.approx(10.4)
+    assert pd.isna(a.session_issue)
+
+    q = rows.loc["QUIET.E"]
+    assert q.prev == pytest.approx(7.5) and q.value == 0 and q.volume == 0
+    assert q[["open", "low", "high", "close", "vwap"]].isna().all()
+    assert bool(q.zero_close) and pd.isna(q.session_issue)
+
+    bad = rows.loc["MISM.E"]
+    assert bad[MERGED].isna().all() and bad.session_issue == "session_mismatch"
+
+
+def test_tur2_k6b_5_untraded_csv_prices_zero_become_na(tmp_path):
+    text = (
+        "İŞLEM KODU;ÖNCEKİ KAPANIŞ FİYATI;AÇILIŞ FİYATI;EN DÜŞÜK FİYAT;EN YÜKSEK FİYAT;KAPANIŞ FİYATI;A.O.F;TOPLAM İŞLEM HACMİ;TOPLAM İŞLEM ADEDİ\n"
+        "CODE;PREV;OPEN;LOW;HIGH;CLOSE;VWAP;VALUE;VOLUME\n"
+        "IDLE.E;5,00;0;0;0;0;0;0;0\n"
+    )
+    save(tmp_path, 1, zip_bytes("q.csv", text.encode("utf-8")), "20230208")
+    row = daily(tmp_path).loc["IDLE.E"]
+    assert row.prev == pytest.approx(5.0)
+    assert row[["open", "low", "high", "close", "vwap"]].isna().all()
+    assert bool(row.zero_close) and row.value == 0 and row.volume == 0
+
+
+def test_tur2_k40_computed_vwap_behind_flag_and_na_by_default(tmp_path):
+    save(tmp_path, 1, book(AM), "20100315")
+    save(tmp_path, 2, book(PM[:-1]), "20100315")  # no daily_vwap column
+    default_row = daily(tmp_path).loc["SYNTH.E"]
+    assert pd.isna(default_row.vwap)
+    assert pd.isna(default_row.vwap_source)
+
+    computed_row = daily(tmp_path, compute_missing_vwap=True).loc["SYNTH.E"]
+    assert computed_row.vwap == pytest.approx(560 / 50)
+    assert computed_row.vwap_source == "computed"
