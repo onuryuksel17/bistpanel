@@ -410,14 +410,14 @@ def _final_operating_cash(section, labels, col):
         blank = state == "missing"
         refused = not blank and (state != "ok" or pd.isna(amount))
         if (block := _NEXT_CASH_BLOCK.match(label)) and (blank or block["ordinal"] or "NAKIT" in label):
-            if value is not None or heading is not None:
+            if value is not None:
                 break
             continue
         if not blank and not refused and amount == 0 and (pd.isna(beside) or beside == 0):
             continue  # an unfilled template line is neither a total nor a payment
         if _CASH_HEADING_TOTAL.fullmatch(label):
             if value is None and not blank and not refused:
-                heading = amount  # normally the total itself, printed above its components
+                heading = value = amount  # normally the total itself, printed above its components
             continue
         total = _OPERATING_TOTAL.fullmatch(label) and not _NOT_OPERATING_TOTAL.search(label)
         if value is None:
@@ -432,8 +432,8 @@ def _final_operating_cash(section, labels, col):
             unreadable = True
         elif not total:
             bridge += amount
-        elif amount == value and not unreadable:
-            bridge = 0.0
+        elif amount == value and (heading is None or not rival):
+            bridge, unreadable = 0.0, False
         else:
             rival = True
             # Printed figures are rounded to the reporting unit.
