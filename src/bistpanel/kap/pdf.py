@@ -21,7 +21,7 @@ import tempfile
 import numpy as np
 import pandas as pd
 
-from .._text import norm_label, tr_upper
+from .._text import ascii_upper, norm_label, tr_number, tr_upper
 from .items import extract
 
 CANONICAL = [
@@ -35,19 +35,44 @@ CANONICAL = [
     "Ana Ortaklık Payları", "Finansman Gelirleri", "Finansman Giderleri", "İşletme Sermayesinde Gerçekleşen Değişimler",
 ]
 _CANON = {tr_upper(c): c for c in CANONICAL}
-_NUM = re.compile(r"^\(?-?[\d\.]+(,\d+)?\)?$|^-$")
+# Identify numeric *slots* before conversion so an invalid first amount does not
+# shift the next period left. Only the shared parser decides whether it is a number.
+_NUM = re.compile(r"(?:[+()\-−–—.,\d]+(?:[eE][+-]?\d+)?|[-+]?(?:inf(?:inity)?|nan)|true|false|n/a)", re.I)
+_PDF_TL = re.compile(r"(?:(BIN|1\.000|1000|MILYON|1\.000\.000|1000000) )?(?:TL|TRY|TURK LIRASI)")
+_CURRENCY = re.compile(r"\b(?:TL|TRY|TURK LIRASI|USD|EUR|GBP|JPY|CHF|DOLAR[I]?|EURO|AVRO|STERLIN)\b|[$€£¥]")
 
 
-def _num(t: str) -> float:
-    if t == "-":
-        return 0.0
-    neg = t.startswith("(")
-    t = t.strip("()").replace(".", "").replace(",", ".")
-    try:
-        v = float(t)
-    except ValueError:
+def _unit_header(line):
+    """None: not a declaration. NaN: a declaration whose currency/scale is not proved."""
+    text = ascii_upper(line)
+    if not text:
+        return None
+    metadata = re.fullmatch(r"(?:SUNUM PARA BIRIMI|RAPORLAMA BIRIMI|PARA BIRIMI)(?:\s*:\s*|\s+|$)(.*)", text)
+    if metadata:
+        token = metadata[1].strip()
+        if token.startswith("(") and token.endswith(")"):
+            token = token[1:-1].strip()
+    elif text.startswith("(") and text.endswith(")"):
+        candidate = text[1:-1].strip()
+        if not (_CURRENCY.search(candidate) or re.match(r"(?:BIN|MILYON|MILYAR|1[.\d]* )", candidate)
+                or re.fullmatch(r"[A-Z]{3}", candidate)):
+            return None
+        token = candidate
+    elif "TABLO" in text and (suffix := re.search(r"\(([^()]*)\)\s*$", text)) and _CURRENCY.search(suffix[1]):
+        token = suffix[1]
+        if _CURRENCY.search(text[:suffix.start()]):
+            return np.nan  # competing declarations in one title
+    elif (_PDF_TL.fullmatch(text) or re.fullmatch(r"(?:(?:BIN|MILYON) )?(?:USD|EUR|GBP|JPY|CHF)", text)):
+        token = text
+    elif text.startswith(("TUTARLAR ", "TUTARLAR,", "AKSI BELIRTILMEDIKCE ")) and _CURRENCY.search(text):
+        # Free-form wording is not evidence for a scale. Do not reuse a previous header.
         return np.nan
-    return -v if neg else v
+    else:
+        return None
+    match = _PDF_TL.fullmatch(token.strip())
+    if not match:
+        return np.nan
+    return {None: 1., "BIN": 1e3, "1.000": 1e3, "1000": 1e3, "MILYON": 1e6, "1.000.000": 1e6, "1000000": 1e6}[match[1]]
 
 
 def tools_available() -> dict[str, bool]:
@@ -85,12 +110,21 @@ def get_text(path: str, max_pages: int = 20, ocr_lang: str = "tur") -> str:
 def parse_text(txt: str) -> pd.DataFrame:
     """Parse statement text (as returned by :func:`get_text`) into lines: section, row, label, current, previous."""
     sec = None
-    mult = 1.0
+    mult = np.nan
     rows = []
     pending = ""
+    in_distribution = False
     for i, line in enumerate(txt.splitlines()):
         U = tr_upper(line)
-        is_title = line.strip() == tr_upper(line.strip()) and len(line.strip()) < 90  # titles are upper-case
+        declared = _unit_header(line)
+        title = line.strip()
+        if declared is not None:
+            mult = declared
+            pending = ""
+            if "TABLO" not in U:
+                continue
+            title = re.sub(r"\s*\([^()]*\)\s*$", "", title)
+        is_title = title == tr_upper(title) and len(title) < 90  # titles are upper-case
         if "DİPNOTLAR" in U and "FİNANSAL TABLOLARA" in U and sum(r[0] == "cashflow" for r in rows) >= 5:
             break
         if "İŞLETME FAALİYETLERİNDEN NAKİT AKIŞ" in U and sec != "cashflow" and not any(r[0] == "cashflow" for r in rows):
@@ -98,29 +132,34 @@ def parse_text(txt: str) -> pd.DataFrame:
         if not is_title and sec is None:
             continue
         if is_title and "FİNANSAL DURUM TABLO" in U:
-            sec = "balance"
+            sec, pending, in_distribution = "balance", "", False
             continue
         if is_title and "KAR VEYA ZARAR" in U and "TABLO" in U and "DİĞER KAPSAMLI" not in U:
             sec = "income"
+            in_distribution = False
+            pending = ""
             continue
         if (is_title and "DİĞER KAPSAMLI GELİR TABLO" in U) or "ÖZKAYNAKLAR DEĞİŞİM" in U or "ÖZKAYNAK DEĞİŞİM" in U:
-            sec = None
+            sec, pending, in_distribution = None, "", False
             continue
         if is_title and "NAKİT AKIŞ TABLO" in U:
-            sec = "cashflow"
+            sec, pending, in_distribution = "cashflow", "", False
             continue
-        if "BİN TÜRK LİRASI" in U or "BİN TL" in U:
-            mult = 1e3
-        if "MİLYON TÜRK LİRASI" in U:
-            mult = 1e6
         if sec is None or not line.strip():
             continue
         toks = line.split()
         vals: list[str] = []
-        while toks and _NUM.match(toks[-1]):
+        while toks and _NUM.fullmatch(toks[-1]):
             vals.insert(0, toks.pop())
         label = " ".join(toks).strip()
         if not vals:
+            key = ascii_upper(norm_label(label))
+            if sec == "income" and ("DAGILIM" in key or (in_distribution and key not in {
+                "ANA ORTAKLIK PAYLARI", "KONTROL GUCU OLMAYAN PAYLAR", "AZINLIK PAYLARI", "ANA ORTAKLIK DISI PAYLAR",
+            })):
+                # Retain provenance and explicit boundaries without fabricating numeric values.
+                rows.append((sec, i, label, np.nan, np.nan))
+                in_distribution = "DAGILIM" in key
             pending = label
             continue
         if not label and pending:  # multi-line label whose values moved to the next line
@@ -136,7 +175,7 @@ def parse_text(txt: str) -> pd.DataFrame:
             cur, prev = vals[-1], None
         lab = norm_label(label)
         lab = _CANON.get(tr_upper(lab), lab)
-        rows.append((sec, i, lab, _num(cur) * mult, (_num(prev) * mult) if prev else np.nan))
+        rows.append((sec, i, lab, tr_number(cur) * mult, tr_number(prev) * mult))
     return pd.DataFrame(rows, columns=["section", "row", "label", "current", "previous"])
 
 
