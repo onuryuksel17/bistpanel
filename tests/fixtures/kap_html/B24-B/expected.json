@@ -1,0 +1,128 @@
+{
+  "synthetic": true,
+  "file_name": "SENTETIK_990000000022_2097_2.xls",
+  "year": 2097,
+  "quarter": 2,
+  "statement_type": "Konsolide",
+  "unit": "1.000 TL",
+  "items": {
+    "cash": 183703704000,
+    "current_assets": 420987655000,
+    "total_assets": 918518520000,
+    "current_liabilities": 306172840000,
+    "total_equity": 382716050000,
+    "ytd_revenue": 612345680000,
+    "ytd_gross_profit": 229629630000,
+    "ytd_operating_profit": 137777778000,
+    "ytd_net_income": 91851852000,
+    "ytd_cfo": 122469136000,
+    "ytd_depreciation": 30617284000,
+    "ytd_capex": -76543210000
+  },
+  "previous": {
+    "cash": 137777778000,
+    "current_assets": 352098766000,
+    "total_assets": 765432100000,
+    "current_liabilities": 267901235000,
+    "total_equity": 306172840000,
+    "ytd_revenue": 551111112000,
+    "ytd_gross_profit": 191358025000,
+    "ytd_operating_profit": 114814815000,
+    "ytd_net_income": 76543210000,
+    "ytd_cfo": 99506173000,
+    "ytd_depreciation": 22962963000,
+    "ytd_capex": -61234568000
+  },
+  "checks": [
+    {
+      "section": "balance",
+      "label": "TOPLAM DURAN VARLIKLAR",
+      "tl": [
+        497530865000,
+        413333334000
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "TOPLAM UZUN VADELİ YÜKÜMLÜLÜKLER",
+      "tl": [
+        229629630000,
+        191358025000
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "TOPLAM YÜKÜMLÜLÜKLER",
+      "tl": [
+        535802470000,
+        459259260000
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "TOPLAM KAYNAKLAR",
+      "tl": [
+        918518520000,
+        765432100000
+      ]
+    },
+    {
+      "section": "income",
+      "label": "Hasılat",
+      "tl": [
+        612345680000,
+        551111112000,
+        329135803000,
+        298518519000
+      ]
+    },
+    {
+      "section": "income",
+      "label": "BRÜT KAR (ZARAR)",
+      "tl": [
+        229629630000,
+        191358025000,
+        122469136000,
+        99506173000
+      ]
+    },
+    {
+      "section": "income",
+      "label": "ESAS FAALİYET KARI (ZARARI)",
+      "tl": [
+        137777778000,
+        114814815000,
+        76543210000,
+        61234568000
+      ]
+    },
+    {
+      "section": "income",
+      "label": "DÖNEM KARI (ZARARI)",
+      "tl": [
+        91851852000,
+        76543210000,
+        53580247000,
+        45925926000
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "DÖNEM BAŞI NAKİT VE NAKİT BENZERLERİ",
+      "tl": [
+        137777778000,
+        99506173000
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "DÖNEM SONU NAKİT VE NAKİT BENZERLERİ",
+      "tl": [
+        183703704000,
+        137777778000
+      ]
+    }
+  ],
+  "current_3m_start": "2097-04-01",
+  "current_3m_end": "2097-06-30"
+}
