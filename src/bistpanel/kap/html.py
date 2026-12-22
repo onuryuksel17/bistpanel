@@ -16,7 +16,7 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
-from .._text import ascii_upper, tr_number
+from .._text import ascii_upper, number_status, statement_scope, tr_number
 from .items import _DATE, _EVIDENCE, _flow_window, _header_key, _tl_observation
 
 SECTIONS = [
@@ -31,15 +31,23 @@ FILE_NAME = re.compile(r"^(.+?)_(\d+)_(\d{4})_(\d)\.xls$")
 
 #: Output columns of :func:`parse_bytes`; optional local date evidence is appended.
 COLUMNS = ["section", "row", "label", "note", "current", "previous", "current_3m", "previous_3m",
-           "codes", "notification_id", "year", "quarter", "statement_type", "unit", "current_3m_start", "current_3m_end", "current_flow_interval", *_EVIDENCE]
+           "codes", "notification_id", "year", "quarter", "statement_type", "unit", "current_3m_start", "current_3m_end", "current_flow_interval",
+           *_EVIDENCE, "distribution_region"]
 
+_THOUSAND_TL_SPELLINGS = frozenset({"Bin TL", "BinTL", "BİN TL", "Bin T.L.", "TL (Bin)", "1.000 TL"})
 _TL = re.compile(r"(?:(1|BIN|1\.000|1000|MILYON|1\.000\.000|1000000) )?(?:TL|TRY|TURK LIRASI)")
 _CURRENT_RANGE = re.compile(rf"CARI DONEM {_DATE}\s*[-–—]\s*{_DATE}")
 _CURRENT_LABEL = re.compile(rf"CARI DONEM(?: {_DATE}(?:\s*[-–—]\s*{_DATE})?)?")
 
 
 def _unit_multiplier(value: str) -> float:
-    text = ascii_upper(unicodedata.normalize("NFC", value))
+    if isinstance(value, str):
+        stripped = unicodedata.normalize("NFC", value).strip()
+        if stripped in _THOUSAND_TL_SPELLINGS:
+            return 1e3
+        if stripped.startswith("(") and stripped.endswith(")") and stripped[1:-1].strip() in _THOUSAND_TL_SPELLINGS:
+            return 1e3
+    text = ascii_upper(value)
     if text.startswith("(") and text.endswith(")"):
         text = text[1:-1].strip()
     m = _TL.fullmatch(text)
@@ -58,12 +66,18 @@ def _unique(values, missing):
 
 
 def _unit(cells):
-    return _unique([_unit_multiplier(v) for v in cells[1:]], np.nan)
+    nonempty = [v for v in cells[1:] if str(v).strip()]
+    return _unique([_unit_multiplier(v) for v in nonempty], np.nan)
 
 
 def _cells(td):
     # text_content() would also read a nested, physically different table.
-    return [re.sub(r"\s+", " ", " ".join(x.itertext())).strip() if not x.xpath(".//table") else "" for x in td]
+    return [
+        unicodedata.normalize("NFC", re.sub(r"\s+", " ", " ".join(x.itertext())).strip())
+        if not x.xpath(".//table")
+        else ""
+        for x in td
+    ]
 
 
 def _metadata(cells, name):
@@ -131,6 +145,8 @@ def _remaining_span(cells, nrows):
 class _Section:
     """Buffer just one section so a contradiction cannot leave half of it verified."""
     name: str | None = None
+    region: int | None = None
+    allocation_seen: bool = False
     fallback: float = np.nan
     fallback_proven: bool = False
     scope_proven: bool = True
@@ -143,12 +159,22 @@ class _Section:
     windows: list = field(default_factory=list)
     rows: list = field(default_factory=list)
 
+    def grouping(self, i, label, note, flat):
+        # Allocation headers are provenance, not data runs. Preserve intervening
+        # blank group boundaries too, without consuming a pending unit or period.
+        if self.name != "income":
+            return
+        self.allocation_seen |= "DAGILIM" in _header_key(label)
+        if self.allocation_seen:
+            yield (self.name, i, label, note, *([np.nan] * 5), None, None, None,
+                   np.nan, "missing", np.nan, "missing", self.region if flat else None)
+
     def amounts(self):
         if self.name in _SKIP:
             return
         scale = _unique(self.declarations, np.nan) if self.declarations else self.fallback
         window = _unique(self.windows, None)
-        for i, label, note, values, flat, width in self.rows:
+        for i, label, note, values, tokens, flat, width in self.rows:
             # No local title, folded amount columns or a conflicting declaration: keep the line, not an invented TL value.
             unit = scale if self.name is not None and flat and self.periods_proven and self.scope_proven else np.nan
             amounts = [v * unit for v in values]
@@ -162,8 +188,8 @@ class _Section:
             # In multi-table filings the strict A1 totals require a local declaration.
             # A0 still reports the four ordinary amounts with the established table default.
             proven = np.isfinite(unit) and (bool(self.declarations) or self.fallback_proven)
-            cur = _tl_observation(values[0], amounts[0], proven)
-            prev = _tl_observation(values[1], amounts[1], proven)
+            cur = _tl_observation(values[0], amounts[0], proven, token=tokens[0])
+            prev = _tl_observation(values[1], amounts[1], proven, token=tokens[1])
             # Never certify a contradictory explicit current/previous role or YTD interval.
             if not (self.periods_proven and self.current_ytd) and not np.isnan(values[0]):
                 cur = (np.nan, "unverified_period")
@@ -175,7 +201,7 @@ class _Section:
                 if not np.isnan(values[1]):
                     prev = (np.nan, "unverified_scope")
             interval = self.current_flow_interval if self.current_ytd and np.isfinite(amounts[0]) else None
-            yield self.name, i, label, note, *amounts, unit, *dates, interval, *cur, *prev
+            yield self.name, i, label, note, *amounts, unit, *dates, interval, *cur, *prev, self.region
 
 
 def _table_rows(table, records, *, single_table, year, quarter):
@@ -201,14 +227,19 @@ def _table_rows(table, records, *, single_table, year, quarter):
                 if has_title and scale != default:  # a section-specific change ends any leading table default for future sections
                     default = np.nan
             continue
+        if _metadata(c, "FINANSAL TABLO NITELIGI") is not None:
+            continue  # scope is collected separately; a padded declaration is not an amount
         if len(c) == 2 and not c[0] and c[1]:
+            if section.name == "income" and "DAGILIM" in _header_key(c[1]):
+                yield from section.grouping(i, c[1], "", flat)
+                continue
             yield from section.amounts()
             name = next((nm for nm, rx in SECTIONS if rx.match(c[1])), None)
             if not has_title and can_default and name:
                 default = _unique(pending, np.nan)
             if name is None:  # an unfamiliar title is not proof of the old section
                 default = np.nan
-            section = _Section(name=name, fallback=default, fallback_proven=single_table, declarations=pending)
+            section = _Section(name=name, region=i, fallback=default, fallback_proven=single_table, declarations=pending)
             pending = []
             has_title = True
             continue
@@ -235,12 +266,19 @@ def _table_rows(table, records, *, single_table, year, quarter):
             section.windows.append(_quarter_window(c, flat) if not section.rows else None)
             continue
         if len(c) < 5 or c[0]:
+            if 2 < len(c) < 5 and not c[0] and c[1]:
+                # No quantitative roles are proved by this shape. A pure
+                # heading may delimit an allocation without becoming a data run.
+                yield from section.grouping(i, c[1], c[2], flat and not any(c[2:]))
             continue
         if not c[1]:
             continue
-        values = [tr_number(x) for x in c[3:7]]
-        if all(np.isnan(v) for v in values):
-            continue  # a nonnumeric grouping row is not a data run or a unit boundary
+        # A nested physical table cannot establish a numeric cell in this table.
+        tokens = ["<nested table>" if cell.xpath(".//table") else text for cell, text in zip(td[3:7], c[3:7])]
+        values = [tr_number(x) for x in tokens]
+        if all(number_status(token, value) == "missing" for token, value in zip(tokens, values)):
+            yield from section.grouping(i, c[1], c[2], flat)
+            continue
         if pending:
             if has_title:
                 prior = _unique(section.declarations, np.nan) if section.declarations else section.fallback
@@ -250,7 +288,7 @@ def _table_rows(table, records, *, single_table, year, quarter):
             pending = []
         if not has_title:
             can_default = False  # no preamble can jump over an intervening amount
-        section.rows.append((i, c[1], c[2], values + [np.nan] * (4 - len(values)), flat and len(c) <= 7, len(c)))
+        section.rows.append((i, c[1], c[2], values + [np.nan] * (4 - len(values)), tokens, flat and len(c) <= 7, len(c)))
     yield from section.amounts()
 
 
@@ -300,12 +338,27 @@ def _bulk_metadata(table):
         return np.nan, False
     rows = prev.findall("tbody/tr")
     if (len(rows) != 2 or len(prev) != 1 or len(prev[0]) != 2 or prev.find(".//table") is not None
-            or any(len(row) != 2 for row in rows)
+            or [s.strip() for s in prev.itertext() if s.strip()] != [s.strip() for row in rows for s in row.itertext() if s.strip()]
+            or any(len(row) < 2 for row in rows)
             or any(c.tag != "td" or c.get("colspan", "1") != "1" or c.get("rowspan", "1") != "1" for row in rows for c in row)):
         return np.nan, False
-    unit, scope = (_cells(row) for row in rows)
-    proven = _header_key(scope[0]) == "FINANSAL TABLO NITELIGI" and _header_key(scope[1]) in {"KONSOLIDE", "KONSOLIDE OLMAYAN"}
-    return _unit_multiplier(unit[1]) if _header_key(unit[0]) == "SUNUM PARA BIRIMI" else np.nan, proven
+    unit_decl = scope_decl = None
+    for row in rows:
+        cells = _cells(row)
+        u = _metadata(cells, "SUNUM PARA BIRIMI")
+        s = _metadata(cells, "FINANSAL TABLO NITELIGI")
+        if u is not None and unit_decl is None:
+            unit_decl = u
+        elif s is not None and scope_decl is None:
+            scope_decl = s
+        else:
+            return np.nan, False
+    if unit_decl is None or scope_decl is None:
+        return np.nan, False
+    scope_vals = [v for v in scope_decl[1:] if str(v).strip()]
+    scope_keys = [statement_scope(v) for v in scope_vals]
+    proven = bool(scope_keys) and all(k is not None for k in scope_keys) and len(set(scope_keys)) == 1
+    return _unit(unit_decl), proven
 
 
 def _bulk_header(record, span):
@@ -351,7 +404,7 @@ def _bulk_periods(section, headers, year, quarter):
 
 def _bulk_rows(table, records, title, name, year, quarter):
     scale, scope = _bulk_metadata(table)
-    section = _Section(name=name, declarations=[scale], scope_proven=scope)
+    section = _Section(name=name, region=records[title][0], declarations=[scale], scope_proven=scope)
     headers = records[:title]
     section.periods_proven = _bulk_periods(section, headers, year, quarter)
     step = 3 if len(headers) == 2 and name == "balance" else 1
@@ -366,6 +419,11 @@ def _bulk_rows(table, records, title, name, year, quarter):
             section.scope_proven = False
         if any(_has_class(c, "context-header") for c in cells) or (i != records[title][0] and _bulk_title(cells)):
             section.periods_proven = False
+        if i != records[title][0] and len(cells) == 2 and not text[0] and _has_class(cells[0], "taxonomy-nondimensional-context-cell"):
+            heading = _panel_label(cells[1])
+            if heading and not _bulk_title(cells):
+                yield from section.grouping(i, heading, "", flat)
+            continue
         if len(cells) < 4 or text[0] or not _has_class(cells[0], "taxonomy-nondimensional-context-cell"):
             continue
         label = _panel_label(cells[1])
@@ -375,10 +433,17 @@ def _bulk_rows(table, records, title, name, year, quarter):
                    and all(_has_class(c, "taxonomy-context-value") for c in cells[3:]))
         # TP and YP are components. Read only the explicit Toplam from each
         # group. A third balance period is never a three-month flow.
-        values = [tr_number(x) for x in text[2+step::step][:2 if name == "balance" else 4]]
-        if all(np.isnan(x) for x in values):
+        limit = 2 if name == "balance" else 4
+        val_cells = cells[2 + step :: step][:limit]
+        val_texts = text[2 + step :: step][:limit]
+        tokens = ["<nested table>" if cell.xpath(".//table") else t for cell, t in zip(val_cells, val_texts)]
+        values = [tr_number(x) for x in tokens]
+        if all(number_status(token, value) == "missing" for token, value in zip(tokens, values)):
+            yield from section.grouping(i, label, text[2], aligned)
             continue
-        section.rows.append((i, label, text[2], values + [np.nan] * (4 - len(values)), aligned, len(cells)))
+        padded_values = values + [np.nan] * (4 - len(values))
+        padded_tokens = tokens + [""] * (4 - len(tokens))
+        section.rows.append((i, label, text[2], padded_values, padded_tokens, aligned, len(cells)))
     yield from section.amounts()
 
 
@@ -451,7 +516,8 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
         rows = list(_bulk_statements(tables, year, quarter))
     else:
         rows = [r for table, records in tables.items() for r in _table_rows(table, records, single_table=single_table, year=year, quarter=quarter)]
-    local = ["unit", "current_3m_start", "current_3m_end", "current_flow_interval", *_EVIDENCE]
+    local = ["unit", "current_3m_start", "current_3m_end", "current_flow_interval",
+             *_EVIDENCE, "distribution_region"]
     d = pd.DataFrame(rows, columns=COLUMNS[:8] + local).sort_values("row", ignore_index=True)
     d["codes"] = m.group(1)
     d["notification_id"] = int(m.group(2))
