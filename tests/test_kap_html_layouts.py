@@ -221,3 +221,140 @@ def test_bulk_distribution_region_and_unparseable_token_follow_a17_contracts():
     assert "unparseable" in set(lines_bad.current_tl_status)
     with pytest.warns(UserWarning, match="ytd_operating_profit"):
         assert pd.isna(items.from_html(lines_bad).iloc[0].ytd_operating_profit)
+
+
+@pytest.mark.parametrize("income_unit", [False, True])
+def test_tur2_b1_flat_multitable_uses_uniform_local_evidence_gate(income_unit):
+    inc_unit = "<tr><td>Sunum Para Birimi</td><td>Bin TL</td></tr>" if income_unit else ""
+    raw = (
+        "<html><body><table>"
+        "<tr><td>Sunum Para Birimi</td><td>Bin TL</td></tr>"
+        "<tr><td>Finansal Tablo Niteliği</td><td>Konsolide</td></tr>"
+        "<tr><td></td><td>Finansal Durum Tablosu</td></tr>"
+        "<tr><td></td><td>TOPLAM VARLIKLAR</td><td></td><td>80</td><td>70</td></tr>"
+        "<tr><td></td><td>Kar veya Zarar Tablosu</td></tr>"
+        f"{inc_unit}"
+        "<tr><td></td><td>Hasılat</td><td></td><td>33</td><td>21</td></tr>"
+        "<tr><td></td><td>Esas Faaliyet Kârı</td><td></td><td>7</td><td>6</td></tr>"
+        "</table><table><tr><td>FİHRİST</td></tr></table></body></html>"
+    )
+    df = html.parse_bytes(raw.encode("utf-8"), "SYNTH_810_2097_2.xls")
+    out = items.extract(df)
+    assert out["total_assets"] == 80_000.0
+    if income_unit:
+        assert [out["ytd_revenue"], out["ytd_operating_profit"]] == [33_000.0, 7_000.0]
+        assert set(df.loc[df.section.eq("income"), "current_tl_status"]) == {"ok"}
+    else:
+        assert pd.isna(out["ytd_revenue"]) and pd.isna(out["ytd_operating_profit"])
+        assert set(df.loc[df.section.eq("income"), "current_tl_status"]) == {"unverified_unit"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("foreign", [False, True])
+def test_tur2_b2_distinct_duplicate_pl_tables_are_not_spliced(reverse, foreign):
+    from copy import deepcopy
+
+    data, expected = _case("B24-T-k")
+    doc = lxml.html.fromstring(data)
+    t1 = doc.xpath("//body/table[contains(@class,'financial-table')]")[1]
+    m1 = t1.getprevious()
+    b1 = t1.find("tbody")
+    b1[1][1].xpath(".//td[1]/div")[0].text = "Kar veya Zarar Tablosu"
+    t2, m2 = deepcopy(t1), deepcopy(m1)
+    b2 = t2.find("tbody")
+    if foreign:
+        m2.xpath("./tbody/tr")[0][-1].text = "USD"
+    # Table 1 keeps only revenue (row index 2); Table 2 keeps only operating profit (row index 4).
+    for idx in range(len(b1) - 1, 2, -1):
+        b1.remove(b1[idx])
+    for idx in range(len(b2) - 1, 1, -1):
+        if idx != 4:
+            b2.remove(b2[idx])
+    if reverse:
+        m1.addprevious(m2)
+        m1.addprevious(t2)
+    else:
+        t1.addnext(t2)
+        t1.addnext(m2)
+    with pytest.warns(UserWarning, match="conflicting duplicate income tables"):
+        lines = _parse(doc, expected)
+    out = items.extract(lines)
+    assert pd.isna(out["ytd_revenue"]) and pd.isna(out["ytd_operating_profit"])
+    assert out["total_assets"] == expected["items"]["total_assets"]
+
+
+def test_tur2_b2_identical_duplicate_pl_table_survives():
+    from copy import deepcopy
+
+    data, expected = _case("B24-T-k")
+    doc = lxml.html.fromstring(data)
+    t1 = doc.xpath("//body/table[contains(@class,'financial-table')]")[1]
+    m1 = t1.getprevious()
+    t1.find("tbody")[1][1].xpath(".//td[1]/div")[0].text = "Kar veya Zarar Tablosu"
+    t1.addnext(deepcopy(t1))
+    t1.addnext(deepcopy(m1))
+    out = items.extract(_parse(doc, expected))
+    assert out["ytd_revenue"] == expected["items"]["ytd_revenue"]
+    assert out["ytd_operating_profit"] == expected["items"]["ytd_operating_profit"]
+
+
+@pytest.mark.parametrize("pl_mode", ["present", "prev_only", "absent"])
+@pytest.mark.parametrize("boundary", ["normal", "extra_blank_td", "nonempty_role_td"])
+def test_tur2_b3_oci_header_variants_always_close_pl_allocation_block(pl_mode, boundary):
+    from copy import deepcopy
+
+    data, expected = _case("B24-T-k")
+    doc = lxml.html.fromstring(data)
+    b = doc.xpath("//body/table[contains(@class,'financial-table')]")[1].find("tbody")
+    start = deepcopy(b[1])
+    start[1].xpath(".//td[1]/div")[0].text = "Dönem Kârının (Zararının) Dağılımı"
+    oci = deepcopy(b[1])
+    oci[1].xpath(".//td[1]/div")[0].text = "Toplam Kapsamlı Gelirin Dağılımı"
+    if boundary == "extra_blank_td":
+        oci.append(lxml.html.fromstring("<td></td>"))
+    elif boundary == "nonempty_role_td":
+        oci[0].text = "SENTETİK"
+
+    def set_vals(row, vals):
+        for cell, val in zip(row[3:], vals):
+            cell.xpath(".//div[not(div)]")[0].text = None if val is None else str(val)
+
+    oci_parent = deepcopy(b[2])
+    oci_parent[1].xpath(".//td[1]/div")[0].text = "Ana Ortaklık Payları"
+    set_vals(oci_parent, (91, 81, None, None))
+    rows_to_add = [start]
+    if pl_mode != "absent":
+        pl_parent = deepcopy(b[2])
+        pl_parent[1].xpath(".//td[1]/div")[0].text = "Ana Ortaklık Payları"
+        set_vals(pl_parent, (42 if pl_mode == "present" else None, 32, None, None))
+        rows_to_add.append(pl_parent)
+    rows_to_add.extend([oci, oci_parent])
+    b.extend(rows_to_add)
+
+    lines = _parse(doc, expected)
+    cur = items.extract(lines, "current")["ytd_net_income_parent"]
+    prev = items.extract(lines, "previous")["ytd_net_income_parent"]
+    if pl_mode == "present":
+        assert (cur, prev) == (42.0, 32.0)
+    elif pl_mode == "prev_only":
+        assert pd.isna(cur) and prev == 32.0
+    else:
+        assert pd.isna(cur) and pd.isna(prev)
+
+
+def test_tur2_medium_equivalent_scope_alias_preserved_and_real_conflict_rejected():
+    data, expected = _case("B24-T-k")
+    doc = lxml.html.fromstring(data)
+    meta_inc = doc.xpath("//body/table[contains(@class,'financial-header-table')]")[1]
+    meta_inc.xpath("./tbody/tr")[1][-1].text = "Consolidated"
+    lines = _parse(doc, expected)
+    out = items.extract(lines)
+    assert out["total_assets"] == expected["items"]["total_assets"]
+    assert out["ytd_revenue"] == expected["items"]["ytd_revenue"]
+    assert out["ytd_operating_profit"] == expected["items"]["ytd_operating_profit"]
+    assert set(lines.statement_type) == {"Konsolide"}
+
+    meta_inc.xpath("./tbody/tr")[1][-1].text = "NON-CONSOLIDATED"
+    with pytest.warns(UserWarning, match="conflicting statement types"):
+        bad = _parse(doc, expected)
+    assert bad[AMOUNTS + ["verified_current_tl", "verified_previous_tl"]].isna().all().all()

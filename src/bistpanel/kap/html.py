@@ -172,7 +172,7 @@ class _Section:
     def amounts(self):
         if self.name in _SKIP:
             return
-        scale = _unique(self.declarations, np.nan) if self.declarations else self.fallback
+        scale = _unique(self.declarations, np.nan) if self.declarations else (self.fallback if self.fallback_proven else np.nan)
         window = _unique(self.windows, None)
         for i, label, note, values, tokens, flat, width in self.rows:
             # No local title, folded amount columns or a conflicting declaration: keep the line, not an invented TL value.
@@ -185,9 +185,7 @@ class _Section:
             if not self.quarter_roles:
                 amounts[2:] = [np.nan, np.nan]
             dates = window[1:] if window and window[0] == width and np.isfinite(amounts[2]) else (None, None)
-            # In multi-table filings the strict A1 totals require a local declaration.
-            # A0 still reports the four ordinary amounts with the established table default.
-            proven = np.isfinite(unit) and (bool(self.declarations) or self.fallback_proven)
+            proven = np.isfinite(unit)
             cur = _tl_observation(values[0], amounts[0], proven, token=tokens[0])
             prev = _tl_observation(values[1], amounts[1], proven, token=tokens[1])
             # Never certify a contradictory explicit current/previous role or YTD interval.
@@ -419,15 +417,21 @@ def _bulk_rows(table, records, title, name, year, quarter):
             section.scope_proven = False
         if any(_has_class(c, "context-header") for c in cells) or (i != records[title][0] and _bulk_title(cells)):
             section.periods_proven = False
-        if i != records[title][0] and len(cells) == 2 and not text[0] and _has_class(cells[0], "taxonomy-nondimensional-context-cell"):
-            heading = _panel_label(cells[1])
-            if heading and not _bulk_title(cells):
-                yield from section.grouping(i, heading, "", flat)
+        if i == records[title][0]:
             continue
-        if len(cells) < 4 or text[0] or not _has_class(cells[0], "taxonomy-nondimensional-context-cell"):
+        label = _panel_label(cells[1]) if len(cells) >= 2 else ""
+        is_data_shape = len(cells) >= 4 and not text[0] and _has_class(cells[0], "taxonomy-nondimensional-context-cell")
+        if not is_data_shape:
+            if label and not _bulk_title(cells):
+                clean_heading = (flat and not text[0] and _has_class(cells[0], "taxonomy-nondimensional-context-cell")
+                                 and all(not t for t in text[2:]))
+                yield from section.grouping(i, label, "", clean_heading)
+            elif section.name == "income" and section.allocation_seen and any(text):
+                yield from section.grouping(i, next(t for t in text if t), "", False)
             continue
-        label = _panel_label(cells[1])
         if not label:
+            if section.name == "income" and section.allocation_seen and any(text):
+                yield from section.grouping(i, next(t for t in text if t), "", False)
             continue
         aligned = (flat and len(cells) == width and _has_class(cells[2], "taxonomy-footnote-cell")
                    and all(_has_class(c, "taxonomy-context-value") for c in cells[3:]))
@@ -460,12 +464,32 @@ def _bulk_statements(tables, year, quarter):
                 break
     # Some sectors include a second, combined OCI statement after their P&L.
     standalone = any(name == "income" for *_, name in statements)
+    grouped: dict[str, list[list[tuple]]] = defaultdict(list)
     for table, records, pos, name in statements:
         if name == "combined":
             if standalone:
                 continue
             name = "income"
-        yield from _bulk_rows(table, records, pos, name, year, quarter)
+        grouped[name].append(list(_bulk_rows(table, records, pos, name, year, quarter)))
+
+    def _sig(row):
+        return tuple(None if isinstance(x, float) and np.isnan(x) else x for x in (row[0], *row[2:-1]))
+
+    for name, copies in grouped.items():
+        if len(copies) == 1:
+            yield from copies[0]
+            continue
+        sigs = [tuple(_sig(r) for r in rows) for rows in copies]
+        if len(set(sigs)) == 1:
+            yield from copies[0]
+            continue
+        warnings.warn(f"conflicting duplicate {name} tables in HTML filing; amounts withheld", UserWarning, stacklevel=3)
+        for rows in copies:
+            for r in rows:
+                scur = "missing" if r[13] == "missing" else "unverified_unit"
+                sprev = "missing" if r[15] == "missing" else "unverified_unit"
+                yield (r[0], r[1], r[2], r[3], np.nan, np.nan, np.nan, np.nan, np.nan, None, None, None,
+                       np.nan, scur, np.nan, sprev, None)
 
 
 def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
@@ -509,7 +533,7 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
         if scope is not None:
             for value in scope[1:]:
                 if value:
-                    statement_types.setdefault(_header_key(value), value)
+                    statement_types.setdefault(statement_scope(value) or _header_key(value), value)
     single_table = len(doc.xpath("descendant-or-self::table")) == 1
     year, quarter = int(m.group(3)), int(m.group(4))
     if bulk:
