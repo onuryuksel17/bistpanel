@@ -136,6 +136,51 @@ def test_operating_subtotal_before_interest_and_tax_is_not_the_total(final):
     assert pair(d, "ytd_cfo") == [88., 74.]
 
 
+@pytest.mark.parametrize("sub", ["İşletme Faaliyetlerinden Kaynaklanan Net Nakit", "İşletme Faaliyetlerinden Sağlanan Net Nakit"])
+@pytest.mark.parametrize("scale", [1., 1000.])
+def test_subtotal_under_the_historical_label_is_questioned_too(sub, scale):
+    rows_ = [(sub, 5., 80.), TAX, INTEREST, ("İşletme Faaliyetlerinden Elde Edilen Nakit", -7., 74.), *INVEST]
+    d = cash([(a, None if b is None else b * scale, None if c is None else c * scale) for a, b, c in rows_])
+    assert pair(d, "ytd_cfo") == [-7. * scale, 74. * scale]
+
+
+@pytest.mark.parametrize("final", [
+    "İşletme Faaliyetlerinden Elde Edilen Nakit Girişi/(Çıkışı)", "İşletme Faaliyetlerinden Net Nakit / (Kullanılan)",
+    "İşletme Faaliyetlerinden Nakit Toplamı", "İşletme Faaliyetlerinden Elde Edilen Nakit 5", "- İşletme Faaliyetlerinden Elde Edilen Nakit",
+    "I. İşletme Faaliyetlerinden Elde Edilen Nakit", "TOPLAM İŞLETME FAALİYETLERİNDEN NAKİT", "Faaliyetlerden Elde Edilen Net Nakit",
+])
+def test_a_bridged_total_counts_whatever_its_spelling(final):
+    assert pair(cash([(SUB, 100., 80.), TAX, INTEREST, (final, 88., 74.), *INVEST]), "ytd_cfo") == [88., 74.]
+
+
+def test_a_payment_naming_another_activity_does_not_end_the_operating_block():
+    d = cash([(SUB, 100., 80.), ("Yatırım Faaliyetleri ile ilgili ödenen vergi", -9., -4.), ("Finansman Faaliyetlerine İlişkin Ödenen Faiz", -3., -2.),
+              ("İşletme Faaliyetlerinden Elde Edilen Nakit", 88., 74.), *INVEST])
+    assert pair(d, "ytd_cfo") == [88., 74.]
+
+
+@pytest.mark.parametrize("final", ["refused", "blank"])
+def test_a_final_total_without_a_usable_current_amount_withholds_the_subtotal(final):
+    d = cash([(SUB, 100., 80.), TAX, INTEREST, ("İşletme Faaliyetlerinden Elde Edilen Nakit", None, 74.), *INVEST])
+    if final == "refused":
+        d.loc[3, "current_tl_status"] = "unparseable"
+    with pytest.warns(UserWarning, match="ytd_cfo.*current"):
+        assert pair(d, "ytd_cfo") == [None, 74.]
+
+
+def test_unfilled_rows_are_neither_totals_nor_headings():
+    heading, final = "A. İŞLETME FAALİYETLERİNDEN NAKİT AKIŞLARI", "İşletme Faaliyetlerinden Elde Edilen Nakit"
+    assert pair(cash([(SUB, 100., 80.), (final, 0., 0.), *INVEST]), "ytd_cfo") == [100., 80.]
+    assert pair(cash([(heading, 0., 0.), (SUB, 100., 80.), TAX, INTEREST, (final, 88., 74.), *INVEST]), "ytd_cfo") == [88., 74.]
+
+
+def test_a_heading_that_repeats_the_subtotal_is_a_contradiction():
+    d = cash([("A. İŞLETME FAALİYETLERİNDEN NAKİT AKIŞLARI", 100., 74.), (SUB, 100., 80.), TAX, INTEREST,
+              ("İşletme Faaliyetlerinden Elde Edilen Nakit", 88., 74.), *INVEST])
+    with pytest.warns(UserWarning, match="ytd_cfo.*current"):
+        assert pair(d, "ytd_cfo") == [None, 74.]
+
+
 def test_operating_totals_that_do_not_bridge_are_ambiguous():
     d = cash([(SUB, 100., 80.), TAX, INTEREST, ("İşletme Faaliyetlerinden Elde Edilen Nakit", 70., 74.), *INVEST])
     with pytest.warns(UserWarning, match="ytd_cfo.*current"):
