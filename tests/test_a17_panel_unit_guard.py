@@ -143,9 +143,37 @@ def test_prior_revision_only_applies_to_later_filings_and_never_retroactively_ta
     q1_new = {**q1, "notification_id": 911, "source_file": "ZZTEST_911", "total_assets": 1e5, "published": "20.09.2024 10:00:00"}
     q2_new = {**q2, "notification_id": 912, "source_file": "ZZTEST_912", "published": "21.09.2024 10:00:00"}
     before_q2_new, _ = run([q1_new, q1, q2], pit=pit, cutoff="2024-09-20T12:00:00")
-    assert before_q2_new.unit_suspect_1000.tolist() == [True, False]
+    assert before_q2_new.unit_suspect_1000.tolist() == [True, True]  # two filings in force, two levels
     after, _ = run([q2_new, q1_new, q1, q2], pit=pit, cutoff="2024-09-21T12:00:00")
-    assert after.unit_suspect_1000.tolist() == [True, False]
+    assert after.unit_suspect_1000.tolist() == [True, True]
+
+
+@pytest.mark.parametrize("pit", [False, True])
+@pytest.mark.parametrize("amounts,revised,corrected,flags", [
+    ([1e5, 1e5, 1e8, 1e8, 1e8], 2, 1e8, [True, False, False, False, False]),
+    ([1e5, 1e5], 1, 1e8, [True, True]),
+    ([1e8, 1e8, 1e5, 1e5], 3, 1e8, [False, False, True, True]),
+    ([1e8, 1e8, 1e5, 1e5], 4, 1e8, [False, False, True, False]),
+])
+def test_a_corrected_filing_is_never_outvoted_by_its_own_old_version(pit, amounts, revised, corrected, flags):
+    rows = [make(i, x) for i, x in enumerate(amounts, 1)]
+    rows.append({**rows[revised - 1], "notification_id": 940, "source_file": "ZZTEST_940", "total_assets": corrected,
+                 "published": "20.11.2026 10:00:00"})
+    p, _ = run(rows, pit=pit)
+    assert p.unit_suspect_1000.tolist() == flags
+
+
+@pytest.mark.parametrize("levels", ["".join("HL"[int(b)] for b in f"{i:06b}") for i in range(64)])
+def test_two_levels_are_never_both_shown_across_an_open_step(levels):
+    p, _ = run([make(i, 1e8 if c == "H" else 1e5) for i, c in enumerate(levels, 1)])
+    shown = [c for c, f in zip(levels, p.unit_suspect_1000) if not f]
+    counts = {c: levels.count(c) for c in "HL"}
+    if "HL" in levels or "LH" in levels:
+        # Only the level with more filings behind it may survive a step it takes part in.
+        assert len(set(shown)) <= 1, (levels, p.unit_suspect_1000.tolist())
+        assert not shown or counts[shown[0]] * 2 > len(levels)
+    else:
+        assert shown == list(levels)
 
 @pytest.mark.parametrize("include_future", [False, True])
 def test_smaller_first_period_is_not_quarantined_until_larger_filing_becomes_visible(include_future):
@@ -212,4 +240,4 @@ def test_no_snapshot_uses_a_filing_released_after_its_cutoff(pit):
         full, _ = run(rows, pit=True, cutoff=cut)
         only, _ = run(rows[:seen], pit=True, cutoff=cut)
         pd.testing.assert_frame_equal(full, only)
-    assert run(rows, pit=pit, cutoff="2026-06-16T10:00:00")[0].unit_suspect_1000.tolist() == [False] + [True] * 5
+    assert run(rows, pit=pit, cutoff="2026-06-16T10:00:00")[0].unit_suspect_1000.tolist() == [True] * 6

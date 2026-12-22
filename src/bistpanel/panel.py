@@ -592,7 +592,8 @@ def _outliers(values, low, high):
             for losing, m in ((ours <= theirs, k), (theirs <= ours, k + 1)):
                 if losing:
                     flagged.update(runs[m])
-                    if gap(m) > _SAME_LEVEL:  # surrounded too loosely, or open-ended: its neighbour is not cleared
+                    # Surrounded too loosely, or the newest filing: its neighbour is not cleared yet.
+                    if m > 0 and gap(m) > _SAME_LEVEL:
                         flagged.update((a, b))
         elif len(runs[k + 1]) == 1 and k + 2 == len(runs):
             flagged.update((a, b))           # the newest filing: the next one decides
