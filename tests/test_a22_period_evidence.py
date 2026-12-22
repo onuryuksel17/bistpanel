@@ -111,3 +111,19 @@ def test_quarterly_filings_do_not_carry_annual_evidence():
     r = items.from_legacy(d).iloc[0]
     assert d.filing_period_evidence.unique().tolist() == ["dated"] and r.ytd_cfo == 41
     assert "period_evidence" not in r or pd.isna(r.period_evidence)
+
+
+@pytest.mark.parametrize("second,code", [(None, "TEST"), ("same", "TEST"), ("ÖRNEK / TEST , 2012/Yıllık [Solo] 20.02.2013 10:00:00", None)])
+def test_identity_below_a_list_of_annexes_is_read_only_if_it_is_unique(second, code):
+    title = "ÖRNEK / TEST , 2013/Yıllık [Solo] 20.02.2014 10:00:00"
+    annex = [["BORSA İSTANBUL A.Ş. [TEST] 20.02.2014 10:00:00"], ["Finansal Durum Tablosu (Bilanço)"], [None], ["ekte yer almaktadır.<br/>"]]
+    rows = [*annex, *annex, [title], ["Bilanço"], HEAD, ["Dönem", "31.12.2013", "31.12.2012"], UNIT, ["TOPLAM VARLIKLAR", 900, 800]]
+    if second:
+        rows.append([title if second == "same" else second])
+    d = legacy.parse_bytes(xlsx_bytes(rows), "MT_FILE.xls")
+    out = items.from_legacy(d)
+    if code:
+        assert out.iloc[0][["code", "year", "quarter", "total_assets"]].tolist() == [code, 2013, 4, 900]
+        assert out.iloc[0].published == "20.02.2014 10:00:00"
+    else:
+        assert out.empty

@@ -315,7 +315,14 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         warnings.simplefilter("ignore")
         v = pd.read_excel(io.BytesIO(b), header=None, dtype=object, keep_default_na=False)
     lab = v[0].map(lambda x: str(x).strip() if pd.notna(x) else "")
-    h = HEADER.match(lab.iloc[0]) if len(lab) else None
+    # Some exports list the annexes of the disclosure first. The identity row then follows
+    # further down; it is used only if the whole sheet holds a single one.
+    top = 0
+    if len(lab) and not HEADER.match(lab.iloc[0]):
+        titles = [i for i, text in enumerate(lab) if HEADER.match(text)]
+        if titles and len({lab.iloc[i] for i in titles}) == 1:
+            top = titles[0]
+    h = HEADER.match(lab.iloc[top]) if len(lab) else None
     # Check displaced or repeated filing titles, not just a previously valid first
     # one. An explicit code list must never become the filename or first issuer.
     for possible_title in lab[lab.str.contains("/", regex=False) & lab.str.contains("[", regex=False)]:
@@ -368,7 +375,7 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     filed_year = meta["year"]
     filed_quarter = PERIOD_TO_QUARTER.get(meta["period"])
     mult = prev_mult = np.nan
-    for i in range(1, len(v)):
+    for i in range(top + 1, len(v)):
         previous_unit, pending = pending, None  # exactly adjacent rows, never across a blank or a section
         before_scope, pending_scope = pending_scope, None
         label = lab.iloc[i]
