@@ -384,12 +384,13 @@ def _legacy_cash_origin(section):
 
 # Deliberately wider than _LEGACY_CFO: any other operating total is recognized to
 # question the first one, even when its spelling alone would not earn a value.
-_OPERATING_CASH = re.compile(
-    r"(?:\(?(?:[A-Z]|[IVX]{1,4}|\d{1,2})\)? *[-.)]* +|(?:[A-Z]|[IVX]{1,4}|\d{1,2}) *[-.)]+ *|[-–•] *)?(?:(?:NET|TOPLAM) )*"
-    r"(?P<named>(?:ISLETME|ESAS) )?FAA?L\w* .*NAKIT.*"
+_ACTIVITY_CASH = re.compile(r"\bFAA?L\w*.*NAKIT|NAKIT.*\bFAA?L")
+_OPERATING_NAME = re.compile(r"\b(?:ISLETME|ESAS|ANA)\b")
+# Steps and parts of the operating section. "... oluşan nakit" is the 2009 template's own step
+# before payments; receipts and payments belong to the direct method.
+_CASH_COMPONENT = re.compile(
+    r"DURDURUL|SINIF|DIGER|ONCE|SATILMAK|DUZELT|MUTABAKAT|SERMAYE|OLUSAN|ODE(?:NEN|ME)|TAHSIL|(?<!NET )NAKIT (?:GIRISLERI|CIKISLARI)\b"
 )
-# "... oluşan nakit" is the 2009 template's own step before payments, never its total.
-_CASH_COMPONENT = re.compile(r"DURDURUL|SINIF|DIGER|ONCE|SATILMAK|DUZELT|MUTABAKAT|SERMAYE|OLUSAN")
 _CASH_HEADING_TOTAL = re.compile(rf"(?:A *[.)] *)?{_CFO_ACTIVITY} (?:NET )?NAKIT AKISLARI *:?")
 _NEXT_CASH_BLOCK = re.compile(r"(?P<ordinal>\(?(?:[BC]|II|III|2|3) *[-.)]+ *)?(?:YATIRIM|FINANSMAN) FAA?L")
 _PAYMENT = re.compile(r"ODE(?:NEN|ME|NMIS)|FAIZ|VERGI|TEMETTU|KAR PAYI|ALINAN|TAHSIL|KIDEM")
@@ -408,7 +409,7 @@ def _final_operating_cash(section, labels, col, seed):
     if verified not in section or status not in section or not labels.str.fullmatch(seed, na=False).any():
         return None
     comparative = section[other] if other in section else pd.Series(np.nan, index=section.index)
-    totals, items = [], []  # (position, amount or None, strong, heading), (position, amount or None)
+    totals, items = [], []  # (position, amount or None, strong, heading on top, component), (position, amount or None)
     for at, (label, amount, state, beside) in enumerate(zip(labels, section[verified], section[status], comparative)):
         blank = state == "missing"
         usable = state == "ok" and pd.notna(amount)
@@ -419,15 +420,17 @@ def _final_operating_cash(section, labels, col, seed):
         absent = blank and (pd.isna(beside) or beside == 0)
         if absent or (usable and amount == 0 and (pd.isna(beside) or beside == 0)):
             continue  # a heading or an unfilled template line
-        cash = _OPERATING_CASH.fullmatch(label)
-        if cash:
-            strong = bool(cash["named"]) and not _CASH_COMPONENT.search(label)
-            totals.append((at, amount if usable else None, strong, bool(_CASH_HEADING_TOTAL.fullmatch(label))))
+        if _ACTIVITY_CASH.search(label) and not re.search(r"\b(?:YATIRIM|FINANSMAN) FAA?L", label):
+            part = bool(_CASH_COMPONENT.search(label))
+            named = bool(_OPERATING_NAME.search(label))
+            # Only a heading with nothing above it is the total of what follows.
+            on_top = not items and not totals and bool(_CASH_HEADING_TOTAL.fullmatch(label))
+            totals.append((at, amount if usable else None, named and not part, on_top, part))
         elif not blank:
             items.append((at, amount if usable else None))
     strong = [t for t in totals if t[2]]
-    if not strong:
-        return None
+    if not strong or (len(totals) == 1 and strong[0][1] is None):
+        return None  # a single refused total has its own, more precise reason
 
     def between(low, high):
         amounts = [v for at, v in items if low < at < high]
@@ -435,7 +438,7 @@ def _final_operating_cash(section, labels, col, seed):
 
     def leads(start, stop, goal):
         """The rows after total ``start`` (up to ``stop``) turn it into ``goal``."""
-        moved = between(start[0], stop) if start[1] is not None else None
+        moved = between(start[0], stop) if start[1] else None
         if not moved or goal is None:
             return False
         # Printed figures are rounded to the reporting unit.
@@ -454,7 +457,7 @@ def _final_operating_cash(section, labels, col, seed):
             here = total
         elif leads(here, total[0], total[1]):
             here, moved_on = total, True
-        elif total[2]:
+        elif total[2] or not (total[4] or first[3]):
             here, proven = total, False
     if first[3] and first[1] is not None and not (proven and moved_on):
         return None  # components in no telling order below a stated total
