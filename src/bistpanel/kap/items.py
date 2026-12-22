@@ -382,75 +382,86 @@ def _legacy_cash_origin(section):
         return False
 
 
-# Deliberately wider than _LEGACY_CFO: a second operating total is recognized to
+# Deliberately wider than _LEGACY_CFO: any other operating total is recognized to
 # question the first one, even when its spelling alone would not earn a value.
-_OPERATING_TOTAL = re.compile(r"(?:(?:[A-Z]|[IVX]{1,4}|\d{1,2}) *[.)] *|[-–•] *)?(?:TOPLAM )?(?:(?:ISLETME|ESAS) )?FAA?L\w* .*NAKIT.*")
-_NOT_OPERATING_TOTAL = re.compile(
-    r"DURDURUL|SINIF|DIGER|DEGIS|ONCE|ARTIS|AZALIS|SATILMAK|DUZELT|MUTABAKAT|YATIRIM|FINANSMAN|ISLETME SERMAYE|NAKIT (?:GIRISLERI|CIKISLARI)\b"
+_OPERATING_CASH = re.compile(
+    r"(?:\(?(?:[A-Z]|[IVX]{1,4}|\d{1,2})\)? *[-.)]* +|(?:[A-Z]|[IVX]{1,4}|\d{1,2}) *[-.)]+ *|[-–•] *)?(?:(?:NET|TOPLAM) )*"
+    r"(?P<named>(?:ISLETME|ESAS) )?FAA?L\w* .*NAKIT.*"
 )
+_CASH_COMPONENT = re.compile(r"DURDURUL|SINIF|DIGER|ONCE|SATILMAK|DUZELT|MUTABAKAT|SERMAYE")
 _CASH_HEADING_TOTAL = re.compile(rf"(?:A *[.)] *)?{_CFO_ACTIVITY} (?:NET )?NAKIT AKISLARI *:?")
-_NEXT_CASH_BLOCK = re.compile(r"(?P<ordinal>(?:[BC]|II|III|2|3) *[.)] *)?(?:YATIRIM|FINANSMAN) FAA?L")
+_NEXT_CASH_BLOCK = re.compile(r"(?P<ordinal>\(?(?:[BC]|II|III|2|3) *[-.)]+ *)?(?:YATIRIM|FINANSMAN) FAA?L")
+_PAYMENT = re.compile(r"ODE(?:NEN|ME|NMIS)|FAIZ|VERGI|TEMETTU|KAR PAYI|ALINAN|TAHSIL|KIDEM")
 
 
-def _final_operating_cash(section, labels, col):
-    """Resolve "cash from operations, then interest/tax/severance paid, then the actual total".
+def _final_operating_cash(section, labels, col, seed):
+    """Settle several operating cash totals of one statement by arithmetic, not by wording.
 
-    Returns None when nothing questions the ordinary reading. The structure decides, not the
-    wording: a later total counts only if the rows in between bridge it from the earlier one.
+    Workbooks print "cash from operations, interest/tax/severance paid, actual total", or the
+    actual total above its components. A total is final if the printed rows lead from one to
+    the other. Returns None when nothing questions the ordinary reading, NaN when totals
+    differ and no sequence of rows explains them.
     """
     verified, status = f"verified_{col}_tl", f"{col}_tl_status"
     other = "verified_previous_tl" if col == "current" else "verified_current_tl"
-    if verified not in section or status not in section:
+    if verified not in section or status not in section or not labels.str.fullmatch(seed, na=False).any():
         return None
     comparative = section[other] if other in section else pd.Series(np.nan, index=section.index)
-    value = heading = final = None
-    bridge = 0.0
-    rival = unreadable = broken = False
-    for label, amount, state, beside in zip(labels, section[verified], section[status], comparative):
+    totals, items = [], []  # (position, amount or None, strong, heading), (position, amount or None)
+    for at, (label, amount, state, beside) in enumerate(zip(labels, section[verified], section[status], comparative)):
         blank = state == "missing"
-        refused = not blank and (state != "ok" or pd.isna(amount))
-        if (block := _NEXT_CASH_BLOCK.match(label)) and (blank or block["ordinal"] or "NAKIT" in label):
-            if value is not None:
+        usable = state == "ok" and pd.notna(amount)
+        if (block := _NEXT_CASH_BLOCK.match(label)) and (block["ordinal"] or not _PAYMENT.search(label)) and (blank or "NAKIT" in label):
+            if totals:
                 break
             continue
-        if not blank and not refused and amount == 0 and (pd.isna(beside) or beside == 0):
-            continue  # an unfilled template line is neither a total nor a payment
-        if _CASH_HEADING_TOTAL.fullmatch(label):
-            if value is None and not blank and not refused:
-                heading = value = amount  # normally the total itself, printed above its components
-            continue
-        total = _OPERATING_TOTAL.fullmatch(label) and not _NOT_OPERATING_TOTAL.search(label)
-        if value is None:
-            if not refused and not blank and _LEGACY_CFO.fullmatch(label):
-                value = amount
-            continue
-        if total and (refused or (blank and pd.notna(beside) and beside != 0)):
-            rival, unreadable, broken, final = True, True, True, None  # the total is there, but not for this column
-        elif blank:
-            continue
-        elif refused:
-            unreadable = True
-        elif not total:
-            bridge += amount
-        elif amount == value and (heading is None or not rival):
-            bridge, unreadable = 0.0, False
-        else:
-            rival = True
-            # Printed figures are rounded to the reporting unit.
-            unit = 1000.0 if all(v % 1000 == 0 for v in (value, bridge, amount)) else 1.0
-            slack = min(2 * unit, max(2.0, 0.01 * max(abs(value), abs(amount))))
-            final = amount if not unreadable and bridge != 0 and abs(value + bridge - amount) <= slack else None
-            broken |= final is None
-            value, bridge, unreadable = amount, 0.0, False
-    if not rival:
+        absent = blank and (pd.isna(beside) or beside == 0)
+        if absent or (usable and amount == 0 and (pd.isna(beside) or beside == 0)):
+            continue  # a heading or an unfilled template line
+        cash = _OPERATING_CASH.fullmatch(label)
+        if cash:
+            strong = bool(cash["named"]) and not _CASH_COMPONENT.search(label)
+            totals.append((at, amount if usable else None, strong, bool(_CASH_HEADING_TOTAL.fullmatch(label))))
+        elif not blank:
+            items.append((at, amount if usable else None))
+    strong = [t for t in totals if t[2]]
+    if not strong:
         return None
-    if final is not None and (final == heading if heading is not None else not broken):
-        return final
-    if heading is not None and final is None:
-        return None  # components in no recognizable order below a stated total
-    warnings.warn(f"ytd_cfo: conflicting reported total; several operating cash totals do not reconcile ({col}); left missing",
-                  UserWarning, stacklevel=4)
-    return np.nan
+
+    def between(low, high):
+        amounts = [v for at, v in items if low < at < high]
+        return None if any(v is None for v in amounts) else sum(amounts)
+
+    def leads(start, stop, goal):
+        """The rows after total ``start`` (up to ``stop``) turn it into ``goal``."""
+        moved = between(start[0], stop) if start[1] is not None else None
+        if not moved or goal is None:
+            return False
+        # Printed figures are rounded to the reporting unit.
+        unit = 1000.0 if all(v % 1000 == 0 for v in (start[1], moved, goal)) else 1.0
+        return abs(start[1] + moved - goal) <= min(2 * unit, max(2.0, 0.01 * max(abs(start[1]), abs(goal))))
+
+    first, end = strong[0], len(labels)
+    later = [t for t in totals if t[0] > first[0]]
+    # The actual total printed on top: a later subtotal plus the remaining rows confirms it.
+    if first[1] is not None and any(t[1] is not None and t[1] != first[1] and leads(t, end, first[1]) for t in later):
+        return first[1]
+    # Otherwise walk down. An unnamed or component line takes part only if the rows lead to it.
+    here, proven, moved_on = first, first[1] is not None, False
+    for total in later:
+        if total[1] is not None and total[1] == here[1]:
+            here = total
+        elif leads(here, total[0], total[1]):
+            here, moved_on = total, True
+        elif total[2]:
+            here, proven = total, False
+    if first[3] and first[1] is not None and not (proven and moved_on):
+        return None  # components in no telling order below a stated total
+    if first[3] and first[1] is not None or not proven:
+        warnings.warn(f"ytd_cfo: conflicting reported total; several operating cash totals do not reconcile ({col}); left missing",
+                      UserWarning, stacklevel=4)
+        return np.nan
+    return here[1] if moved_on else None
 
 
 def _reported_cfo(section, col):
@@ -459,8 +470,13 @@ def _reported_cfo(section, col):
     labels = section.label.map(_header_key)
     original = labels.str.fullmatch(_CFO, na=False)
     new = labels.str.fullmatch(_LEGACY_CFO, na=False) & ~original
-    if not (original.any() or new.any()) or not _legacy_cash_origin(section):
+    legacy = _legacy_cash_origin(section)
+    if any(k in section and section[k].notna().any() for k in ("codes", "notification_id", "distribution_region")):
         return _reported_total(section, _CFO, col, "ytd_cfo")
+    if not legacy or not new.any():
+        # The file name decides which spellings earn a value, never whether totals must agree.
+        final = _final_operating_cash(section, labels, col, _LEGACY_CFO if legacy else _CFO)
+        return _reported_total(section, _CFO, col, "ytd_cfo") if final is None else final
     if labels.str.fullmatch(_OTHER_CASH_BLOCK, na=False).any():
         # A blank unnumbered investing/financing total is a heading; a filled
         # unnumbered line is not proof of a block change. Malformed is not blank.
@@ -481,7 +497,7 @@ def _reported_cfo(section, col):
                 blocked = False
             keep.append(not (blocked and is_new))
         section, labels = section.loc[keep], labels.loc[keep]
-    final = _final_operating_cash(section, labels, col)
+    final = _final_operating_cash(section, labels, col, _LEGACY_CFO)
     if final is not None:
         return final
     # Keep the reported sign; "(Kullanılan)" is not a second numeric minus.
