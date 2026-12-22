@@ -11,6 +11,7 @@ easiest ways to contribute: see CONTRIBUTING.md.
 from __future__ import annotations
 
 import re
+import unicodedata
 import warnings
 from numbers import Integral, Real
 
@@ -18,6 +19,21 @@ import numpy as np
 import pandas as pd
 
 from .._text import ascii_upper, norm_label
+
+# Additional evidence for strict reported totals, not a second currency converter.
+_EVIDENCE = ["verified_current_tl", "current_tl_status", "verified_previous_tl", "previous_tl_status"]
+
+
+def _tl_observation(raw, normalized, proven):
+    """Describe an A0 parser amount; a zero is not exempt from the proof requirement."""
+    if np.isnan(raw):
+        return np.nan, "missing"
+    if not proven:
+        return np.nan, "unverified_unit"
+    if not np.isfinite(normalized):
+        return np.nan, "nonfinite"
+    return normalized, "ok"
+
 
 #: Standard items and their meaning. Keys starting with ``ytd_`` are year-to-date flows.
 ITEMS: dict[str, str] = {
@@ -40,6 +56,8 @@ ITEMS: dict[str, str] = {
     "ppe": "Maddi duran varlıklar / property, plant and equipment",
     "intangibles": "Maddi olmayan duran varlıklar / intangible assets",
     "ytd_revenue": "Hasılat / revenue",
+    "ytd_operating_profit": "Esas faaliyet karı (zararı) / operating profit or loss",
+    "ytd_cfo": "İşletme faaliyetlerinden nakit akışları / cash flow from operating activities",
     "ytd_gross_profit": "Brüt kar / gross profit",
     "ytd_pretax_income": "Sürdürülen faaliyetler vergi öncesi karı / pre-tax income",
     "ytd_net_income_parent": "Ana ortaklık payları / net income attributable to parent",
@@ -57,6 +75,7 @@ _SHORT = {  # internal short names used by the matching rules -> public names
     "stdebt": "st_debt", "ltdebt": "lt_debt", "taxp": "tax_payable", "oz": "parent_equity",
     "toz": "total_equity", "mi": "minority_interest", "re1": "retained_earnings", "re2": "net_income_bs",
     "ps": "paid_in_capital", "ppe": "ppe", "intg": "intangibles", "c_sat": "ytd_revenue",
+    "c_op": "ytd_operating_profit", "c_cfo": "ytd_cfo",
     "c_bk": "ytd_gross_profit", "c_pt": "ytd_pretax_income", "c_nk": "ytd_net_income_parent",
     "c_nkt": "ytd_net_income", "c_fi": "ytd_fin_income", "c_fe": "ytd_fin_expense",
     "c_dp": "ytd_depreciation", "c_wc": "ytd_wc_change", "c_capex": "ytd_capex", "c_div": "ytd_dividends_paid",
@@ -154,6 +173,49 @@ def _first(d, rx, col, after=None, before=None):
     return m[col].iloc[0] if len(m) else np.nan
 
 
+# Full-label matches, not "contains": finance-before-tax, operating cash before
+# interest/tax, notes and investing subtotals are different financial measures.
+_OPERATING_PROFIT = r"(?:ESAS )?FAALIYET KARI *(?:\( *ZARARI *\)|/ *ZARARI)"
+_CFO = r"(?:A[.)] *)?ISLETME FAALIYETLERINDEN (?:NAKIT AKISLARI|(?:KAYNAKLANAN|SAGLANAN) NET NAKIT)"
+
+
+def _reported_total(section, pattern, col, item):
+    if section.empty:
+        return np.nan
+    # Use the original label, not the debt/notes matcher that strips sub-item
+    # hyphens. Preserve the distinction between a statement total and a child.
+    labels = section.label.map(lambda s: ascii_upper(unicodedata.normalize("NFC", str(s))).replace("Â", "A"))
+    matched = section.loc[labels.str.fullmatch(pattern)]
+    if matched.empty:
+        return np.nan
+    verified, status = f"verified_{col}_tl", f"{col}_tl_status"
+    if verified not in matched or status not in matched:
+        reason = "no explicit TL-unit evidence; reparse original statement"
+    else:
+        if not matched[status].isin(["ok", "missing"]).all():
+            reason = "unverified unit or period, or conflicting/nonfinite reported total"
+        else:
+            ok_rows = matched[matched[status].eq("ok")]
+            non_ok_values = matched.loc[matched[status].ne("ok"), verified].dropna()
+            if not non_ok_values.empty:
+                reason = "inconsistent unit status for reported total"
+            elif ok_rows.empty:
+                return np.nan
+            elif not ok_rows[verified].map(lambda v: isinstance(v, Real) and not isinstance(v, (bool, np.bool_)) and np.isfinite(v)).all():
+                reason = "inconsistent ok status with missing or nonfinite value"
+            else:
+                values = ok_rows[verified].unique()
+                if len(values) == 1:
+                    return values[0]
+                reason = "conflicting reported total"
+    # A batch user needs to find the filing, without logging its values or local file paths.
+    keys = ("codes", "notification_id") if "notification_id" in section else ("code", "year", "quarter")
+    origin = ", ".join(f"{key}={section[key].iloc[0]}" for key in keys if key in section)
+    where = f" ({origin})" if origin else ""
+    warnings.warn(f"{item}{where}: {reason} ({col}); left missing", UserWarning, stacklevel=3)
+    return np.nan
+
+
 def _rowpos(d, rx):
     m = d[d.k.str.contains(rx, regex=True)]
     return m.row.iloc[0] if len(m) else None
@@ -203,6 +265,11 @@ def _extract_short(bil: pd.DataFrame, gel: pd.DataFrame, nak: pd.DataFrame, col:
     o["ps"] = _first(bil, r"^Ödenmiş Sermaye$|^Sermaye$", col)
     o["ppe"] = _first(bil, r"^Maddi Duran Varlıklar$", col)
     o["intg"] = _first(bil, r"^Maddi Olmayan Duran Varlıklar$", col)
+    # A separate OCI statement is not a second P&L; some legacy filings have
+    # only one combined comprehensive-income statement.
+    pnl = gel[gel.section == "income"]
+    o["c_op"] = _reported_total(pnl if not pnl.empty else gel, _OPERATING_PROFIT, col, "ytd_operating_profit")
+    o["c_cfo"] = _reported_total(nak, _CFO, col, "ytd_cfo")
     # income statement (YTD)
     o["c_sat"] = _first(gel, _REVENUE, col)
     o["c_bk"] = _first(gel, r"^BRÜT KAR", col)
@@ -239,6 +306,8 @@ def extract(lines: pd.DataFrame, value_col: str = "current") -> dict[str, float]
 
     ``lines`` needs the columns ``section``, ``row``, ``label`` and ``value_col``
     (as produced by :func:`bistpanel.kap.legacy.parse_bytes` or :func:`bistpanel.kap.html.parse_bytes`).
+    Operating profit and operating cash flow also require the explicit TL-unit
+    evidence produced by the parsers; reparse older long tables for those items.
     """
     d = lines.sort_values("row").assign(k=lines["label"].map(norm_label).astype(str))
     bil = d[d.section == "balance"]

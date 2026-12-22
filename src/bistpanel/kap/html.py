@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 
 from .._text import ascii_upper, tr_number
+from .items import _EVIDENCE, _tl_observation
 
 SECTIONS = [
     ("balance", re.compile(r"^Finansal Durum Tablosu")),
@@ -30,12 +31,26 @@ FILE_NAME = re.compile(r"^(.+?)_(\d+)_(\d{4})_(\d)\.xls$")
 
 #: Output columns of :func:`parse_bytes`; optional local date evidence is appended.
 COLUMNS = ["section", "row", "label", "note", "current", "previous", "current_3m", "previous_3m",
-           "codes", "notification_id", "year", "quarter", "statement_type", "unit", "current_3m_start", "current_3m_end"]
+           "codes", "notification_id", "year", "quarter", "statement_type", "unit", "current_3m_start", "current_3m_end", *_EVIDENCE]
 
 _TL = re.compile(r"(?:(1|BIN|1\.000|1000|MILYON|1\.000\.000|1000000) )?(?:TL|TRY|TURK LIRASI)")
 _DATE = r"(\d{2}\.\d{2}\.\d{4})"
 _CURRENT_RANGE = re.compile(rf"CARI DONEM {_DATE}\s*[-–—]\s*{_DATE}")
 _CURRENT_LABEL = re.compile(rf"CARI DONEM(?: {_DATE}(?:\s*[-–—]\s*{_DATE})?)?")
+_FLOW_PERIOD = re.compile(rf"(CARI|ONCEKI) DONEM(?: {_DATE}(?:\s*[-–—]\s*{_DATE})?)?")
+
+
+def _stated_ytd(label, role, year, quarter):
+    """An explicit interval in a YTD flow column must not contradict its calendar period."""
+    match = _FLOW_PERIOD.fullmatch(label)
+    if not match or match[1] != role or not 1 <= quarter <= 4 or not 1 <= year <= 9999:
+        return False
+    if not match[2]:
+        return True  # the ordinary undated current/previous template
+    end = f"{monthrange(year, 3 * quarter)[1]:02d}.{3 * quarter:02d}.{year:04d}"
+    if match[3] is None:
+        return match[2] == end
+    return match[2] == f"01.01.{year:04d}" and match[3] == end
 
 
 def _unit_multiplier(value: str) -> float:
@@ -66,16 +81,22 @@ def _cells(td):
     return [re.sub(r"\s+", " ", " ".join(x.itertext())).strip() if not x.xpath(".//table") else "" for x in td]
 
 
+def _unread_unit(label):
+    # The A0 reader recognizes its original spelling only. A variant is contrary
+    # evidence, not proof that the preceding section's TL default still holds.
+    return label != "Sunum Para Birimi" and ascii_upper(label) == "SUNUM PARA BIRIMI"
+
+
 def _preamble(table):
     """Only an immediately adjacent, unit-row-only sibling can preface a title."""
     prev = table.getprevious()
     if prev is None or prev.tag != "table" or (prev.tail or "").strip() or prev.xpath(".//table"):
-        return []
+        return [], False
     rows = prev.xpath(".//tr")
     if len(rows) != 1 or [s.strip() for s in prev.itertext() if s.strip()] != [s.strip() for s in rows[0].itertext() if s.strip()]:
-        return []
+        return [], False
     c = _cells(rows[0].xpath("./td|./th"))
-    return [_unit(c)] if c and c[0] == "Sunum Para Birimi" else []
+    return ([_unit(c)] if c and c[0] == "Sunum Para Birimi" else []), bool(c and _unread_unit(c[0]))
 
 
 def _quarter_window(c, flat):
@@ -115,6 +136,11 @@ class _Section:
     """Buffer just one section so a contradiction cannot leave half of it verified."""
     name: str | None = None
     fallback: float = np.nan
+    fallback_proven: bool = False
+    unit_veto: bool = False
+    periods_proven: bool = True
+    current_ytd: bool = True
+    previous_ytd: bool = True
     declarations: list = field(default_factory=list)
     windows: list = field(default_factory=list)
     rows: list = field(default_factory=list)
@@ -129,11 +155,22 @@ class _Section:
             unit = scale if self.name is not None and flat else np.nan
             amounts = [v * unit for v in values]
             dates = window[1:] if window and window[0] == width and np.isfinite(amounts[2]) else (None, None)
-            yield self.name, i, label, note, *amounts, unit, *dates
+            # In multi-table filings the strict A1 totals require a local declaration.
+            # A0 still reports the four ordinary amounts with the established table default.
+            proven = np.isfinite(unit) and (bool(self.declarations) or self.fallback_proven) and not self.unit_veto
+            cur = _tl_observation(values[0], amounts[0], proven)
+            prev = _tl_observation(values[1], amounts[1], proven)
+            # Never certify a contradictory explicit current/previous role or YTD interval.
+            if not (self.periods_proven and self.current_ytd) and not np.isnan(values[0]):
+                cur = (np.nan, "unverified_period")
+            if not (self.periods_proven and self.previous_ytd) and not np.isnan(values[1]):
+                prev = (np.nan, "unverified_period")
+            yield self.name, i, label, note, *amounts, unit, *dates, *cur, *prev
 
 
-def _table_rows(table, records):
-    pending = _preamble(table)
+def _table_rows(table, records, *, single_table, year, quarter):
+    pending, pending_veto = _preamble(table)
+    strict_default = single_table and not pending_veto
     can_default = not pending
     default = np.nan
     section = _Section()
@@ -143,6 +180,14 @@ def _table_rows(table, records):
         # A preceding rowspan changes the physical positions even on rows with no span attribute of their own.
         flat = not spanning and all(cell.get(a, "1") == "1" for cell in td for a in ("rowspan", "colspan"))
         spanning = max(0, spanning - 1, _remaining_span(td, len(records)))
+        if _unread_unit(c[0]):
+            strict_default = False
+            if has_title and not section.rows:
+                section.unit_veto = True
+            else:
+                pending_veto = True
+            # This veto is solely for the new strict evidence; do not reinterpret old columns.
+            continue
         if c[0] == "Sunum Para Birimi":
             scale = _unit(c)
             if has_title and not section.rows:
@@ -161,13 +206,20 @@ def _table_rows(table, records):
                 default = _unique(pending, np.nan)
             if name is None:  # an unfamiliar title is not proof of the old section
                 default = np.nan
-            section = _Section(name, default, pending)
+            section = _Section(name=name, fallback=default, fallback_proven=strict_default, unit_veto=pending_veto, declarations=pending)
+            pending_veto = False
             pending = []
             has_title = True
             continue
         if len(c) < 5 or c[0]:
             continue
         if ascii_upper(c[1]) == "KALEM" or any(ascii_upper(x).startswith(("CARI DONEM", "ONCEKI DONEM")) for x in c[3:]):
+            periods = [ascii_upper(x) for x in c[3:5]]
+            if not (flat and re.match(r"CARI DONEM(?: |$)", periods[0]) and re.match(r"ONCEKI DONEM(?: |$)", periods[1])):
+                section.periods_proven = False
+            if section.name in {"income", "cashflow"}:
+                section.current_ytd &= _stated_ytd(periods[0], "CARI", year, quarter)
+                section.previous_ytd &= _stated_ytd(periods[1], "ONCEKI", year - 1, quarter)
             section.windows.append(_quarter_window(c, flat) if not section.rows else None)
             continue
         if not c[1]:
@@ -175,6 +227,9 @@ def _table_rows(table, records):
         values = [tr_number(x) for x in c[3:7]]
         if all(np.isnan(v) for v in values):
             continue  # a nonnumeric grouping row is not a data run or a unit boundary
+        if pending_veto:
+            section.unit_veto = True
+            pending_veto = False
         if pending:
             if has_title:
                 section.declarations.append(np.nan)  # unit between data runs without a new title: owner ambiguous
@@ -219,12 +274,14 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
             for value in c[1:]:
                 if value:
                     statement_types.setdefault(ascii_upper(value), value)
-    rows = [r for table, records in tables.items() for r in _table_rows(table, records)]
-    d = pd.DataFrame(rows, columns=COLUMNS[:8] + COLUMNS[-3:]).sort_values("row", ignore_index=True)
+    single_table = len(doc.xpath("descendant-or-self::table")) == 1
+    year, quarter = int(m.group(3)), int(m.group(4))
+    rows = [r for table, records in tables.items() for r in _table_rows(table, records, single_table=single_table, year=year, quarter=quarter)]
+    d = pd.DataFrame(rows, columns=COLUMNS[:8] + ["unit", "current_3m_start", "current_3m_end", *_EVIDENCE]).sort_values("row", ignore_index=True)
     d["codes"] = m.group(1)
     d["notification_id"] = int(m.group(2))
-    d["year"] = int(m.group(3))
-    d["quarter"] = int(m.group(4))
+    d["year"] = year
+    d["quarter"] = quarter
     d["statement_type"] = next(iter(statement_types.values()), None)
     if len(statement_types) > 1:
         # The one-row-per-filing items API cannot represent these scopes as one statement.
@@ -232,4 +289,7 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
         d["statement_type"] = None
         d[COLUMNS[4:8] + ["unit"]] = np.nan
         d[["current_3m_start", "current_3m_end"]] = None
+        for amount, status in zip(_EVIDENCE[::2], _EVIDENCE[1::2]):
+            d[amount] = np.nan
+            d.loc[d[status].ne("missing"), status] = "unverified_unit"
     return d[COLUMNS]

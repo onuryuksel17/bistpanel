@@ -295,7 +295,8 @@ def _firm(d, fix_units=False):
         # Prioritise the current filing's FY; no other filing is needed.
         return ytd.where(a.quarter.eq(4)).combine_first(rolling).combine_first(alternate.where(a.quarter.ne(4)))
 
-    q = {c: quarter_flow(a[c]) for c in FLOWS}
+    # Older item tables do not carry the two optional A1 flows. Never bypass the basis guard.
+    q = {c: quarter_flow(a[c]) for c in FLOWS if c in a}
     q["ytd_revenue"] = a._direct_revenue.combine_first(q["ytd_revenue"])
     # An absent financial field is not a verified zero in cross-filing arithmetic.
     ebit = a.ytd_pretax_income - a.ytd_fin_income - a.ytd_fin_expense

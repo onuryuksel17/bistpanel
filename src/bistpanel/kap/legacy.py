@@ -21,6 +21,7 @@ import numpy as np
 import pandas as pd
 
 from .._text import ascii_upper, tr_number
+from .items import _EVIDENCE, _tl_observation
 
 SECTIONS = [
     ("balance", re.compile(r"^(Bilanço|Finansal Durum Tablosu)", re.I)),
@@ -46,7 +47,7 @@ PERIOD_TO_QUARTER = {"3 Aylık": 1, "6 Aylık": 2, "9 Aylık": 3, "Yıllık": 4}
 
 #: Output columns of :func:`parse_bytes`.
 COLUMNS = ["section", "row", "label", "current", "previous", "name", "code", "year", "period", "quarter",
-           "published", "statement_type", "source_file"]
+           "published", "statement_type", "source_file", *_EVIDENCE]
 
 
 _TL_UNIT = re.compile(r"(?:(BIN|MILYON|1\.000\.000|1\.000|1000000|1000|1) )?(?:TL|TRY|TURK LIRASI)")
@@ -90,7 +91,13 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     scopes: set[str] = set()
     if h and (key := _SCOPE_NAMES.get(ascii_upper(h["scope"]))):
         scopes.add(key)
-    seen: set = set()
+    # Track only contradictions in the *same physical period column*. Scales and
+    # conversion still come exclusively from A0's mult/prev_mult, never a second parser.
+    declarations = {}
+    conflicts = set()
+    observations = []
+    cur_scope = prev_scope = None
+    unit_veto = period_veto = False
     mult = prev_mult = np.nan
     for i in range(1, len(v)):
         label = lab.iloc[i]
@@ -98,11 +105,23 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
             if rx.match(label) and all(pd.isna(x) or str(x).strip() == "" for x in v.iloc[i, 1:4]):
                 sec = nm
                 ccur = cprev = None
+                cur_scope = prev_scope = None
+                unit_veto = period_veto = False
                 mult = prev_mult = np.nan
                 break
         if sec in _SKIP:
             continue
         cells = [str(x).strip() if pd.notna(x) else "" for x in v.iloc[i].tolist()]
+        # Never certify a default after a near-matching header that this legacy
+        # format did not actually consume. Existing A0 amount columns stay unchanged.
+        odd_period = any(x not in {"Cari Dönem", "Önceki Dönem"} and ascii_upper(x) in {"CARI DONEM", "ONCEKI DONEM"}
+                         for x in cells[1:])
+        if odd_period:
+            unit_veto = period_veto = True
+        elif "Cari Dönem" in cells:
+            period_veto = False
+        if label != "Raporlama Birimi" and ascii_upper(label) == "RAPORLAMA BIRIMI":
+            unit_veto = True
         if cells.count("Cari Dönem") > 1 or cells.count("Önceki Dönem") > 1:
             raise ValueError("ambiguous legacy period header: repeated current or previous period columns")
         if "Cari Dönem" not in cells and "Önceki Dönem" in cells[1:]:
@@ -112,8 +131,10 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
             new_prev = cells.index("Önceki Dönem") if "Önceki Dönem" in cells else None
             # A declaration belongs to this period at this physical column.
             if new_cur != ccur:
+                cur_scope = (i, "current")
                 mult = np.nan
             if new_prev != cprev:
+                prev_scope = (i, "previous")
                 prev_mult = np.nan
             ccur, cprev = new_cur, new_prev
             continue
@@ -126,19 +147,38 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
             stype = stype or cells[ccur]
             continue
         if label == "Raporlama Birimi" and ccur is not None:
+            unit_veto = period_veto  # a declaration cannot repair unidentified physical columns
             mult = _unit_multiplier(cells[ccur])
             prev_mult = _unit_multiplier(cells[cprev]) if cprev is not None else np.nan
+            for scope, scale in ((cur_scope, mult), (prev_scope, prev_mult)):
+                if scope is not None:
+                    if scope in declarations and declarations[scope] != scale:
+                        conflicts.add(scope)
+                    declarations[scope] = scale
             continue
         if label in ("Dönem", "") or ccur is None:
             continue
-        cur = tr_number(v.iat[i, ccur]) * mult
-        prv = (tr_number(v.iat[i, cprev]) if cprev is not None else np.nan) * prev_mult
-        key = (sec, label)
-        if np.isnan(cur) and np.isnan(prv) and key in seen:
-            continue
-        rows.append((sec, i, label, cur, prv))
-        seen.add(key)
+        raw = (tr_number(v.iat[i, ccur]), tr_number(v.iat[i, cprev]) if cprev is not None else np.nan)
+        normalized = (raw[0] * mult, raw[1] * prev_mult)
+        rows.append((sec, i, label, *normalized))
+        veto = "unverified_period" if period_veto else "unverified_unit" if unit_veto else None
+        observations.append(((raw[0], normalized[0], mult, cur_scope, veto), (raw[1], normalized[1], prev_mult, prev_scope, veto)))
     d = pd.DataFrame(rows, columns=["section", "row", "label", "current", "previous"])
+    for j, (amount, status) in enumerate(zip(_EVIDENCE[::2], _EVIDENCE[1::2])):
+        checked = [(np.nan, veto) if veto and not np.isnan(raw) else _tl_observation(raw, value, np.isfinite(scale) and scope not in conflicts)
+                   for record in observations for raw, value, scale, scope, veto in (record[j],)]
+        d[amount] = [value for value, _ in checked]
+        d[status] = pd.Series([state for _, state in checked], index=d.index, dtype="object")
+        if len(d):
+            # Mark all ambiguous copies before the historical template dedup drops empty rows.
+            by = [d.section, d.label]
+            counts = d[amount].groupby(by).transform("nunique")
+            uncertain = (~d[status].isin(["ok", "missing"])).groupby(by).transform("any")
+            bad_period = d[status].eq("unverified_period").groupby(by).transform("any")
+            conflict = counts.gt(1) | (counts.gt(0) & uncertain)
+            d.loc[conflict, [amount, status]] = [np.nan, "conflict"]
+            d.loc[uncertain & counts.eq(0), status] = "unverified_unit"
+            d.loc[bad_period & counts.eq(0), status] = "unverified_period"
     # the same line can appear in repeated empty template blocks: keep the filled one
     filled_mask = d[["current", "previous"]].notna().any(axis=1)
     filled = set(zip(d.section[filled_mask], d.label[filled_mask]))
