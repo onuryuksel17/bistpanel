@@ -120,7 +120,9 @@ _CLAIM_DATE = (
 _CLAIM_RANGE = re.compile(_CLAIM_DATE.format("a") + r" *[./]? *[-–—] *[./]? *" + _CLAIM_DATE.format("b"))
 _CLAIM_POINT = re.compile(_CLAIM_DATE.format("a"))
 _CLAIM_SPAN = re.compile(r"(?<!\d)(\d{1,2}|UC|ALTI|DOKUZ|ON ?IKI)[ -]*AY(?:LIK)?\b")
-_PERIOD_HINT = re.compile(rf"\bAY(?:LIK)?\b|YARI ?YIL|CEYREK|{_FLOW_MONTH_NAME}")
+_PERIOD_HINT = re.compile(
+    rf"\bAY(?:LIK|DA)?\b|YARI ?YIL(?:LIK)?|CEYREK|{_FLOW_MONTH_NAME}|\bARA DONEM|\b(?:I{{1,3}}|IV)\b\.? ?DONEM|(?<=\d)[-/ ]+(?:I{{1,3}}|IV)\b"
+)
 _PERIOD_WORDS = re.compile(
     r"(?:CARI |ONCEKI |HESAP |ARA )*DONEM(?:I|INE|LIK)?|TARIH(?:I|LI|INDE)?|ITIBARIYL[AE]|SONA EREN|ARASI|\b(?:ILE|AIT|VE|YILI?|YILLIK|SON)\b"
     r"|[\s:;,.()'\"/-]+"
@@ -188,6 +190,8 @@ def _claims(text, year, quarter, *, points=True):
         months = {"UC": 3, "ALTI": 6, "DOKUZ": 9}.get(match[1]) or (int(match[1]) if match[1].isdigit() else 12)
         found.add("span" if months == 3 * quarter else "conflict")
         rest = rest.replace(match[0], " ")
+    if re.search(r"(?<=\d)[-/ ]+(?:I{1,3}|IV)\b", rest):
+        found.add("conflict")
     # Whatever is left and still speaks of time was not understood. It outranks a date beside it.
     rest = re.sub(rf"(?<![\d./]){year}(?![\d./])|(?<![\d./]){year - 1}(?![\d./])", " ", _NOT_A_PERIOD.sub(" ", rest))
     if re.search(r"\d", rest) or _PERIOD_HINT.search(rest):
@@ -442,6 +446,12 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
             # Columns already bound to the comparative period or to three months speak for themselves.
             bound = (scope_columns["CARI"] | scope_columns["ONCEKI"]) - {ccur} if ccur is not None and layout is None else set()
             free = [x for col, x in enumerate(role) if x and col not in bound and not _PERIOD_HEADER.fullmatch(x) and np.isnan(tr_number(x))]
+            # A span printed in a value cell is a period whatever its row is called.
+            cells = [role[ccur]] if bound or (ccur is not None and layout is None) else role[1:]
+            spans = [x for x in cells if x and np.isnan(tr_number(x)) and (_CLAIM_RANGE.search(_plain_dates(x)) or _CLAIM_SPAN.search(x))
+                     and not _PERIOD_HEADER.fullmatch(x)]
+            if spans and _row_claim(spans, filed_year, filed_quarter, points=False) == "conflict":
+                claims.add("conflict")
             if all(map(_says_period_only, free)) or any(re.match(r"(?:CARI|ONCEKI) DONEM\b", x) and _says_period_only(x) for x in free):
                 claims.add(_row_claim(free, filed_year, filed_quarter, points=True))
         if before_scope is not None and (layout is None or layout[0] is None):
