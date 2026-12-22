@@ -129,6 +129,13 @@ def test_a_year_end_beside_unread_words_does_not_make_them_annual(said):
     assert evidence == ["conflict"] and pd.isna(r.ytd_revenue) and pd.isna(r.ytd_cfo)
 
 
+@pytest.mark.parametrize("label", ["Raporlama Dönemi", "Finansal Tablo Dönemi", "Ait Olduğu Dönem", None])
+@pytest.mark.parametrize("cell", ["01.07.2013 - 31.12.2013", "6 Aylık", "Bağımsız Denetimden Geçmiş 01.07.2013 - 31.12.2013"])
+def test_a_partial_span_in_the_current_column_counts_under_any_label(label, cell):
+    evidence, r = result(extra=[[label, cell, None]])
+    assert evidence == ["conflict"] and pd.isna(r.ytd_cfo)
+
+
 @pytest.mark.parametrize("amount", [-12104567, 12104567, "12.104.567"])
 def test_an_amount_that_looks_like_a_compact_date_is_an_amount(amount):
     evidence, r = result(extra=[["Cari Dönem Vergi Gideri", amount, 5]])
