@@ -121,6 +121,11 @@ def test_an_undated_balance_sheet_shares_the_end_of_all_flow_statements(own, inc
 
 @pytest.mark.parametrize("name,under,period,kept", [
     ("Bilanço (31.08.2009)", (), None, False),
+    ("Bilanço", ([["Cari Dönem: 31.08.2009 Önceki Dönem: 31.05.2009"]]), None, False),
+    ("Bilanço", ([["Cari Dönem: 31.03.2009 Önceki Dönem: 31.12.2008"]]), None, True),
+    ("Bilanço", ([["Önceki Dönem: 31.12.2008"]]), None, True),
+    ("Bilanço", ([["Finansal Tabloların Onaylanma Tarihi: 14.05.2009"]]), None, True),
+    ("Bilanço", ([["Finansal Tabloların Yayımlanma Tarihi: 14.05.2009"]]), None, True),
     ("Bilanço (31.03.2009 - 31.12.2008)", (), None, True),  # two dates, no interval
     ("Bilanço (31.12.2008 - 31.03.2009)", (), None, True),
     ("Bilanço", ([["31 Mart 2009 - 31 Aralık 2008 Tarihli Bilanço"]]), None, True),
@@ -151,10 +156,33 @@ def test_the_filing_month_counts_in_any_spelling(said):
     assert workbook("2012/6 Aylık", balance((said, None))).current.tolist() == [900]
 
 
+@pytest.mark.parametrize("title,count,flows", [
+    ("2012/6 Aylık", "6 Aylık", "01.06.2012-30.11.2012"), ("2012/6 Aylık", "Yarı Yıllık", "01.06.2012-30.11.2012"),
+    ("2012/Yıllık", "12 Aylık", "01.06.2012-31.05.2013"), ("2009/3 Aylık", "3 Aylık", "01.06.2009-31.08.2009"),
+])
+def test_a_number_of_months_does_not_date_a_balance_sheet(title, count, flows):
+    with pytest.warns(UserWarning, match="balance statement states another period"):
+        d = workbook(title, balance(None), table(f"Gelir Tablosu ({count})", (flows, None), ["Hasılat", 300, 200]))
+    assert items.from_legacy(d).total_assets.isna().all()
+
+
+@pytest.mark.parametrize("title,said,kept", [
+    ("2012/9 Aylık", "2012/3", True), ("2012/9 Aylık", "2012/3. Çeyrek", True), ("2012/9 Aylık", "2012 / 3 Dönem", True), ("2012/9 Aylık", "2012/9", True),
+    ("2012/3 Aylık", "1/2012", True), ("2012/Yıllık", "4/2012", True), ("2012/9 Aylık", "2012/06", False), ("2012/9 Aylık", "2012/03", False),
+    ("2012/9 Aylık", "2011/3", False), ("2012/9 Aylık", "2012/2", False), ("2012/9 Aylık", "2012 Mayıs", False), ("2012/9 Aylık", "Mayıs/2012", False),
+    ("2012/9 Aylık", "31 Mayıs", False), ("2012/9 Aylık", "Eylül", True), ("2012/9 Aylık", "Ocak-Eylül", True),
+])
+def test_year_and_quarter_notation_is_not_misread_as_a_month(title, said, kept):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        d = workbook(title, balance((said, None)))
+    assert (d.current.tolist() == [900]) if kept else d.current.isna().all()
+
+
 def test_a_dated_title_keeps_its_balance_sheet_beside_a_stale_cash_flow():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        for name, income in (("Bilanço (30.06.2012)", "Gelir Tablosu"), ("Bilanço", "Gelir Tablosu (01.01.2012-30.06.2012)"), ("Bilanço", "Gelir Tablosu (6 Aylık)")):
+        for name, income in (("Bilanço (30.06.2012)", "Gelir Tablosu"), ("Bilanço", "Gelir Tablosu (01.01.2012-30.06.2012)"), ("Bilanço", "Gelir Tablosu (Ocak - Haziran 2012)")):
             d = workbook("2012/6 Aylık", balance(None, name=name), table(income, None, ["Hasılat", 300, 200]),
                          table("Nakit Akış Tablosu", ("01.01.2011-30.06.2010", None), ["Amortisman", 41, 32]),
                          table("Nakit Akış Tablosu", ("01.01.2011-30.06.2011", None), ["Amortisman", 41, 32]))
@@ -165,6 +193,9 @@ def test_a_dated_title_keeps_its_balance_sheet_beside_a_stale_cash_flow():
     ["Cari Dönem: 01.01.2012 - 30.09.2012", "Karşılaştırmalı Dönem: 01.01.2011 - 30.09.2011"], ["01.01.2011 - 30.09.2011", "01.01.2012 - 30.09.2012"],
     ["01.01.2012 - 30.09.2012 Dönemine Ait", "01.07.2012 - 30.09.2012 Dönemi"], ["9 Aylık", "3 Aylık"],
     ["30.09.2012 - 30.09.2011"], ["30.09.2011 - 30.09.2012 Dönemleri"], ["30.09.2012 / 30.09.2011"], ["Eylül 2012 - Eylül 2011"], ["9 (Dokuz) Aylık"],
+    ["Cari Dönem: 01.01.2012 - 30.09.2012 Önceki Dönem: 01.01.2011 - 30.09.2011"], ["Önceki Dönem (01.01.2011 - 30.09.2011) Cari Dönem (01.01.2012 - 30.09.2012)"],
+    ["Geçmiş Dönem: 01.01.2011 - 30.09.2011"], ["02.01.2012 - 28.09.2012"], ["01.01.2012 - 30.09.2012 / 01.01.2011 - 30.09.2011"],
+    ["01.01.2012/30.09.2012 - 01.01.2011/30.09.2011"], ["Dokuz (9) Aylık"], ["(9) Aylık"],
     ["01.01.2012/30.09.2012"], ["Ocak 2012 - Eylül 2012"], ["01.01.2012 ile 30.09.2012 arası"], ["Bağımsız Denetimden Geçmemiş 01.01.2012 - 30.09.2012"],
 ])
 @pytest.mark.parametrize("in_title", [False, True])
@@ -176,7 +207,11 @@ def test_a_heading_is_read_as_a_whole(lines, in_title, period):
 
 
 @pytest.mark.parametrize("line", ["Bağımsız Denetimden Geçmemiş 01.07.2012 - 30.09.2012", "(01.07.2012 - 30.09.2012) Konsolide", "01.07.2012/30.09.2012",
-                                  "01.07.2012 ile 30.09.2012 arası", "Temmuz 2012 - Eylül 2012", "3 (Üç) Aylık"])
+                                  "01.07.2012 ile 30.09.2012 arası", "Temmuz 2012 - Eylül 2012", "3 (Üç) Aylık", "Üç (3) Aylık", "(3) Aylık",
+                                  "Cari Dönem: 01.07.2012 - 30.09.2012 Önceki Dönem: 01.07.2011 - 30.09.2011",
+                                  "Önceki Dönem (01.07.2011 - 30.09.2011) Cari Dönem (01.07.2012 - 30.09.2012)", "01.07.2012 ila 30.09.2012",
+                                  "01.07.2012 - 30.09.2012 / 01.07.2011 - 30.09.2011", "01.07.2012/30.09.2012 - 01.07.2011/30.09.2011",
+                                  "30.06.2012 - 30.09.2012", "01.07.2012 -- 30.09.2012", "01.07.2012_30.09.2012"])
 @pytest.mark.parametrize("title,evidence", [("2012/9 Aylık", "conflict"), ("2012/Yıllık", "conflict")])
 def test_another_span_beside_other_words_still_counts(line, title, evidence):
     with pytest.warns(UserWarning, match="another period"):
@@ -425,6 +460,15 @@ def test_a_blank_against_a_value_depends_on_no_file_order(tmp_path):
     one, other = csv_day(tmp_path, a, b), csv_day(tmp_path, b, a)
     pd.testing.assert_frame_equal(one, other)
     assert one.loc["AAAA.E", "session_issue"] == "file_conflict" and one.loc["BBBB.E", "close"] == 6
+
+
+def test_a_column_missing_from_one_file_is_no_contradiction(tmp_path):
+    a = csv(("AAAA.E", 9, 10, 200), ("BBBB.E", 5, 6, 10))
+    b = pack("gun.csv", "İŞLEM KODU;KAPANIŞ FİYATI;TOPLAM İŞLEM ADEDİ\nCODE;CLOSE;VOLUME\nAAAA.E;10;200\nBBBB.E;7;10\n".encode())
+    one, other = csv_day(tmp_path, a, b), csv_day(tmp_path, b, a)
+    pd.testing.assert_frame_equal(one, other)
+    assert one.loc["AAAA.E", ["prev", "close", "volume"]].tolist() == [9, 10, 200] and pd.isna(one.loc["AAAA.E", "session_issue"])
+    assert one.loc["BBBB.E", ["prev", "close"]].isna().all() and one.loc["BBBB.E", "session_issue"] == "file_conflict"
 
 
 def test_identical_csv_files_of_one_day_count_once(tmp_path):

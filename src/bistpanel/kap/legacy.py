@@ -238,32 +238,46 @@ def _says_period_only(text):
 
 
 _MONTH_RANGE = re.compile(rf"\b({_FLOW_MONTH_NAME})(?: (\d{{4}}))? *[-–—/] *({_FLOW_MONTH_NAME})\b(?: (\d{{4}}))?")
-_OTHER_RANGE = re.compile(_CLAIM_DATE.format("a") + r" *(?:/|\bILE\b) *" + _CLAIM_DATE.format("b"))
+# Wider than the interval accepted above a column: contradicting evidence counts in any spelling.
+_ANY_RANGE = re.compile(_CLAIM_DATE.format("a") + r" *[./]? *(?:[-–—/_~]|\bIL[EA]\b) *[-./]? *" + _CLAIM_DATE.format("b"))
 _BALANCE_HEADING = re.compile(r"TABLO|DONEM|BILANCO")
-_FLOW_HEADING = re.compile(r"TABLO|DONEM|DENETIM|KONSOLIDE|\bSOLO\b")
-_NUMBER_REPEATED = re.compile(r"\( *(?:UC|ALTI|DOKUZ|ON ?IKI) *\)")  # "3 (Üç) Aylık"
+_FLOW_HEADING = re.compile(r"TABLO|DONEM|DENETIM|KONSOLIDE|\bSOLO\b|^\(?\d{1,2}[./ ]")
+# Dates of the approval, audit or publication are none of the balance sheet.
+_OTHER_DATES = re.compile(r"\b(?:ONAY|YAYIN|YAYIM|ILAN|IMZA|KURUL|DENET|RAPOR(?!LAMA))")
+_COMPARATIVE_PART = re.compile(r"(?:ONCEKI|GECMIS|KARSILASTIRMALI) DONEM.*?(?=CARI DONEM|$)")
+_COUNT = r"(?:\d{1,2}|UC|ALTI|DOKUZ|ON ?IKI)"
+_COUNT_TWICE = re.compile(rf"\b({_COUNT}) *\( *{_COUNT} *\)")  # "3 (Üç) Aylık"
+_COUNT_IN_BRACKETS = re.compile(rf"\( *({_COUNT}) *\) *(?=AY)")
+
+
+def _month_or_quarter(year, number):
+    """Months a "2012/3" may mean: March or, written with one digit, the third quarter."""
+    return {(int(year), int(number)), *([(int(year), 3 * int(number))] if len(number) == 1 and int(number) <= 4 else [])}
+
+
 _SPELLED_MONTH = (
-    (re.compile(rf"\b({_FLOW_MONTH_NAME})[ .-]*(\d{{4}})(?!\d)"), lambda m: (int(m[2]), _FLOW_MONTHS[m[1]])),
-    (re.compile(r"(?<![\d.])\d{1,2}[-. ]+(\d{1,2})[-. ]+(\d{4})(?!\d)"), lambda m: (int(m[2]), int(m[1]))),
-    (re.compile(r"(?<![\d.])(\d{4}) */ *(3|6|9|12)(?![\d.])"), lambda m: (int(m[1]), int(m[2]))),
-    (re.compile(r"(?<![\d./-])(\d{1,2})[./-](\d{4})(?!\d)"), lambda m: (int(m[2]), int(m[1]))),
+    (re.compile(rf"\b({_FLOW_MONTH_NAME})[ ./-]*(\d{{4}})(?!\d)"), lambda m: {(int(m[2]), _FLOW_MONTHS[m[1]])}),
+    (re.compile(rf"(?<!\d)(\d{{4}})[ ./-]*({_FLOW_MONTH_NAME})\b"), lambda m: {(int(m[1]), _FLOW_MONTHS[m[2]])}),
+    (re.compile(r"(?<![\d.])\d{1,2}[-. ]+(\d{1,2})[-. ]+(\d{4})(?!\d)"), lambda m: {(int(m[2]), int(m[1]))}),
+    (re.compile(r"(?<![\d.])(\d{4}) */ *(\d{1,2})(?!\d)"), lambda m: _month_or_quarter(m[1], m[2])),
+    (re.compile(r"(?<![\d./-])(\d{1,2}) *[./-] *(\d{4})(?!\d)"), lambda m: _month_or_quarter(m[2], m[1])),
 )
 
 
 def _stated_dates(text):
-    """Intervals, single dates and the rest of a text. Two period ends joined by a dash are two dates."""
+    """Intervals, single dates and the rest of a text. "30.09.2012 - 31.12.2011" are two dates, no interval."""
     text = _plain_dates(text)
     spans, points = [], []
-    for pattern in (_CLAIM_RANGE, _OTHER_RANGE):
-        for match in list(pattern.finditer(text)):
-            if not (stop := _claim_date(match, "b")):
-                continue
-            start = _claim_date(match, "a", stop.year)
-            if start and start < stop and (start + timedelta(days=1)).day != 1:
-                spans.append((start, stop))
-            else:
-                points += [day for day in (start, stop) if day]
-            text = text.replace(match[0], " ")
+    for match in list(_ANY_RANGE.finditer(text)):
+        if not (stop := _claim_date(match, "b")):
+            continue
+        start = _claim_date(match, "a", stop.year)
+        two_ends = start and (start + timedelta(days=1)).day == 1 and start.year != stop.year
+        if start and start < stop and not two_ends:
+            spans.append((start, stop))
+        else:
+            points += [day for day in (start, stop) if day]
+        text = text.replace(match[0], " ")
     for match in list(_CLAIM_POINT.finditer(text)):
         if day := _claim_date(match, "a"):
             points.append(day)
@@ -272,19 +286,23 @@ def _stated_dates(text):
 
 
 def _names_own_span(texts, year, quarter):
-    """Whether a flow statement's heading names the filing's year to date; None if it names no span."""
+    """Whether a flow statement's heading names the filing's year to date; None if it names no span.
+
+    Compared by month, so that a day slip is not another span.
+    """
     if not year or not quarter:
         return None
-    own = date(year, 1, 1), date(year, 3 * quarter, monthrange(year, 3 * quarter)[1])
+    own = (year, 1), (year, 3 * quarter)
     named = []
     for text in texts:
         spans, _, rest = _stated_dates(text)
-        named += [span == own for span in spans]
+        named += [((start.year, start.month), (stop.year, stop.month)) == own for start, stop in spans]
         for first, first_year, last, last_year in _MONTH_RANGE.findall(rest):
             first, last, last_year = _FLOW_MONTHS[first], _FLOW_MONTHS[last], last_year or first_year or str(year)
             if first < last and first_year in ("", last_year):
                 named.append((first, last, last_year) == (1, 3 * quarter, str(year)))
-        named += [_span_months(match[1]) == 3 * quarter for match in _CLAIM_SPAN.finditer(_NUMBER_REPEATED.sub(" ", rest))]
+        rest = _COUNT_IN_BRACKETS.sub(r"\1 ", _COUNT_TWICE.sub(r"\1", rest))
+        named += [_span_months(match[1]) == 3 * quarter for match in _CLAIM_SPAN.finditer(rest)]
         if re.search(r"YARI ?YIL", rest):
             named.append(quarter == 2)
     return any(named) if named else None
@@ -294,19 +312,23 @@ def _other_end(text, year, quarter, *, column=False):
     """The period end a text states, False if it is the filing's own month, None if there is none.
 
     Day slips such as 30.03. for 31.03. are not another date; another month or year is. Spellings
-    the parser does not accept as dates still count here, in a period cell even a bare other year.
+    the parser does not accept as dates still count here, in a period cell even a lone month or year.
     """
     if not year or not quarter:
         return None
     spans, points, rest = _stated_dates(text)
-    found = [(day.year, day.month) for day in [*(stop for _, stop in spans), *points]]
+    found = [{(day.year, day.month)} for day in [*(stop for _, stop in spans), *points]]
     for pattern, read in _SPELLED_MONTH:
         if not found:
-            found = [(y, m) for y, m in map(read, pattern.finditer(rest)) if 1 <= m <= 12]
-    if found:
-        return False if (year, 3 * quarter) in found else "{}-{:02d}".format(*found[0])
-    years = re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", rest)
-    return years[0] if column and years and str(year) not in years else None
+            found = [ends for ends in map(read, pattern.finditer(rest)) if all(1 <= m <= 12 for _, m in ends)]
+    if not found and column:
+        years = {int(y) for y in re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", rest)}
+        months = {_FLOW_MONTHS[name] for name in re.findall(rf"\b({_FLOW_MONTH_NAME})\b", rest)}
+        if years and year not in years or months and 3 * quarter not in months:
+            return " ".join(rest.split())
+    if not found:
+        return None
+    return False if any((year, 3 * quarter) in ends for ends in found) else "{}-{:02d}".format(*min(found[0]))
 
 
 #: Output columns of :func:`parse_bytes`.
@@ -580,8 +602,9 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
             if table not in with_amounts and layout is None and (ccur is None or np.isnan(tr_number(role[ccur]))):
                 # The statement's own heading: its title and the lines down to its first amount.
                 words = _BALANCE_HEADING if sec == "balance" else _FLOW_HEADING if ccur is not None else re.compile("")
+                lines = [_COMPARATIVE_PART.sub(" ", x).strip() for x in free]
                 headings.setdefault((sec, table), []).extend(
-                    x for x in free if "ONCEKI DONEM" not in x and (words.search(x) or _says_period_only(x)))
+                    x for x in lines if x and (words.search(x) or _says_period_only(x)) and not (sec == "balance" and _OTHER_DATES.search(x)))
         if before_scope is not None and (layout is None or layout[0] is None):
             raise ValueError("unbound legacy statement scope; expected an immediately adjacent period header")
         if layout is not None:
@@ -682,10 +705,11 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
                     other_period[table] = ends[0]
                 else:
                     own_date.add(table)
-        elif (own := _names_own_span(texts, filed_year, filed_quarter)) is False:
+        elif _names_own_span(texts, filed_year, filed_quarter) is False:
             other_period[table] = "another span"
             claims.add("conflict")
-        elif own or any(_other_end(x, filed_year, filed_quarter) is False for x in texts):
+        elif any(_other_end(x, filed_year, filed_quarter) is False for x in texts):
+            # Dates only: "6 Aylık" fits a special fiscal year as well.
             flow_ends.append(False)
     if flow_ends and all(flow_ends):
         # Every dated flow statement ends in another month. A balance sheet without a date shares it.

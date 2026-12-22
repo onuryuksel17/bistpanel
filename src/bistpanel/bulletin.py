@@ -756,8 +756,13 @@ def _one_csv_day(files: list[pd.DataFrame], key: str) -> pd.DataFrame:
     copies = day[day["code"].duplicated(keep=False)]
     if copies.empty:
         return day
-    differing = copies.groupby("code").nunique(dropna=False).gt(1).any(axis=1)
+    # A column that one file lacks altogether contradicts nothing; the other file fills it.
+    partial = [c for c in day if any(c not in f or f[c].isna().all() for f in files) and c != "session_issue"]
+    differing = copies.drop(columns=partial).groupby("code").nunique(dropna=False).gt(1).any(axis=1)
     disputed = day["code"].isin(differing.index[differing])
+    for col in partial:
+        if day[col].notna().any():
+            day[col] = day["code"].map(day.dropna(subset=[col]).drop_duplicates("code").set_index("code")[col])
     day = day.drop_duplicates("code").copy()
     if disputed.any():
         warnings.warn(f"bulletin files of {key} contradict each other for {int(differing.sum())} instrument(s); left missing",
