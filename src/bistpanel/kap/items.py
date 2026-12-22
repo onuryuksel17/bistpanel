@@ -294,14 +294,20 @@ def _gross_profit(gel, keys, col):
     gross = r"BRUT KAR(?:I)?(?: *\( *ZARAR(?:I)? *\)| */ *ZARAR(?:I)?| VEYA ZARAR(?:I)?)?"
     total = gel.loc[keys.str.fullmatch(gross)]
     trading = gel.loc[keys.str.fullmatch(r"TICARI FAALIYETLERDEN " + gross)]
-    if total.empty:
-        return _candidate_value(gel, trading, col, "ytd_gross_profit")
-    if _states_amount(total, col) or not _states_amount(trading, col):
+    finance = gel.loc[keys.str.fullmatch(r"FINANS SEKTORU FAALIYETLERINDEN " + gross)]
+    if total.empty or not (_states_amount(total, col) or _states_amount(trading, col)):
+        # Without a total line the trading subtotal stands for it only if there is no other part;
+        # nor is a zero template the total beside a financial-sector amount.
+        value = _candidate_value(gel, trading if total.empty else total, col, "ytd_gross_profit")
+        if pd.notna(value) and _states_amount(finance, col):
+            warnings.warn(f"ytd_gross_profit: financial-sector subtotal without a total ({col}); left missing", UserWarning, stacklevel=3)
+            return np.nan
+        return value
+    if _states_amount(total, col):
         return _candidate_value(gel, total, col, "ytd_gross_profit")
     # The full total is an unfilled template line. The trading subtotal equals it only
     # when the financial-sector line adds nothing of its own.
     value = _candidate_value(gel, trading, col, "ytd_gross_profit")
-    finance = gel.loc[keys.str.fullmatch(r"FINANS SEKTORU FAALIYETLERINDEN " + gross)]
     if pd.notna(value) and _states_amount(finance, col) and _candidate_value(gel, finance, col, "ytd_gross_profit") != value:
         warnings.warn(f"ytd_gross_profit: blank total beside trading and financial-sector subtotals ({col}); left missing",
                       UserWarning, stacklevel=3)

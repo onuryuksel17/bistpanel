@@ -18,13 +18,13 @@ import re
 import unicodedata
 import warnings
 from calendar import monthrange
-from datetime import date
+from datetime import date, timedelta
 
 import numpy as np
 import pandas as pd
 
 from .._text import statement_scope, tr_number
-from .items import _EVIDENCE, _FLOW_MONTH_NAME, _FLOW_MONTHS, _flow_window, _header_key, _tl_observation
+from .items import _EVIDENCE, _FLOW_MONTH_NAME, _FLOW_MONTHS, _NET_TOTAL, _PARENT_MEMBER, _allocation_key, _flow_window, _header_key, _tl_observation
 
 SECTIONS = [
     ("balance", re.compile(r"^(Bilanço|Finansal Durum Tablosu)", re.I)),
@@ -153,6 +153,10 @@ def _plain_dates(text):
     return re.sub(r"(?<!\d)(\d{2})-(\d{2})-(\d{4})(?!\d)", r"\1.\2.\3", text)
 
 
+def _span_months(said):
+    return {"UC": 3, "ALTI": 6, "DOKUZ": 9}.get(said) or (int(said) if said.isdigit() else 12)
+
+
 def _claims(text, year, quarter, *, points=True):
     """All statements about a reporting period inside one text, relative to the filing's own.
 
@@ -187,8 +191,7 @@ def _claims(text, year, quarter, *, points=True):
             if points and (stop.month, stop.day) != (1, 1):  # else the start of a span
                 note(None, stop)
     for match in _CLAIM_SPAN.finditer(rest):
-        months = {"UC": 3, "ALTI": 6, "DOKUZ": 9}.get(match[1]) or (int(match[1]) if match[1].isdigit() else 12)
-        found.add("span" if months == 3 * quarter else "conflict")
+        found.add("span" if _span_months(match[1]) == 3 * quarter else "conflict")
         rest = rest.replace(match[0], " ")
     if re.search(r"(?<=\d)[-/ ]+(?:I{1,3}|IV)\b", rest):
         found.add("conflict")
@@ -232,6 +235,85 @@ def _says_period_only(text):
     text = _CLAIM_SPAN.sub(" ", _CLAIM_POINT.sub(" ", _CLAIM_RANGE.sub(" ", _plain_dates(text))))
     text = _NUMBER_WORDS.sub(" ", _PERIOD_HINT.sub(" ", re.sub(r"\b\d{4}\b", " ", text)))
     return not _PERIOD_WORDS.sub("", text)
+
+
+_PLAIN_RANGE = re.compile(r"\d{2}\.\d{2}\.\d{4} *[-–—] *\d{2}\.\d{2}\.\d{4}")
+# Wider than the interval accepted above a column: contradicting evidence counts in any spelling.
+_ANY_RANGE = re.compile(_CLAIM_DATE.format("a") + r" *[./]? *(?:[-–—/_~]|\bIL[EA]\b) *[-./]? *" + _CLAIM_DATE.format("b"))
+
+
+def _names_other_span(texts, year, quarter):
+    """A flow statement's title or subheading holds one plain interval, and it is only the filing's last months.
+
+    Deliberately narrow. Numbers of months, names of months or quarters and headings with
+    several dates are not interpreted: they also occur above ordinary year-to-date figures.
+    """
+    found = [match for text in map(_plain_dates, texts) for match in _CLAIM_RANGE.finditer(text)]
+    if len(found) != 1 or not year or not quarter:
+        return False
+    match = found[0]
+    if not _PLAIN_RANGE.fullmatch(match[0]) or any(_CLAIM_POINT.search(_plain_dates(x).replace(match[0], " ")) for x in texts):
+        return False
+    start, stop = _claim_date(match, "a"), _claim_date(match, "b")
+    return bool(start and stop) and start.day == 1 and start != date(year, 1, 1) and (stop.year, stop.month) == (year, 3 * quarter)
+
+
+def _month_or_quarter(year, number):
+    """Months a "2012/3" may mean: March or, written with one digit, the third quarter."""
+    return {(int(year), int(number)), *([(int(year), 3 * int(number))] if len(number) == 1 and int(number) <= 4 else [])}
+
+
+_SPELLED_MONTH = (
+    (re.compile(rf"\b({_FLOW_MONTH_NAME})[ ./-]*(\d{{4}})(?!\d)"), lambda m: {(int(m[2]), _FLOW_MONTHS[m[1]])}),
+    (re.compile(rf"(?<!\d)(\d{{4}})[ ./-]*({_FLOW_MONTH_NAME})\b"), lambda m: {(int(m[1]), _FLOW_MONTHS[m[2]])}),
+    (re.compile(r"(?<![\d.])\d{1,2}[-. ]+(\d{1,2})[-. ]+(\d{4})(?!\d)"), lambda m: {(int(m[2]), int(m[1]))}),
+    (re.compile(r"(?<![\d.])(\d{4}) */ *(\d{1,2})(?!\d)"), lambda m: _month_or_quarter(m[1], m[2])),
+    (re.compile(r"(?<![\d./-])(\d{1,2}) *[./-] *(\d{4})(?!\d)"), lambda m: _month_or_quarter(m[2], m[1])),
+)
+
+
+def _stated_dates(text):
+    """Intervals, single dates and the rest of a text. "30.09.2012 - 31.12.2011" are two dates, no interval."""
+    text = _plain_dates(text)
+    spans, points = [], []
+    for match in list(_ANY_RANGE.finditer(text)):
+        if not (stop := _claim_date(match, "b")):
+            continue
+        start = _claim_date(match, "a", stop.year)
+        two_ends = start and (start + timedelta(days=1)).day == 1 and start.year != stop.year
+        if start and start < stop and not two_ends:
+            spans.append((start, stop))
+        else:
+            points += [day for day in (start, stop) if day]
+        text = text.replace(match[0], " ")
+    for match in list(_CLAIM_POINT.finditer(text)):
+        if day := _claim_date(match, "a"):
+            points.append(day)
+            text = text.replace(match[0], " ")
+    return spans, points, text
+
+
+def _other_end(text, year, quarter):
+    """The period end a "Dönem" cell states, False if it is the filing's own month, None if there is none.
+
+    Day slips such as 30.03. for 31.03. are not another date; another month or year is. Spellings
+    the parser does not accept as dates still count here, even a lone month or year.
+    """
+    if not year or not quarter:
+        return None
+    spans, points, rest = _stated_dates(text)
+    found = [{(day.year, day.month)} for day in [*(stop for _, stop in spans), *points]]
+    for pattern, read in _SPELLED_MONTH:
+        if not found:
+            found = [ends for ends in map(read, pattern.finditer(rest)) if all(1 <= m <= 12 for _, m in ends)]
+    if not found:
+        years = {int(y) for y in re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", rest)}
+        months = {_FLOW_MONTHS[name] for name in re.findall(rf"\b({_FLOW_MONTH_NAME})\b", rest)}
+        if years and year not in years or months and 3 * quarter not in months:
+            return " ".join(rest.split())
+    if not found:
+        return None
+    return False if any((year, 3 * quarter) in ends for ends in found) else "{}-{:02d}".format(*min(found[0]))
 
 
 #: Output columns of :func:`parse_bytes`.
@@ -342,6 +424,41 @@ def _repeated_statements(frame, observations):
     return frame
 
 
+def _drop_other_periods(rows, observations, other_period, own_date, conflicts, explicit_windows, invalid_periods):
+    """Withhold statements that state another period than the filing, adding to ``invalid_periods``.
+
+    A column with its own explicit year-to-date interval outranks the heading above it. A
+    balance sheet dated otherwise stays only if the income statement, dated explicitly for the
+    filing period, reports the same net profit: the date is then a typing error.
+    """
+    profits, dated_profits = {}, set()
+    for (section, table, _, _, label, amount, _), ((_, _, _, scope, _), _) in zip(rows, observations):
+        if not np.isfinite(amount) or amount == 0 or scope in conflicts:
+            continue
+        key = _allocation_key(label)
+        if section == "balance" and re.match(r"NET DONEM KARI?\b", key):
+            profits.setdefault(table, set()).add(amount)
+        elif (section in {"income", "comprehensive"} and scope in explicit_windows and scope not in invalid_periods
+              and (key == _PARENT_MEMBER or _NET_TOTAL.fullmatch(key))):
+            dated_profits.add(amount)
+    dropped = {}
+    for (section, table, *_), sides in zip(rows, observations):
+        if table not in other_period:
+            continue
+        if section == "balance":
+            if table in own_date or profits.get(table, set()) & dated_profits:
+                continue
+            scopes = [side[3] for side in sides]
+        else:
+            scopes = [side[3] for side in sides if side[3] not in explicit_windows]
+        invalid_periods.update(scopes)
+        if any(not np.isnan(side[0]) and side[3] in scopes for side in sides):
+            dropped[table] = section, other_period[table]
+    for section, stated in dropped.values():
+        warnings.warn(f"legacy {section} statement states another period than its filing ({stated}); its amounts left missing",
+                      UserWarning, stacklevel=3)
+
+
 def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     """Parse one legacy ``MT_*.xls`` workbook into a long table (one row per statement line)."""
     with warnings.catch_warnings():
@@ -401,12 +518,21 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     declarations = {}
     conflicts = set()
     observations = []
+    # A repeated period header opens a new block with its own unit. Two different units inside
+    # one block leave no way to tell which of them its amounts are in.
+    unit_blocks, contradictory = [], set()
+    block, declared, header_since = [None, None], [None, None], True
     cur_scope = prev_scope = None
     pending = pending_scope = None
     preheader_clear = True
     invalid_periods = set()
     # Never infer a duration from the document title or another statement/physical column.
     explicit_windows = {}
+    other_period = {}  # table -> what its own heading or balance-sheet date says instead of the filing period
+    own_date, other_date = set(), set()  # balance sheets by what their "Dönem" cell states
+    flow_ends = []  # the same for the current columns of the flow statements
+    headings = {}
+    with_amounts = set()
     claims = set()  # what the whole workbook states about its current period; an amount-free table counts too
     filed_year = meta["year"]
     filed_quarter = PERIOD_TO_QUARTER.get(meta["period"])
@@ -426,6 +552,7 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
                 previous_unit = before_scope = None
                 preheader_clear = True
                 mult = prev_mult = np.nan
+                block, header_since = [None, None], True
                 if nm not in _SKIP:
                     claims.add(_period_claim(section_label, filed_year, filed_quarter))
                 break
@@ -457,6 +584,9 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
                 claims.add("conflict")
             if all(map(_says_period_only, free)) or any(re.match(r"(?:CARI|ONCEKI) DONEM\b", x) and _says_period_only(x) for x in free):
                 claims.add(_row_claim(free, filed_year, filed_quarter, points=True))
+            if sec != "balance" and table not in with_amounts and layout is None and (ccur is None or np.isnan(tr_number(role[ccur]))):
+                # The statement's own heading: its title and the lines down to its first amount.
+                headings.setdefault(table, []).extend(x for x in free if ccur is None or re.search("TABLO|DONEM", x) or _says_period_only(x))
         if before_scope is not None and (layout is None or layout[0] is None):
             raise ValueError("unbound legacy statement scope; expected an immediately adjacent period header")
         if layout is not None:
@@ -469,6 +599,7 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
                 prev_scope = (i, "previous")
                 prev_mult = np.nan
             ccur, cprev = new_cur, new_prev
+            header_since = True
             scope_columns = new_scope_columns
             preheader_clear = False
             if before_scope is not None:
@@ -502,9 +633,22 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
                     if scope in declarations and declarations[scope] != scale:
                         conflicts.add(scope)
                     declarations[scope] = scale
+            scales = [mult, prev_mult]
+            if header_since:
+                block, header_since = [(i, 0), (i, 1)], False
+            else:
+                contradictory |= {b for b, old, new in zip(block, declared, scales) if not np.array_equal(old, new, equal_nan=True)}
+            declared = scales
             continue
         if key == "DONEM" and ccur is not None:
             claims.add(_period_claim(role[ccur], filed_year, filed_quarter))
+            stated = _other_end(cells[ccur], filed_year, filed_quarter)
+            if sec == "balance" and stated is not None:
+                (other_date if stated else own_date).add(table)
+                if stated:
+                    other_period[table] = stated
+            elif stated is False or (stated and _stated_dates(cells[ccur])[0]):
+                flow_ends.append(stated)
         if key == "DONEM" and ccur is not None and sec in {"income", "cashflow", "comprehensive"}:
             for col, scope, prefix, year in ((ccur, cur_scope, "CARI", filed_year), (cprev, prev_scope, "ONCEKI", (filed_year or 0) - 1)):
                 if col is not None and cells[col]:
@@ -529,13 +673,28 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         tokens = tuple("#EXCEL_ERROR" if isinstance(token, (float, np.floating)) and np.isnan(token) else token for token in tokens)
         raw = tuple(tr_number(token) for token in tokens)
         normalized = (raw[0] * mult, raw[1] * prev_mult)
+        if not np.isnan(raw[0]):
+            with_amounts.add(table)
         rows.append((sec, table, allocation, i, label, *normalized))
+        unit_blocks.append(tuple(block))
         observations.append(((raw[0], normalized[0], mult, cur_scope, tokens[0]), (raw[1], normalized[1], prev_mult, prev_scope, tokens[1])))
+    for table, texts in headings.items():
+        if _names_other_span(texts, filed_year, filed_quarter):
+            other_period[table] = "another span"
+            claims.add("conflict")
+    if flow_ends and all(flow_ends):
+        # Every dated flow statement ends in another month. A balance sheet without a date shares it.
+        for table in {row[1] for row in rows if row[0] == "balance"} - own_date:
+            other_period.setdefault(table, flow_ends[0])
+    _drop_other_periods(rows, observations, other_period, own_date - other_date, conflicts, explicit_windows, invalid_periods)
+    if any(blocks[j] in contradictory and not np.isnan(record[j][0]) for record, blocks in zip(observations, unit_blocks) for j in (0, 1)):
+        warnings.warn("contradictory reporting units for one legacy value column; its amounts left missing", UserWarning, stacklevel=2)
     d = pd.DataFrame(rows, columns=["section", "_table", "_allocation", "row", "label", "current", "previous"])
     for j, (amount, status) in enumerate(zip(_EVIDENCE[::2], _EVIDENCE[1::2])):
         invalid = [r[j][3] in invalid_periods for r in observations]
         side = ("current", "previous")[j]
         d.loc[invalid, side] = np.nan
+        d.loc[[blocks[j] in contradictory for blocks in unit_blocks], side] = np.nan
         d[f"{side}_flow_interval"] = [None if bad else explicit_windows.get(record[j][3]) for record, bad in zip(observations, invalid)]
         checked = [(np.nan, "unverified_period") if scope in invalid_periods and not np.isnan(raw) else
                    _tl_observation(raw, value, np.isfinite(scale) and scope not in conflicts, token=token)

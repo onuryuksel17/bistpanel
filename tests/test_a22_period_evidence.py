@@ -55,7 +55,8 @@ def test_template_text_is_not_a_date(income):
 def test_one_contradiction_anywhere_stops_undated_statements_from_inheriting(kw):
     evidence, r = result(**kw)
     assert evidence == ["conflict"] and pd.isna(r.ytd_cfo) and pd.isna(r.fy_cashflow_interval) and pd.isna(r.period_evidence)
-    assert r.total_assets == 900
+    # A balance sheet of another date is withheld itself; any other contradiction leaves it alone.
+    assert pd.isna(r.total_assets) if "balance" in kw else r.total_assets == 900
 
 
 @pytest.mark.parametrize("rows", [
