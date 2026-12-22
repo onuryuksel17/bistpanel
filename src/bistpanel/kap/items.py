@@ -300,6 +300,76 @@ _OPERATING_PROFIT = re.compile(
 )
 _CFO = re.compile(r"(?:A[.)] *)?ISLETME FAALIYETLERINDEN (?:NAKIT AKISLARI|(?:KAYNAKLANAN|SAGLANAN) NET NAKIT)")
 
+# New equivalents are intentionally legacy-Excel-only. In HTML an empty
+# operating/investing heading can disappear from long output; even an "A."
+# on a newly spelled amount must not silently change the historical matcher.
+_CFO_ACTIVITY = r"(?:ISLETME FAALIYETLERINDEN|ESAS FAALIYETLERDEN)"
+_CFO_AMOUNT = r"(?:NET )?NAKIT(?: AKISLARI)?"
+_CFO_USED = r" *(?:/ *)?\( *KULLANILAN *\)"
+_CFO_SOURCE = rf"(?:KAYNAKLANAN|SAGLANAN)(?:{_CFO_USED} {_CFO_AMOUNT}| {_CFO_AMOUNT}(?:{_CFO_USED})?)"
+_LEGACY_CFO = re.compile(rf"(?:A[.)] *)?{_CFO_ACTIVITY} (?:(?:NET )?NAKIT AKISLARI|{_CFO_SOURCE}) *:?")
+_OTHER_CASH_BLOCK = re.compile(rf"(?P<ordinal>[BC][.)] *)?(?:YATIRIM|FINANSMAN) FAALIYETLERI(?:NDEN (?:(?:NET )?NAKIT AKISLARI|{_CFO_SOURCE}))? *:?")
+_OPERATING_CASH_BLOCK = re.compile(r"(?P<ordinal>A[.)] *)?(?:ISLETME FAALIYETLERI|ESAS FAALIYETLERI?) *:?")
+
+
+def _legacy_cash_origin(section):
+    """Positive original-workbook identity; absent HTML columns are not proof."""
+    from .legacy import PERIOD_TO_QUARTER
+
+    keys = ["source_file", "code", "year", "quarter", "period"]
+    if not set(keys).issubset(section):
+        return False
+    if any(k in section and section[k].notna().any() for k in ("codes", "notification_id", "distribution_region", "current_3m", "previous_3m")):
+        return False
+    identities = section[keys].drop_duplicates()
+    if len(identities) != 1:
+        return False
+    path, code, raw_year, raw_quarter, period = identities.iloc[0]
+    if not all(isinstance(x, str) and x.strip() for x in (path, code, period)):
+        return False
+    name = path.replace("\\", "/").rsplit("::", 1)[-1].rsplit("/", 1)[-1].upper()
+    # Both KAP formats may be named .xls. Legacy archive members carry MT_<code>
+    # plus the old title's period, year and issuer, not an HTML notification ID.
+    if not re.fullmatch(r"MT_" + re.escape(code.strip().upper()) + r"\.XLSX?", name):
+        return False
+    try:
+        return _source_number(raw_year) <= 9999 and PERIOD_TO_QUARTER.get(period) == _source_number(raw_quarter)
+    except ValueError:
+        return False
+
+
+def _reported_cfo(section, col):
+    if section.empty:
+        return np.nan
+    labels = section.label.map(_header_key)
+    original = labels.str.fullmatch(_CFO, na=False)
+    new = labels.str.fullmatch(_LEGACY_CFO, na=False) & ~original
+    if not new.any() or not _legacy_cash_origin(section):
+        return _reported_total(section, _CFO, col, "ytd_cfo")
+    if labels.str.fullmatch(_OTHER_CASH_BLOCK, na=False).any():
+        # A blank unnumbered investing/financing total is a heading; a filled
+        # unnumbered line is not proof of a block change. Malformed is not blank.
+        amounts = [k for k in _MONEY_COLUMNS if k in section]
+        blank = section[amounts].isna().all(axis=1)
+        for role in ("current", "previous"):
+            status = f"{role}_tl_status"
+            if status in section:
+                blank &= section[status].eq("missing").fillna(False)
+        keep = []
+        blocked = False
+        for label, empty, is_new in zip(labels, blank, new):
+            other = _OTHER_CASH_BLOCK.fullmatch(label)
+            operating = _OPERATING_CASH_BLOCK.fullmatch(label)
+            if other and (other["ordinal"] or empty):
+                blocked = True
+            elif (operating and (operating["ordinal"] or empty)) or (re.match(r"A[.)]", label) and _LEGACY_CFO.fullmatch(label)):
+                blocked = False
+            keep.append(not (blocked and is_new))
+        section = section.loc[keep]
+    # Keep the reported sign; "(Kullanılan)" is not a second numeric minus.
+    return _reported_total(section, _LEGACY_CFO, col, "ytd_cfo")
+
+
 
 def _reported_total(section, pattern, col, item):
     if section.empty:
@@ -476,7 +546,7 @@ def _extract_short(bil: pd.DataFrame, gel: pd.DataFrame, nak: pd.DataFrame, col:
     # only one combined comprehensive-income statement.
     pnl = gel[gel.section == "income"]
     o["c_op"] = _reported_total(pnl if not pnl.empty else gel, _OPERATING_PROFIT, col, "ytd_operating_profit")
-    o["c_cfo"] = _reported_total(nak, _CFO, col, "ytd_cfo")
+    o["c_cfo"] = _reported_cfo(nak, col)
     # income statement (YTD)
     o["c_sat"] = _first(pnl, _REVENUE, col)
     keys = gel.k.map(_allocation_key)
