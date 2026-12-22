@@ -118,7 +118,10 @@ def _legacy_identity(d):
     if d.empty:
         return None
     row = d.iloc[0]
-    scope = statement_scope(row.statement_type)
+    # Funds and older workbooks may state no scope at all. Two such files can still be byte
+    # copies; an unrecognized scope label, in contrast, is a statement this code cannot compare.
+    unstated = pd.isna(row.statement_type) or not str(row.statement_type).strip()
+    scope = "" if unstated else statement_scope(row.statement_type)
     if scope is None or pd.isna(row.year) or pd.isna(row.quarter) or not isinstance(row.code, str) or not row.code.strip():
         return None  # Incomplete metadata is not a same-filing assertion.
     return row.code, int(row.year), int(row.quarter), scope, row.published
@@ -168,6 +171,8 @@ def parse_folder(
     if kind == "legacy":
         for i, (d, digest, _) in enumerate(results):
             if d is not None and (identity := _legacy_identity(d)) is not None:
+                if not identity[3]:
+                    identity += (digest,)  # without a stated scope, different bytes may be different scopes
                 legacy_groups.setdefault(identity, []).append((i, digest))
     redundant = set()
     for identity, group in legacy_groups.items():

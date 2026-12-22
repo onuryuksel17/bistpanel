@@ -261,6 +261,13 @@ def _publication_map(values):
     return out
 
 
+def _before_period_end(instant, row):
+    try:
+        return instant.tz_localize(None).normalize() < quarter_end(row.year, row.quarter)
+    except (TypeError, ValueError, OverflowError):
+        return False  # An invalid period has its own error; do not blame the clock for it.
+
+
 def _publication(row, mapping):
     """(actual instant or None, local day, provenance, independently reported lower bound)."""
     mark = row.get("publication_date_source")
@@ -286,8 +293,13 @@ def _publication(row, mapping):
     nid = row.get("notification_id")
     if mapping and pd.notna(nid) and (key := _source_number(nid)) in mapping:
         mapped = _istanbul_time(mapping[key])
-        # A real source timestamp on the filing is an independent lower bound.
-        exact = mapped if exact is None else max(mapped, exact)
+        if _before_period_end(mapped, row):
+            # A disclosure list holds typing errors. No report precedes the end of its period,
+            # so such an entry is no evidence at all: neither a release nor an estimate.
+            warnings.warn(f"published_at for notification {key} precedes the end of its period; entry ignored", UserWarning, stacklevel=4)
+        else:
+            # A real source timestamp on the filing is an independent lower bound.
+            exact = mapped if exact is None else max(mapped, exact)
     if exact is not None:
         if source_floor is not None and exact < source_floor:
             raise ValueError("actual publication timestamp contradicts the reported publication time bound")
@@ -338,6 +350,10 @@ def _filing_scalar(value):
     raise ValueError("unsupported filing content")
 
 
+def _blank(value):
+    return pd.api.types.is_scalar(value) and (pd.isna(value) or (isinstance(value, str) and not value.strip()))
+
+
 def _filing_clock(value, *, display):
     if display:
         instant, lower_bound = _source_clock(value)
@@ -364,12 +380,14 @@ def _filing_copies(data, company, publications):
     for idx, row in candidates.iterrows():
         # Unknown issuer, scope or source never becomes evidence by repetition.
         scope, source = statement_scope(row.get("statement_type")), row.get("source")
-        if not isinstance(row[company], str) or not row[company].strip() or scope is None or not isinstance(source, str) or source not in SOURCE_PRIORITY:
+        if not isinstance(row[company], str) or not row[company].strip() or not isinstance(source, str) or source not in SOURCE_PRIORITY:
             continue
         raw_sha = row.get("source_sha256")
         digest = raw_sha.lower() if isinstance(raw_sha, str) and re.fullmatch(r"[a-fA-F0-9]{64}", raw_sha) else None
         if digest is None and (not pd.api.types.is_scalar(raw_sha) or pd.notna(raw_sha)):
             continue  # Declared but malformed proof is not permission to fall back.
+        if scope is None and (digest is None or not _blank(row.get("statement_type"))):
+            continue  # Only identical bytes can stand in for a scope that was never stated.
         release, day, precision, floor = publications[idx]
         if digest is None and (release is None or not complete_schema):
             continue
@@ -526,8 +544,70 @@ def _positive_amount(raw):
     return value if np.isfinite(value) and value > 0 else None
 
 
-def _unit_suspects(history, *, pit):
-    """Quarantine the smaller side only when both asset observations are available."""
+_LEVEL_BREAK = 100      # neighbours this far apart are not ordinary growth within one level
+_LIKELY_LEVEL = 30      # nearer to one level than to another 1,000x away: enough to raise doubt
+_SAME_LEVEL = 3         # a third filing this close settles a level
+
+
+def _contrast(a, b):
+    return max(a, b) / min(a, b)
+
+
+def _outliers(values, low, high):
+    """Positions of filings on the wrong or unprovable side of a ~1,000x step.
+
+    ``values`` are the visible amounts in period order, one filing in force per period. Neither
+    direction is presumed wrong. Where a level returns after a step, the level with more filings
+    behind it stands. Without a return the newest step is open on both sides until a later
+    filing decides; an older one is settled only against a shorter opening run.
+    """
+    if len(values) < 2:
+        return set()
+    steps = [_contrast(a, b) for a, b in zip(values, values[1:])]
+    runs, start = [], 0
+    for i, step in enumerate(steps):
+        if step >= _LEVEL_BREAK:
+            runs.append(range(start, i + 1))
+            start = i + 1
+    runs.append(range(start, len(values)))
+
+    def gap(k):
+        """Distance between the two runs around run k; infinite at either end."""
+        inside = 0 < k < len(runs) - 1
+        return _contrast(values[runs[k - 1][-1]], values[runs[k + 1][0]]) if inside else np.inf
+
+    flagged = set()
+    for k in range(len(runs) - 1):
+        a, b = runs[k][-1], runs[k + 1][0]
+        if not low <= steps[a] <= high:
+            continue
+        # The whole alternation between the same two levels gives one answer.
+        first, last = k, k + 1
+        while gap(first) <= _LIKELY_LEVEL:
+            first -= 1
+        while gap(last) <= _LIKELY_LEVEL:
+            last += 1
+        ours, theirs = (sum(len(runs[m]) for m in range(first, last + 1) if (m - k) % 2 == side) for side in (0, 1))
+        if last - first > 1:
+            for losing, m in ((ours <= theirs, k), (theirs <= ours, k + 1)):
+                if losing:
+                    flagged.update(runs[m])
+                    # Surrounded too loosely, or the newest filing: its neighbour is not cleared yet.
+                    if m > 0 and gap(m) > _SAME_LEVEL:
+                        flagged.update((a, b))
+        elif len(runs[k + 1]) == 1 and k + 2 == len(runs):
+            flagged.update((a, b))           # the newest filing: the next one decides
+        elif k == 0 and len(runs[0]) < len(runs[1]):
+            flagged.update(runs[0])          # the filings after it already outnumber it
+        else:
+            # A lasting change of level. The shorter run is the unproven one, or both.
+            flagged.update((a, b))
+            flagged.update(runs[k] if ours <= theirs else (), runs[k + 1] if theirs <= ours else ())
+    return flagged
+
+
+def _visible_series(history, *, pit):
+    """Per company and scope: the filing in force for every period."""
     events = []
     for idx, row in history.iterrows():
         scope = row.statement_type if pit else row["_scope"]
@@ -539,53 +619,47 @@ def _unit_suspects(history, *, pit):
                 continue  # No known availability for an undated retrospective comparative.
             known = (row.pub + pd.DateOffset(days=1)).tz_localize("Europe/Istanbul")
         scale = _positive_amount(row.get("unit_to_tl")) if pit else 1.
-        assets = _positive_amount(row.get("total_assets"))
-        amount = assets * scale if assets is not None and scale is not None else None
-        if amount is not None and not np.isfinite(amount):
-            amount = None
+        amounts = []
+        for item in ("total_assets", "paid_in_capital"):
+            raw = _positive_amount(row.get(item))
+            amount = raw * scale if raw is not None and scale is not None else None
+            amounts.append(amount if amount is not None and np.isfinite(amount) else None)
         rank = 0 if pit else SOURCE_PRIORITY.get(row.get("source"), 0)
-        events.append((known, row.code, scope, (int(row.year), int(row.quarter)), rank, idx, amount))
-    # Process each known filing in publication order. A subsequently disclosed
-    # larger amount can quarantine its smaller neighbour, but never before both
-    # are visible. Equal-time disclosures of different periods are ordered by period.
+        events.append((known, row.code, scope, (int(row.year), int(row.quarter)), rank, idx, amounts))
     events.sort(key=lambda e: e[:4])
-    states, flagged = {}, set()
-
-    def quarantine(active, p):
-        rank, index, _ = active[p]
-        flagged.add(index)
-        active[p] = (rank, index, None)
-
+    series = {}
     for (_, code, scope, period), batch in groupby(events, key=lambda e: e[:4]):
-        active = states.setdefault((code, scope), {})
+        active = series.setdefault((code, scope), {})
         group = list(batch)
         priority = min(e[4] for e in group)
         if period in active and priority > active[period][0]:
             continue  # A lower-priority retrospective cannot displace the plain panel's primary.
         top = [e for e in group if e[4] == priority]
-        idx, amount = top[0][5:7]
-        first = period not in active
-        previous = max((p for p, (_, _, v) in active.items() if p < period and v is not None), default=None)
-        following = min((p for p, (_, _, v) in active.items() if p > period and v is not None), default=None)
-        # A tied leading disclosure or missing unit proof is not a numeric baseline.
-        active[period] = (priority, idx, amount if len(top) == 1 else None)
-        if len(top) != 1 or amount is None:
-            continue
+        # A tied leading disclosure is not a numeric baseline.
+        active[period] = (priority, top[0][5], top[0][6] if len(top) == 1 else [None, None])
+    return series
 
-        if previous is not None:
-            base = active[previous][2]
-            if 500 <= base / amount <= 2000:
-                quarantine(active, period)
-                continue
-            if 500 <= amount / base <= 2000:
-                quarantine(active, previous)  # Only the last clean earlier observation; never cascade backwards.
-        if following is not None:
-            later = active[following][2]
-            if 500 <= later / amount <= 2000:
-                quarantine(active, period)  # A late or reissued smaller prior now has a visible larger successor.
-            elif first and 500 <= amount / later <= 2000:
-                quarantine(active, following)  # First-ever late period; never rewrite a later vintage from a restatement alone.
-    return flagged
+
+def _unit_suspects(history, *, pit):
+    """Rows whose whole filing, and rows whose paid-in capital alone, sit ~1,000x off their neighbours.
+
+    Only filings visible in ``history`` take part, so a later one can resolve an open case
+    but never reaches back into an earlier snapshot.
+    """
+    filings, capital = set(), set()
+    for active in _visible_series(history, pit=pit).values():
+        periods = sorted(active)
+
+        def screen(item, low, high, skip=(), active=active, periods=periods):
+            use = [p for p in periods if active[p][2][item] is not None and active[p][1] not in skip]
+            return {active[use[i]][1] for i in _outliers([active[p][2][item] for p in use], low, high)}
+
+        found = screen(0, 500, 2000)
+        filings |= found
+        # The filing's scale is sound here, so only an exact thousandfold change is a typing
+        # error; an increase of, say, 401 times may be a real capital increase.
+        capital |= screen(1, 995, 1005, skip=found)
+    return filings, capital
 
 
 def _firm(d, fix_units=False, mapping=None, pit_suspects=None):
@@ -594,12 +668,17 @@ def _firm(d, fix_units=False, mapping=None, pit_suspects=None):
     # considers the vintage of assets that actually existed on each release date.
     a["_with_assets"] = a.total_assets.notna()
     if pit_suspects is None:
-        a["unit_suspect_1000"] = a.index.isin(_unit_suspects(history, pit=False))
+        filings, capital = _unit_suspects(history, pit=False)
+        a["unit_suspect_1000"], a["capital_suspect_1000"] = a.index.isin(filings), a.index.isin(capital)
     else:
-        a["unit_suspect_1000"] = a.notification_id.map(_source_number).isin(pit_suspects)
+        for name, ids in zip(("unit_suspect_1000", "capital_suspect_1000"), pit_suspects):
+            a[name] = a.notification_id.map(_source_number).isin(ids)
     for _, row in a.loc[a.unit_suspect_1000].iterrows():
         warnings.warn(f"unit_suspect_1000: {row.code} {int(row.year)}Q{int(row.quarter)} ({row['_scope']}); "
                       "monetary fields left missing, not rescaled", UserWarning, stacklevel=3)
+    for _, row in a.loc[a.capital_suspect_1000].iterrows():
+        warnings.warn(f"capital_suspect_1000: {row.code} {int(row.year)}Q{int(row.quarter)} ({row['_scope']}); "
+                      "paid_in_capital left missing, not rescaled", UserWarning, stacklevel=3)
     raw_money = a.columns.intersection([*BALANCE, *FLOWS, "reported_q_revenue"])
     # Object-backed inputs can retain pd.NA even after selecting an equivalent
     # copy. Canonicalize only missing amounts before float arithmetic, never a
@@ -609,6 +688,8 @@ def _firm(d, fix_units=False, mapping=None, pit_suspects=None):
             a[c] = a[c].where(a[c].notna(), np.nan)
     if a.unit_suspect_1000.any():
         a.loc[a.unit_suspect_1000, raw_money] = np.nan
+    if a.capital_suspect_1000.any():
+        a.loc[a.capital_suspect_1000, "paid_in_capital"] = np.nan
     if fix_units and a.paid_in_capital.notna().any():
         a = fix_scale(a)
     a["_basis"] = pd.Series([_comparison_key(r) for _, r in a.iterrows()], index=a.index, dtype=object)
@@ -646,6 +727,11 @@ def _firm(d, fix_units=False, mapping=None, pit_suspects=None):
     # and a Q4 constructed as a difference rather than read as a direct annual TTM.
     optional = ["ytd_operating_profit", "ytd_cfo"]
     a[optional] = _standard_money(a.reindex(columns=optional))   # older standard tables lack these columns
+    # An annual workbook without a single date still reports its own YTD amounts. They are
+    # shown as reported, but nothing else (a quarter, a TTM, a difference) may rest on them.
+    header_only = a.get("period_evidence", pd.Series(index=a.index, dtype=object)).eq("file_header_only") & a.quarter.eq(4) & a._direct_ytd
+    for c in optional:
+        a[f"_shown_{c}"] = a[c].where(header_only)
     for c in FLOWS:
         if c in a:
             section = "cashflow" if c in _CASHFLOW_ITEMS else "income"
@@ -694,7 +780,7 @@ def _firm(d, fix_units=False, mapping=None, pit_suspects=None):
     o["q_revenue"] = q["ytd_revenue"]
     for name, section in (("operating_profit", "income"), ("cfo", "cashflow")):
         col = f"ytd_{name}"
-        o[col] = a[col]
+        o[col] = a[col].combine_first(a[f"_shown_{col}"])
         o[f"q_{name}"] = q[col]
         o[f"ttm_{name}"] = ttm(a[col], q[col], section)
     o["q_net_income"] = q["ytd_net_income_parent"].combine_first(q["ytd_net_income"])
@@ -707,7 +793,10 @@ def _firm(d, fix_units=False, mapping=None, pit_suspects=None):
     o["ttm_dep_plus_wc"] = ttm(ytd_dpwc, q_dpwc.combine_first(with_bs), "cashflow")
     o["ttm_capex"] = ttm(a.ytd_capex, q["ytd_capex"], "cashflow")
     o["wc_from_balance_sheet"] = q_dpwc.isna() & with_bs.notna()
+    if "period_evidence" in a:
+        o["period_evidence"] = a.period_evidence
     o["unit_suspect_1000"] = a.unit_suspect_1000.eq(True)
+    o["capital_suspect_1000"] = a.capital_suspect_1000.eq(True)
     # Derived metrics must remain missing even if a formula could otherwise
     # recover one from neighbouring periods. Metadata and the reason survive.
     if o.unit_suspect_1000.any():
@@ -730,11 +819,12 @@ def quarterly_panel(items: pd.DataFrame, fix_units: bool = False, *, published_a
     File and archive locations never distinguish copies. A valid optional
     source_sha256 byte digest or a complete, precisely timed canonical record
     can identify a copy, only when all other content and evidence agree.
-    A 500–2,000× asset contrast in the same known scope quarantines the smaller
-    filing: all its money is missing and unit_suspect_1000=True. On an upward jump
-    this is the *prior* filing, only in snapshots where the larger amount is visible.
-    The smaller filing is never auto-rescaled or used as a baseline. The optional legacy
-    cross-history scale estimate for other filings is not point-in-time.
+    A 500–2,000× asset step between neighbouring filings of one scope quarantines the
+    outlier: all its money is missing and unit_suspect_1000=True. Neither direction is
+    presumed wrong; the visible filings on either side decide, and both sides stay missing
+    until one of them can. An exact 1,000× step in paid_in_capital alone blanks only that
+    field (capital_suspect_1000=True). Nothing is rescaled or used as a baseline. The optional
+    legacy cross-history scale estimate for other filings is not point-in-time.
     """
     return _quarterly_build(items, fix_units, published_at)
 
@@ -825,9 +915,10 @@ def quarterly_panel_as_of(
         raise ValueError(f"nonfinite converted monetary items for notification(s) {ids}")
 
     meta = ["code", "year", "quarter", "source", "statement_type", "notification_id", "published", "published_at", "publication_date_source", "publication_not_before",
-            "period_start", "period_end", "fy_income_interval", "fy_cashflow_interval", "measurement_basis", "comparison_scope", "comparison_ref",
+            "period_start", "period_end", "fy_income_interval", "fy_cashflow_interval", "period_evidence", "measurement_basis", "comparison_scope", "comparison_ref",
             "current_3m_start", "current_3m_end", "reported_revenue_method"]
     identity = selected.reindex(columns=meta)
-    flagged = _unit_suspects(history, pit=True)
-    suspect_ids = set(history.loc[history.index.isin(flagged), "notification_id"].map(_source_number))
+    if "period_evidence" not in selected:
+        identity = identity.drop(columns="period_evidence")
+    suspect_ids = [set(history.loc[history.index.isin(rows), "notification_id"].map(_source_number)) for rows in _unit_suspects(history, pit=True)]
     return _quarterly_build(pd.concat([identity, normalized], axis=1), False, None, suspect_ids)

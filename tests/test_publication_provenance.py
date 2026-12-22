@@ -155,9 +155,16 @@ def test_turkish_legacy_fractional_release_survives_earlier_mapping_and_utc(help
 
 
 @pytest.mark.parametrize("helper", [panel.filings_as_of, panel.quarterly_panel_as_of])
-def test_no_helper_can_publish_a_whole_quarter_before_it_has_ended(helper):
-    with pytest.raises(ValueError, match="precedes"):
-        helper(pd.DataFrame([record()]), {41: "2024-02-15T12:00:00"}, "2024-02-15T12:00:00")
+def test_a_listed_release_before_the_period_end_is_no_evidence(helper):
+    # A22/K49: disclosure lists contain typing errors. Such an entry is ignored, not trusted or approximated from.
+    early, data = {41: "2024-02-15T12:00:00"}, pd.DataFrame([record()])
+    with pytest.warns(UserWarning, match="precedes the end of its period"), pytest.raises(ValueError, match="missing actual publication"):
+        helper(data, early, "2024-02-15T12:00:00")
+    with pytest.warns(UserWarning, match="precedes"):
+        assert helper(data, early, "2024-02-15T12:00:00", allow_estimated_publication=True).empty
+        listed = helper(data, early, "2025-01-01T12:00:00", allow_estimated_publication=True)
+    plain = helper(data, None, "2025-01-01T12:00:00", allow_estimated_publication=True)
+    pd.testing.assert_frame_equal(listed, plain)
 
 
 @pytest.mark.parametrize("helper", [panel.filings_as_of, panel.quarterly_panel_as_of])
