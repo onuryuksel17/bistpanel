@@ -271,8 +271,12 @@ def _table_rows(table, records, *, single_table, year, quarter):
                 # No quantitative roles are proved by this shape. A pure
                 # heading may delimit an allocation without becoming a data run.
                 yield from section.grouping(i, c[1], c[2], flat and not any(c[2:]))
+            elif section.name == "income":
+                yield from _unrecognized(section, i, td)
             continue
         if not c[1]:
+            if section.name == "income":
+                yield from _unrecognized(section, i, td)
             continue
         # A nested physical table cannot establish a numeric cell in this table.
         tokens = ["<nested table>" if cell.xpath(".//table") else text for cell, text in zip(td[3:7], c[3:7])]
@@ -403,11 +407,12 @@ def _bulk_periods(section, headers, year, quarter):
     return True
 
 
-def _unrecognized(section, i, text, cells):
-    """Keep the visible text of a row outside the known panel shapes once allocations are involved."""
-    visible = next((t for t in text if t), "") or unicodedata.normalize(
-        "NFC", re.sub(r"\s+", " ", " ".join(c.text_content() for c in cells)).strip()
-    )
+def _unrecognized(section, i, cells):
+    """Keep the visible text of a row outside the known shapes once allocations are involved.
+
+    The whole row is read: a number or note in front must not hide a heading.
+    """
+    visible = unicodedata.normalize("NFC", re.sub(r"\s+", " ", " ".join(c.text_content() for c in cells)).strip())
     if visible and (section.allocation_seen or "DAGILIM" in _header_key(visible)):
         yield from section.grouping(i, visible, "", False)
 
@@ -438,11 +443,11 @@ def _bulk_rows(table, records, title, name, year, quarter):
                 known = (flat and _has_class(cells[0], "taxonomy-nondimensional-context-cell") and all(not t for t in text[2:]))
                 yield from section.grouping(i, label, "", known and not text[0], known)
             elif section.name == "income":
-                yield from _unrecognized(section, i, text, cells)
+                yield from _unrecognized(section, i, cells)
             continue
         if not label:
             if section.name == "income":
-                yield from _unrecognized(section, i, text, cells)
+                yield from _unrecognized(section, i, cells)
             continue
         aligned = (flat and len(cells) == width and _has_class(cells[2], "taxonomy-footnote-cell")
                    and all(_has_class(c, "taxonomy-context-value") for c in cells[3:]))

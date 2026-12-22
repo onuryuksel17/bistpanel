@@ -268,7 +268,8 @@ def _unread(rows, col):
     status = f"{col}_tl_status"
     if status not in rows:
         return pd.Series(False, index=rows.index)
-    return rows[col].isna() & ~rows[status].eq("missing").fillna(False).astype(bool)
+    # A row outside the known layouts is a possible boundary, not an amount of its label.
+    return rows[col].isna() & ~rows[status].isin(["missing", "unrecognized_layout"]).astype(bool)
 
 
 def _candidate_value(source, rows, col, item):
@@ -571,16 +572,18 @@ def _distributions(gel, col, opening):
     The second result tells whether an unrecognized physical row took part as a boundary.
     """
     blocks = []
-    unclear = False
+    unclear = orphan = False
+    foreign = gel[f"{col}_tl_status"].eq("unrecognized_layout") if f"{col}_tl_status" in gel else [False] * len(gel)
     active = prev_scope = None
     has_region = "distribution_region" in gel
     regions = gel["distribution_region"] if has_region else [0] * len(gel)
-    for section, region, label, amount, refused in zip(gel.section, regions, gel.k, gel[col], _unread(gel, col)):
+    for section, region, label, amount, refused, strange in zip(gel.section, regions, gel.k, gel[col], _unread(gel, col), foreign):
         key = _allocation_key(label)
         if has_region and pd.isna(region):
             # A broken physical layout cannot open or supply a block. Where it ends or
             # replaces one, the block itself has no proven extent (K44).
-            unclear |= (active is not None and refused) or bool(opening.fullmatch(key))
+            unclear |= (active is not None and strange) or bool(opening.search(key))
+            orphan |= strange
             active = prev_scope = None
             continue
         scope = section, region
@@ -595,6 +598,8 @@ def _distributions(gel, col, opening):
         else:
             active = None
     # A wholly blank block is an unused template copy, not a competing distribution.
+    # Without any recognized opening, members below a strange row may well belong to one.
+    unclear |= orphan and not blocks and gel.k.map(_allocation_key).eq(_PARENT_MEMBER).any()
     return [b for b in blocks if any(v is not None for members in b for v in members)], unclear
 
 
