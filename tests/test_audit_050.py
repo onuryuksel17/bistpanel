@@ -119,29 +119,15 @@ def test_an_undated_balance_sheet_shares_the_end_of_all_flow_statements(own, inc
     assert assets == 900 if kept else np.isnan(assets)
 
 
-@pytest.mark.parametrize("name,under,period,kept", [
-    ("Bilanço (31.08.2009)", (), None, False),
-    ("Bilanço", ([["Cari Dönem: 31.08.2009 Önceki Dönem: 31.05.2009"]]), None, False),
-    ("Bilanço", ([["Cari Dönem: 31.03.2009 Önceki Dönem: 31.12.2008"]]), None, True),
-    ("Bilanço", ([["Önceki Dönem: 31.12.2008"]]), None, True),
-    ("Bilanço", ([["Finansal Tabloların Onaylanma Tarihi: 14.05.2009"]]), None, True),
-    ("Bilanço", ([["Finansal Tabloların Yayımlanma Tarihi: 14.05.2009"]]), None, True),
-    ("Bilanço (31.03.2009 - 31.12.2008)", (), None, True),  # two dates, no interval
-    ("Bilanço (31.12.2008 - 31.03.2009)", (), None, True),
-    ("Bilanço", ([["31 Mart 2009 - 31 Aralık 2008 Tarihli Bilanço"]]), None, True),
-    ("Bilanço", ([["31.03.2009"], ["31.12.2008"]]), None, True),
-    ("Bilanço (31.03.2009)", ([["31.12.2008 Tarihli Bilanço ile Karşılaştırmalı"]]), None, True),
-    ("Bilanço", (), ("31.03.2009 - 31.12.2008", None), True),
-    ("Bilanço", ([["31.08.2009 Tarihli Bilanço"]]), None, False),
-    ("Bilanço (31.03.2009 ve 31.12.2008)", (), None, True),
-    ("Bilanço (31.12.2008)", (), ("31.03.2009", "31.12.2008"), True),  # a title left from the last filing
-    ("Bilanço (31.03.2009)", (), ("31.08.2009", "31.05.2009"), False),
-])
-def test_a_date_in_the_balance_sheet_title_counts_where_the_column_has_none(name, under, period, kept):
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        d = workbook("2009/3 Aylık", table(name, period, ["TOPLAM VARLIKLAR", 900, 700], under=under))
-    assert items.from_legacy(d).total_assets.iloc[0] == 900 if kept else d.current.isna().all()
+@pytest.mark.parametrize("name,under", [("Bilanço (31.08.2009)", ()), ("Bilanço", [["31.05.2009 Tarihli Bağımsız Denetimden Geçmiş Bilanço"]]),
+                                        ("Bilanço", [["Finansal Tabloların Onaylanma Tarihi: 14.05.2009"]])])
+def test_text_above_a_balance_sheet_says_nothing_about_its_date(name, under):
+    # Known limitation: only the "Dönem" cell and the flow statements date a balance sheet.
+    d = workbook("2009/3 Aylık", table(name, None, ["TOPLAM VARLIKLAR", 900, 700], under=under))
+    assert d.current.tolist() == [900]
+    with pytest.warns(UserWarning, match="another period"):
+        d = workbook("2009/3 Aylık", table(name, ("31.08.2009", None), ["TOPLAM VARLIKLAR", 900, 700], under=under))
+    assert d.current.isna().all()
 
 
 # ---------------------------------------------------------------- spans stated by a flow statement's own heading
@@ -179,53 +165,9 @@ def test_year_and_quarter_notation_is_not_misread_as_a_month(title, said, kept):
     assert (d.current.tolist() == [900]) if kept else d.current.isna().all()
 
 
-def test_a_dated_title_keeps_its_balance_sheet_beside_a_stale_cash_flow():
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        for name, income in (("Bilanço (30.06.2012)", "Gelir Tablosu"), ("Bilanço", "Gelir Tablosu (01.01.2012-30.06.2012)"), ("Bilanço", "Gelir Tablosu (Ocak - Haziran 2012)")):
-            d = workbook("2012/6 Aylık", balance(None, name=name), table(income, None, ["Hasılat", 300, 200]),
-                         table("Nakit Akış Tablosu", ("01.01.2011-30.06.2010", None), ["Amortisman", 41, 32]),
-                         table("Nakit Akış Tablosu", ("01.01.2011-30.06.2011", None), ["Amortisman", 41, 32]))
-            assert items.from_legacy(d).total_assets.item() == 900
-
-
-@pytest.mark.parametrize("lines", [
-    ["Cari Dönem: 01.01.2012 - 30.09.2012", "Karşılaştırmalı Dönem: 01.01.2011 - 30.09.2011"], ["01.01.2011 - 30.09.2011", "01.01.2012 - 30.09.2012"],
-    ["01.01.2012 - 30.09.2012 Dönemine Ait", "01.07.2012 - 30.09.2012 Dönemi"], ["9 Aylık", "3 Aylık"],
-    ["30.09.2012 - 30.09.2011"], ["30.09.2011 - 30.09.2012 Dönemleri"], ["30.09.2012 / 30.09.2011"], ["Eylül 2012 - Eylül 2011"], ["9 (Dokuz) Aylık"],
-    ["Cari Dönem: 01.01.2012 - 30.09.2012 Önceki Dönem: 01.01.2011 - 30.09.2011"], ["Önceki Dönem (01.01.2011 - 30.09.2011) Cari Dönem (01.01.2012 - 30.09.2012)"],
-    ["Geçmiş Dönem: 01.01.2011 - 30.09.2011"], ["02.01.2012 - 28.09.2012"], ["01.01.2012 - 30.09.2012 / 01.01.2011 - 30.09.2011"],
-    ["01.01.2012/30.09.2012 - 01.01.2011/30.09.2011"], ["Dokuz (9) Aylık"], ["(9) Aylık"],
-    ["01.01.2012/30.09.2012"], ["Ocak 2012 - Eylül 2012"], ["01.01.2012 ile 30.09.2012 arası"], ["Bağımsız Denetimden Geçmemiş 01.01.2012 - 30.09.2012"],
-])
-@pytest.mark.parametrize("in_title", [False, True])
-@pytest.mark.parametrize("period", [None, ("GG.AA.YYYY", None), ("30.09.2012", "30.09.2011")])
-def test_a_heading_is_read_as_a_whole(lines, in_title, period):
-    name, under = (f"Gelir Tablosu ({lines[0]})", lines[1:]) if in_title else ("Gelir Tablosu", lines)
-    d = workbook("2012/9 Aylık", balance(("30.09.2012", None)), table(name, period, ["Hasılat", 300, 200], under=[[x] for x in under]))
-    assert items.from_legacy(d).ytd_revenue.item() == 300
-
-
-@pytest.mark.parametrize("line", ["Bağımsız Denetimden Geçmemiş 01.07.2012 - 30.09.2012", "(01.07.2012 - 30.09.2012) Konsolide", "01.07.2012/30.09.2012",
-                                  "01.07.2012 ile 30.09.2012 arası", "Temmuz 2012 - Eylül 2012", "3 (Üç) Aylık", "Üç (3) Aylık", "(3) Aylık",
-                                  "Cari Dönem: 01.07.2012 - 30.09.2012 Önceki Dönem: 01.07.2011 - 30.09.2011",
-                                  "Önceki Dönem (01.07.2011 - 30.09.2011) Cari Dönem (01.07.2012 - 30.09.2012)", "01.07.2012 ila 30.09.2012",
-                                  "01.07.2012 - 30.09.2012 / 01.07.2011 - 30.09.2011", "01.07.2012/30.09.2012 - 01.07.2011/30.09.2011",
-                                  "30.06.2012 - 30.09.2012", "01.07.2012 -- 30.09.2012", "01.07.2012_30.09.2012"])
-@pytest.mark.parametrize("title,evidence", [("2012/9 Aylık", "conflict"), ("2012/Yıllık", "conflict")])
-def test_another_span_beside_other_words_still_counts(line, title, evidence):
-    with pytest.warns(UserWarning, match="another period"):
-        d = workbook(title, table("Gelir Tablosu", None, ["Hasılat", 300, 200], under=[[line]]))
-    assert d.current.isna().all() and set(d.filing_period_evidence) == {evidence}
-
-
-OTHER_9M = ["01.07.2012 - 30.09.2012", "1 Temmuz - 30 Eylül 2012", "3 Aylık", "Temmuz - Eylül 2012", "01.07-30.09.2012", "Üç Aylık", "6 Aylık", "Yarı Yıllık",
-            "01.01.2012 - 30.06.2012"]
-
-
-@pytest.mark.parametrize("said", OTHER_9M)
+@pytest.mark.parametrize("said", ["01.07.2012 - 30.09.2012", "01.07.2012-30.09.2012", "01.04.2012 - 30.09.2012", "01.10.2011 - 30.09.2012"])
 @pytest.mark.parametrize("place", ["title", "below title", "below header"])
-def test_a_nine_month_filing_does_not_take_another_span_as_year_to_date(said, place):
+def test_a_nine_month_filing_does_not_take_another_interval_as_year_to_date(said, place):
     income = table("Gelir Tablosu", None, ["Hasılat", 300, 200])
     if place == "title":
         income[0] = [f"Gelir Tablosu ({said})"]
@@ -237,10 +179,14 @@ def test_a_nine_month_filing_does_not_take_another_span_as_year_to_date(said, pl
     assert pd.isna(f.ytd_revenue) and f.total_assets == 900
 
 
-@pytest.mark.parametrize("said", ["01.01.2012 - 30.09.2012", "9 Aylık", "Dokuz Aylık", "Ocak - Eylül 2012", "30.09.2012 Tarihinde Sona Eren 9 Aylık", "2012",
-                                  "01.01.2012 - 30.09.2012 ve 01.07.2012 - 30.09.2012", "9 Aylık ve 3 Aylık", "30.09.2012", "Bin TL", "Bağımsız Denetimden Geçmemiş"])
+@pytest.mark.parametrize("said", [
+    "01.01.2012 - 30.09.2012", "9 Aylık", "Ocak - Eylül 2012", "2012", "30.09.2012", "Bin TL", "Bağımsız Denetimden Geçmemiş",
+    "01.01.2012 - 30.09.2012 ve 01.07.2012 - 30.09.2012", "01.07.2012 - 30.09.2012 / 01.01.2012 - 30.09.2012", "01.01-30.09.2012 ve 01.07.2012 - 30.09.2012",
+    "30.09.2011 - 30.09.2012", "30.09.2012 - 30.09.2011", "30.09.2012 ve 01.07.2012 - 30.09.2012",
+    "3 Aylık", "3. Çeyrek", "Temmuz - Eylül 2012", "Yarı Yıllık",  # not interpreted: a documented limitation
+])
 @pytest.mark.parametrize("below", [False, True])
-def test_a_heading_that_names_the_filing_span_changes_nothing(said, below):
+def test_any_other_heading_changes_nothing(said, below):
     income = table("Gelir Tablosu" if below else f"Gelir Tablosu ({said})", None, ["Hasılat", 300, 200], under=[[f"{said} Dönemine Ait Gelir Tablosu"]] if below else ())
     assert items.from_legacy(workbook("2012/9 Aylık", income)).ytd_revenue.item() == 300
 
@@ -255,13 +201,13 @@ def test_a_subheading_with_half_a_year_does_not_become_a_trailing_year():
 
 
 def test_an_explicit_column_interval_outranks_a_stale_heading():
-    d = workbook("2012/9 Aylık", table("Gelir Tablosu (3 Aylık)", ("01.01.2012 - 30.09.2012", None), ["Hasılat", 300, 200]))
+    d = workbook("2012/9 Aylık", table("Gelir Tablosu (01.07.2012 - 30.09.2012)", ("01.01.2012 - 30.09.2012", None), ["Hasılat", 300, 200]))
     assert items.from_legacy(d).ytd_revenue.item() == 300
 
 
 def test_a_contradiction_stays_with_its_own_statement_in_an_interim_filing():
     with pytest.warns(UserWarning, match="another period"):
-        d = workbook("2012/9 Aylık", table("Gelir Tablosu (3 Aylık)", None, ["Hasılat", 300, 200]),
+        d = workbook("2012/9 Aylık", table("Gelir Tablosu (01.07.2012 - 30.09.2012)", None, ["Hasılat", 300, 200]),
                      table("Nakit Akış Tablosu", None, ["İşletme Faaliyetlerinden Nakit Akışları", 41, 32]))
     f = items.from_legacy(d).iloc[0]
     assert pd.isna(f.ytd_revenue) and f.ytd_cfo == 41 and set(d.filing_period_evidence) == {"conflict"}
@@ -469,6 +415,12 @@ def test_a_column_missing_from_one_file_is_no_contradiction(tmp_path):
     pd.testing.assert_frame_equal(one, other)
     assert one.loc["AAAA.E", ["prev", "close", "volume"]].tolist() == [9, 10, 200] and pd.isna(one.loc["AAAA.E", "session_issue"])
     assert one.loc["BBBB.E", ["prev", "close"]].isna().all() and one.loc["BBBB.E", "session_issue"] == "file_conflict"
+
+
+def test_a_third_file_without_the_column_hides_no_contradiction(tmp_path):
+    (tmp_path / "thb20210302x.zip").write_bytes(pack("gun.csv", "İŞLEM KODU;KAPANIŞ FİYATI\nCODE;CLOSE\nAAAA.E;10\n".encode()))
+    day = csv_day(tmp_path, csv(("AAAA.E", 9, 10, 200)), csv(("AAAA.E", 9, 10, 999)))
+    assert day.loc["AAAA.E", ["close", "volume"]].isna().all() and day.loc["AAAA.E", "session_issue"] == "file_conflict"
 
 
 def test_identical_csv_files_of_one_day_count_once(tmp_path):
