@@ -210,6 +210,14 @@ def test_the_file_name_never_hides_a_second_operating_total(name):
     assert pair(d, "ytd_cfo") == [88., 74.]
 
 
+@pytest.mark.parametrize("step", ["Esas Faaliyetler Sonucu Oluşan Nakit", "11. Esas Faaliyet ile İlgili Olarak Oluşan Nakit (+)"])
+def test_the_working_capital_step_before_the_total_is_no_rival(step):
+    d = cash([("Net Dönem Karı", 60., 50.), (step, 120., 90.), ("Diğer", 3., 2.), (SUB, 100., 80.), *INVEST])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert pair(d, "ytd_cfo") == [100., 80.]
+
+
 def test_unfilled_rows_are_neither_totals_nor_headings():
     heading, final = "A. İŞLETME FAALİYETLERİNDEN NAKİT AKIŞLARI", "İşletme Faaliyetlerinden Elde Edilen Nakit"
     assert pair(cash([(SUB, 100., 80.), (final, 0., 0.), *INVEST]), "ytd_cfo") == [100., 80.]
