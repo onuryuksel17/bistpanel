@@ -216,19 +216,61 @@ def reported_revenue(long: pd.DataFrame) -> pd.DataFrame:
     keys = ["codes", "notification_id", "year", "quarter", "statement_type"]
     filings = long[keys].drop_duplicates()
     income = long.loc[long.section == "income"]
-    rows = income.loc[income.label.map(norm_label).str.fullmatch(_REVENUE, na=False)] if len(income) else income
-    values = rows[keys + ["current", "current_3m"]].drop_duplicates()
-    conflict = values.duplicated(keys, keep=False)
-    conflicting = pd.MultiIndex.from_frame(values.loc[conflict, keys].drop_duplicates())
-    values = values.loc[~conflict]
+    records = []
+    for identity, group in income.groupby(keys, sort=False, dropna=False):
+        rows = group.loc[group.label.map(norm_label).str.fullmatch(_REVENUE, na=False)]
+        columns = _candidate_columns(group, "current")
+        rows = _without_zero_templates(rows, columns)
+        conflict = len(rows[columns].drop_duplicates()) > 1
+        if conflict:
+            warnings.warn("ytd_revenue: conflicting financial candidate rows; left missing", UserWarning, stacklevel=2)
+        amounts = [np.nan, np.nan] if conflict or rows.empty else list(rows[["current", "current_3m"]].iloc[0])
+        records.append([*identity, *amounts, conflict])
+    values = pd.DataFrame(records, columns=[*keys, "current", "current_3m", "_candidate_conflict"])
     result = filings.merge(values, how="left", on=keys, validate="one_to_one")
     first = result.quarter.eq(1) & result.current_3m.isna() & result.current.notna()
     result["method"] = np.where(result.current_3m.notna(), "reported_3m", "missing")
     result.loc[first, "current_3m"] = result.loc[first, "current"]
     result.loc[first, "method"] = "q1_ytd"
-    if len(conflicting):
-        result.loc[pd.MultiIndex.from_frame(result[keys]).isin(conflicting), "method"] = "conflict"
+    result.loc[result.pop("_candidate_conflict").eq(True), "method"] = "conflict"
     return result.rename(columns={"current": "ytd_revenue", "current_3m": "q_revenue"})
+
+
+_MONEY_COLUMNS = ("current", "previous", "current_3m", "previous_3m")
+
+
+def _candidate_columns(source, col):
+    # The parsed HTML schema includes optional 3m columns even in two-column
+    # tables. Only an observed amount or its stated physical dates activate one.
+    return [k for k in dict.fromkeys((*_MONEY_COLUMNS, col)) if k in source and (
+        not k.endswith("_3m") or k == col or source[k].notna().any()
+        or any(t in source and source[t].notna().any() for t in (k + "_start", k + "_end"))
+    )]
+
+
+def _without_zero_templates(rows, columns):
+    if len(rows) < 2:
+        return rows
+    values = rows[columns]
+    # A missing value is not zero; nor is a boolean. Never count a note, row
+    # number, scale, accession or unit-status flag as a financial value.
+    def literal_zero(v):
+        return isinstance(v, Real) and not isinstance(v, (bool, np.bool_)) and v == 0
+
+    zero = values.eq(0).fillna(False).all(axis=1)
+    for idx in np.flatnonzero(zero.to_numpy()):
+        zero.iloc[idx] = all(literal_zero(v) for v in values.iloc[idx])
+    return rows.loc[~zero]
+
+
+def _candidate_value(source, rows, col, item):
+    if len(rows) > 1:
+        columns = _candidate_columns(source, col)
+        rows = _without_zero_templates(rows, columns)
+        if len(rows[columns].drop_duplicates()) > 1:
+            warnings.warn(f"{item}: conflicting financial candidate rows ({col}); left missing", UserWarning, stacklevel=3)
+            return np.nan
+    return rows[col].iloc[0] if len(rows) and pd.notna(rows[col].iloc[0]) else np.nan
 
 
 def _first(d, rx, col, after=None, before=None):
@@ -238,8 +280,7 @@ def _first(d, rx, col, after=None, before=None):
     if before is not None:
         x = x[x.row < before]
     m = x[x.k.str.contains(rx, regex=True)]
-    m = m[m[col].notna()]
-    return m[col].iloc[0] if len(m) else np.nan
+    return _candidate_value(x, m, col, "standard item")
 
 
 # Full-label matches, not "contains": finance-before-tax, operating cash before
@@ -292,6 +333,15 @@ def _reported_total(section, pattern, col, item):
             elif not ok_rows[verified].map(lambda v: isinstance(v, Real) and not isinstance(v, (bool, np.bool_)) and np.isfinite(v)).all():
                 reason = "inconsistent ok status with missing or nonfinite value"
             else:
+                # Eligibility and signed-value/status coherence above must be checked
+                # before dropping any candidate, including a broken ok+NaN template.
+                cols = _candidate_columns(section, col)
+                # Even inconsistent precomputed long tables cannot suppress a nonzero
+                # verified amount by presenting raw zeroes in every period.
+                cols += [k for k in ("verified_current_tl", "verified_previous_tl") if k in ok_rows]
+                ok_rows = _without_zero_templates(ok_rows, cols)
+                if ok_rows.empty:
+                    return np.nan
                 values = ok_rows[verified].unique()
                 if len(values) != 1:
                     reason = "conflicting reported total"
@@ -366,7 +416,13 @@ def _parent_income(gel, col):
     # A reported zero is possible, e.g. 100% of a nonzero result attributed to NCI.
     # Evidence for that explanation must come from the very same allocation block.
     if value == 0 and any(net != 0 for net in net_values):
-        if len(net_values) != 1 or any(set(minority) != net_values for parents, minority in blocks if parents):
+        net_rows = gel[gel.k.map(_allocation_key).str.fullmatch(_NET_TOTAL)]
+        if has_region:
+            net_rows = net_rows[net_rows.distribution_region.notna()]
+        # A template is not a second net total. Parent ownership evidence itself
+        # remains specific to its original physical allocation block.
+        net = _candidate_value(gel, net_rows, col, "ytd_net_income")
+        if pd.isna(net) or any(set(minority) != {net} for parents, minority in blocks if parents):
             warnings.warn(f"ytd_net_income_parent: unexplained zero in profit allocation ({col}); left missing", UserWarning, stacklevel=3)
             return np.nan
     return value
@@ -423,11 +479,14 @@ def _extract_short(bil: pd.DataFrame, gel: pd.DataFrame, nak: pd.DataFrame, col:
     o["c_cfo"] = _reported_total(nak, _CFO, col, "ytd_cfo")
     # income statement (YTD)
     o["c_sat"] = _first(pnl, _REVENUE, col)
-    o["c_bk"] = _first(gel, r"^BRÜT KAR", col)
-    if np.isnan(o["c_bk"]):
-        o["c_bk"] = _first(gel, r"^Ticari Faaliyetlerden Brüt Kar|^TİCARİ FAALİYETLERDEN BRÜT KAR", col)
+    keys = gel.k.map(_allocation_key)
+    gross = r"BRUT KAR(?:I)?(?: *\( *ZARAR(?:I)? *\)| */ *ZARAR(?:I)?| VEYA ZARAR(?:I)?)?"
+    gross_rows = gel.loc[keys.str.fullmatch(gross)]
+    if gross_rows.empty:  # trading subtotal is a fallback, not an override for disputed full totals
+        gross_rows = gel.loc[keys.str.fullmatch(r"TICARI FAALIYETLERDEN " + gross)]
+    o["c_bk"] = _candidate_value(gel, gross_rows, col, "ytd_gross_profit")
     o["c_pt"] = _first(gel, r"^SÜRDÜRÜLEN FAALİYETLER VERGİ ÖNCESİ", col)
-    o["c_nkt"] = _first(gel, r"^DÖNEM KARI", col)
+    o["c_nkt"] = _candidate_value(gel, gel.loc[keys.str.fullmatch(_NET_TOTAL)], col, "ytd_net_income")
     o["c_nk"] = _parent_income(gel, col)
     o["c_fi"] = _first(gel, r"^(Esas Faaliyet Dışı Finansal Gelirler|Finansman Gelirleri|Finansal Gelirler|Finansman Geliri)( \(\+\))?$", col)
     o["c_fe"] = _first(gel, r"^(Esas Faaliyet Dışı Finansal Giderler|Finansman Giderleri|Finansal Giderler)( \(-\))?$", col)
@@ -586,7 +645,9 @@ def from_html(long: pd.DataFrame) -> pd.DataFrame:
         # interval. Pass the two dates together with a unique, directly reported amount.
         income = d.loc[d.section.eq("income")]
         rows = income.loc[income.label.map(norm_label).str.fullmatch(_REVENUE, na=False)] if len(income) else income
-        cols = ["current", "current_3m", "current_3m_start", "current_3m_end", "unit"]
+        monetary = _candidate_columns(income, "current")
+        rows = _without_zero_templates(rows, monetary)
+        cols = list(dict.fromkeys([*monetary, "current", "current_3m", "current_3m_start", "current_3m_end", "unit"]))
         amounts = rows.reindex(columns=cols).drop_duplicates()
         if len(amounts) > 1:
             fields.update(ytd_revenue=np.nan, reported_revenue_method="conflict")
