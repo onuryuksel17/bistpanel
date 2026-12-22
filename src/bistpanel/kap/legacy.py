@@ -114,7 +114,7 @@ def _title_completed_period(value, year, quarter):
 
 
 _CLAIM_DATE = (
-    rf"(?:(?<!\d)(?P<{{0}}d>\d{{{{1,2}}}})(?: *[./] *(?P<{{0}}m>\d{{{{1,2}}}})| *(?P<{{0}}n>{_FLOW_MONTH_NAME}))"
+    rf"(?:(?<!\d)(?P<{{0}}d>\d{{{{1,2}}}})(?: *[./] *(?P<{{0}}m>\d{{{{1,2}}}})(?!\d)| *(?P<{{0}}n>{_FLOW_MONTH_NAME}))"
     r"(?: *[./]? *(?P<{0}y>\d{{4}}|\d{{2}})(?!\d))?|(?<!\d)(?P<{0}c>\d{{8}})(?!\d))"
 )
 _CLAIM_RANGE = re.compile(_CLAIM_DATE.format("a") + r" *[./]? *[-–—] *[./]? *" + _CLAIM_DATE.format("b"))
