@@ -159,15 +159,18 @@ class _Section:
     windows: list = field(default_factory=list)
     rows: list = field(default_factory=list)
 
-    def grouping(self, i, label, note, flat):
+    def grouping(self, i, label, note, flat, known=False):
         # Allocation headers are provenance, not data runs. Preserve intervening
         # blank group boundaries too, without consuming a pending unit or period.
+        # ``known`` is a heading read from its usual panel whose row carries extra text:
+        # it proves no region of its own, but it is certainly a boundary.
         if self.name != "income":
             return
         self.allocation_seen |= "DAGILIM" in _header_key(label)
         if self.allocation_seen:
+            state = "missing" if flat or known else "unrecognized_layout"
             yield (self.name, i, label, note, *([np.nan] * 5), None, None, None,
-                   np.nan, "missing", np.nan, "missing", self.region if flat else None)
+                   np.nan, state, np.nan, state, self.region if flat else None)
 
     def amounts(self):
         if self.name in _SKIP:
@@ -400,6 +403,15 @@ def _bulk_periods(section, headers, year, quarter):
     return True
 
 
+def _unrecognized(section, i, text, cells):
+    """Keep the visible text of a row outside the known panel shapes once allocations are involved."""
+    visible = next((t for t in text if t), "") or unicodedata.normalize(
+        "NFC", re.sub(r"\s+", " ", " ".join(c.text_content() for c in cells)).strip()
+    )
+    if visible and (section.allocation_seen or "DAGILIM" in _header_key(visible)):
+        yield from section.grouping(i, visible, "", False)
+
+
 def _bulk_rows(table, records, title, name, year, quarter):
     scale, scope = _bulk_metadata(table)
     section = _Section(name=name, region=records[title][0], declarations=[scale], scope_proven=scope)
@@ -423,23 +435,14 @@ def _bulk_rows(table, records, title, name, year, quarter):
         is_data_shape = len(cells) >= 4 and not text[0] and _has_class(cells[0], "taxonomy-nondimensional-context-cell")
         if not is_data_shape:
             if label and not _bulk_title(cells):
-                clean_heading = (flat and not text[0] and _has_class(cells[0], "taxonomy-nondimensional-context-cell")
-                                 and all(not t for t in text[2:]))
-                yield from section.grouping(i, label, "", clean_heading)
-            elif section.name == "income" and section.allocation_seen:
-                visible = next((t for t in text if t), "") or unicodedata.normalize(
-                    "NFC", re.sub(r"\s+", " ", " ".join(c.text_content() for c in cells)).strip()
-                )
-                if visible:
-                    yield from section.grouping(i, visible, "", False)
+                known = (flat and _has_class(cells[0], "taxonomy-nondimensional-context-cell") and all(not t for t in text[2:]))
+                yield from section.grouping(i, label, "", known and not text[0], known)
+            elif section.name == "income":
+                yield from _unrecognized(section, i, text, cells)
             continue
         if not label:
-            if section.name == "income" and section.allocation_seen:
-                visible = next((t for t in text if t), "") or unicodedata.normalize(
-                    "NFC", re.sub(r"\s+", " ", " ".join(c.text_content() for c in cells)).strip()
-                )
-                if visible:
-                    yield from section.grouping(i, visible, "", False)
+            if section.name == "income":
+                yield from _unrecognized(section, i, text, cells)
             continue
         aligned = (flat and len(cells) == width and _has_class(cells[2], "taxonomy-footnote-cell")
                    and all(_has_class(c, "taxonomy-context-value") for c in cells[3:]))

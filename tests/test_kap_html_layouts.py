@@ -1,6 +1,7 @@
 """Synthetic nested KAP tables. Expected TL amounts come from the fixture, never the parser."""
 
 import json
+import warnings
 from pathlib import Path
 
 import lxml.html
@@ -362,7 +363,8 @@ def test_tur2_medium_equivalent_scope_alias_preserved_and_real_conflict_rejected
 
 @pytest.mark.parametrize("existing_parent", [False, True])
 @pytest.mark.parametrize("geometry", ["inner_padding", "decorative_sibling", "extra_panel_class", "text_only"])
-def test_tur3_b3_malformed_nested_oci_panel_still_closes_pl_allocation(geometry, existing_parent):
+def test_unrecognized_oci_boundary_withholds_the_parent_share_with_a_warning(geometry, existing_parent):
+    # K44: neither the amounts after the boundary nor those before it have a proven block.
     from copy import deepcopy
 
     data, expected = _case("B24-T-k")
@@ -398,12 +400,33 @@ def test_tur3_b3_malformed_nested_oci_panel_still_closes_pl_allocation(geometry,
 
     lines = _parse(doc, expected)
     assert items.extract(lines)["total_assets"] == expected["items"]["total_assets"]
-    cur = items.extract(lines, "current")["ytd_net_income_parent"]
-    prev = items.extract(lines, "previous")["ytd_net_income_parent"]
-    if existing_parent:
-        assert (cur, prev) == (42.0, 32.0)
-    else:
-        assert pd.isna(cur) and pd.isna(prev)
+    for column in ("current", "previous"):
+        with pytest.warns(UserWarning, match="ytd_net_income_parent: unrecognized boundary"):
+            assert pd.isna(items.extract(lines, column)["ytd_net_income_parent"])
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_unrecognized_profit_distribution_heading_is_reported(known):
+    from copy import deepcopy
+
+    data, expected = _case("B24-T-k")
+    doc = lxml.html.fromstring(data)
+    b = doc.xpath("//body/table[contains(@class,'financial-table')]")[1].find("tbody")
+    opening = deepcopy(b[1])
+    opening[1].xpath(".//td[1]/div")[0].text = "Dönem Kârının (Zararının) Dağılımı"
+    if not known:
+        opening[1][0].set("class", "taxonomy-title-panel-decorated")
+    owner = deepcopy(b[2])
+    owner[1].xpath(".//td[1]/div")[0].text = "Ana Ortaklık Payları"
+    for cell, val in zip(owner[3:], ("42", "32", None, None)):
+        cell.xpath(".//div[not(div)]")[0].text = val
+    b.extend((opening, owner))
+    lines = _parse(doc, expected)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        value = items.extract(lines)["ytd_net_income_parent"]
+    assert value == 42 if known else pd.isna(value)
+    assert known != any("unrecognized boundary" in str(w.message) for w in caught)
 
 
 @pytest.mark.parametrize("different_proof", [False, True])
