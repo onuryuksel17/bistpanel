@@ -295,6 +295,12 @@ def test_a_result_with_a_component_word_still_disputes_the_subtotal(final):
         assert pair(d, "ytd_cfo") == [None, 74.]
 
 
+@pytest.mark.parametrize("final", ["İşletme Faaliyetlerinden Nakit Girişleri / (Çıkışları)", "Toplam İşletme Faaliyetlerinden Nakit Çıkışları",
+                                   "Vergi Ödemesi Sonrası İşletme Faaliyetlerinden Nakit", "İşletme Faaliyetlerinden Elde Edilen Nakit (Diğer Ödemeler Dahil)"])
+def test_a_bridged_line_is_the_total_even_if_worded_like_a_step(final):
+    assert pair(cash([("Net Dönem Karı", 60., 50.), (SUB, 100., 80.), TAX, INTEREST, (final, 88., 74.), *INVEST]), "ytd_cfo") == [88., 74.]
+
+
 def test_a_discontinued_operations_line_moves_the_total():
     d = cash([(SUB, 91., 80.), ("Durdurulan faaliyetlerden nakit", -3., -6.), (FINAL, 88., 74.), *INVEST])
     assert pair(d, "ytd_cfo") == [88., 74.]
