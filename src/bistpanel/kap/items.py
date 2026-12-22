@@ -387,7 +387,8 @@ _OPERATING_CASH = re.compile(
     r"(?:\(?(?:[A-Z]|[IVX]{1,4}|\d{1,2})\)? *[-.)]* +|(?:[A-Z]|[IVX]{1,4}|\d{1,2}) *[-.)]+ *|[-–•] *)?(?:(?:NET|TOPLAM) )*"
     r"(?P<named>(?:ISLETME|ESAS) )?FAA?L\w* .*NAKIT.*"
 )
-_CASH_COMPONENT = re.compile(r"DURDURUL|SINIF|DIGER|ONCE|SATILMAK|DUZELT|MUTABAKAT|SERMAYE")
+# "... oluşan nakit" is the 2009 template's own step before payments, never its total.
+_CASH_COMPONENT = re.compile(r"DURDURUL|SINIF|DIGER|ONCE|SATILMAK|DUZELT|MUTABAKAT|SERMAYE|OLUSAN")
 _CASH_HEADING_TOTAL = re.compile(rf"(?:A *[.)] *)?{_CFO_ACTIVITY} (?:NET )?NAKIT AKISLARI *:?")
 _NEXT_CASH_BLOCK = re.compile(r"(?P<ordinal>\(?(?:[BC]|II|III|2|3) *[-.)]+ *)?(?:YATIRIM|FINANSMAN) FAA?L")
 _PAYMENT = re.compile(r"ODE(?:NEN|ME|NMIS)|FAIZ|VERGI|TEMETTU|KAR PAYI|ALINAN|TAHSIL|KIDEM")
