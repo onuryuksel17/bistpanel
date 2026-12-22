@@ -47,12 +47,46 @@ def test_template_text_is_not_a_date(income):
     {"income": "01.07.2013 - 31.12.2013"}, {"income": "3 Aylık"}, {"income": "01.10.2013 - 31.12.2013"}, {"balance": "30.09.2013"},
     {"balance": "31.12.2012"}, {"income": "01.06.2013 - 31.05.2014"}, {"income_title": "Gelir Tablosu (3 Aylık)"},
     {"income_title": "Gelir Tablosu 01.07.2013-31.12.2013"}, {"income_title": "Kapsamlı Gelir Tablosu - Üç Aylık"},
-    {"extra": [["Hesap Dönemi", "01.07.2013 - 31.12.2013", None]]},
+    {"extra": [["Hesap Dönemi", "01.07.2013 - 31.12.2013", None]]}, {"extra": [["1 Temmuz - 31 Aralık 2013"]]},
+    {"extra": [["Tarih", "30.09.2013", None]]}, {"income_title": "Gelir Tablosu 1 Temmuz - 31 Aralık 2013"},
+    {"income_title": "Gelir Tablosu (6-Aylık)"}, {"income_title": "Gelir Tablosu (6Aylık)"}, {"income_title": "Gelir Tablosu (30.09.2013)"},
+    {"income": "01.07 - 31.12.2013"}, {"income": "01072013-31122013"}, {"balance": "30 Eylül 2013"},
 ])
 def test_one_contradiction_anywhere_stops_undated_statements_from_inheriting(kw):
     evidence, r = result(**kw)
     assert evidence == ["conflict"] and pd.isna(r.ytd_cfo) and pd.isna(r.fy_cashflow_interval) and pd.isna(r.period_evidence)
     assert r.total_assets == 900
+
+
+@pytest.mark.parametrize("rows", [
+    [["Dönem", "01.07.2013 - 31.12.2013", "01.07.2012 - 31.12.2012"], HEAD],
+    [[None, "Cari Dönem 01.07.2013 - 31.12.2013", "Önceki Dönem 01.07.2012 - 31.12.2012"], HEAD],
+    [["01.07.2013 - 31.12.2013"], HEAD], [HEAD, ["01.07.2013 - 31.12.2013 dönemi"]],
+])
+def test_a_partial_span_outside_the_period_row_counts(rows):
+    d = legacy.parse_bytes(xlsx_bytes([
+        ["ÖRNEK / TEST , 2013/Yıllık [Solo] 20.02.2014 10:00:00"], ["Bilanço"], HEAD, ["Dönem", "31.12.2013", "31.12.2012"], UNIT,
+        ["TOPLAM VARLIKLAR", 900, 800], ["Gelir Tablosu"], *rows, UNIT, ["Hasılat", 150, 90],
+        ["Nakit Akış Tablosu"], HEAD, UNIT, ["İşletme Faaliyetlerinden Nakit Akışları", 41, 32]]), "MT_TEST.xls")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r = items.from_legacy(d).iloc[0]
+    assert pd.isna(r.ytd_revenue) and pd.isna(r.ytd_cfo) and r.total_assets == 900
+
+
+@pytest.mark.parametrize("span,ok", [("01.01.2013 - 31.12.2013", True), ("01.01.2012 - 31.12.2012", True), ("01.07.2013 - 31.12.2013", False)])
+def test_the_unread_equity_statement_can_contradict(span, ok):
+    d = legacy.parse_bytes(xlsx_bytes([
+        ["ÖRNEK / TEST , 2013/Yıllık [Solo] 20.02.2014 10:00:00"], ["Bilanço"], HEAD, ["Dönem", "31.12.2013", "31.12.2012"], UNIT,
+        ["TOPLAM VARLIKLAR", 900, 800], ["Gelir Tablosu"], HEAD, UNIT, ["Hasılat", 150, 90],
+        ["Özsermaye Değişim Tablosu"], ["Dönem", span], ["30.06.2013 bakiyesi", 5]]), "MT_TEST.xls")
+    assert d.filing_period_evidence.unique().tolist() == ["dated" if ok else "conflict"]
+
+
+@pytest.mark.parametrize("label", ["17.06.2013 tarihli temettü ödemesi", "31.03.2013 vadeli borçlar", "Kira 01.04.2012"])
+def test_dates_inside_ordinary_items_say_nothing_about_the_period(label):
+    evidence, r = result(extra=[[label, 7, 5]])
+    assert evidence == ["dated"] and r.ytd_cfo == 41
 
 
 def test_an_empty_table_with_a_partial_span_still_counts():

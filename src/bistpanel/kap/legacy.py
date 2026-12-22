@@ -398,7 +398,7 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         if texts and not (key == "DONEM" and ccur is not None):
             # Columns already bound to the comparative period or to three months speak for themselves.
             bound = (scope_columns["CARI"] | scope_columns["ONCEKI"]) - {ccur} if ccur is not None and layout is None else set()
-            free = [x for col, x in enumerate(role) if x and col not in bound]
+            free = [x for col, x in enumerate(role) if x and col not in bound and not _PERIOD_HEADER.fullmatch(x)]
             amounts = any(not np.isnan(tr_number(x)) for x in role[1:])
             # A single date is a period statement only where nothing else is said.
             alone = not amounts and all(not _PERIOD_WORDS.sub("", _CLAIM_POINT.sub("", x)) for x in free)
