@@ -23,7 +23,7 @@ import numpy as np
 import pandas as pd
 
 from .._text import statement_scope, tr_number
-from .items import _EVIDENCE, _flow_window, _header_key, _tl_observation
+from .items import _EVIDENCE, _FLOW_MONTH_NAME, _FLOW_RANGE, _flow_date, _flow_window, _header_key, _tl_observation
 
 SECTIONS = [
     ("balance", re.compile(r"^(Bilanço|Finansal Durum Tablosu)", re.I)),
@@ -111,9 +111,40 @@ def _title_completed_period(value, year, quarter):
     return text
 
 
+def _period_claim(text, year, quarter):
+    """Classify one current-period declaration: "dated", "conflict" or None (nothing stated).
+
+    Only the literal cell counts. A blank ``GG.AA.YYYY`` template or a bare year is
+    neither proof of the period end nor a contradiction of the workbook title.
+    """
+    text = _header_key(text)
+    if not year or not quarter or not re.search(rf"\d|{_FLOW_MONTH_NAME}", text) or text == f"{year:04d}":
+        return None
+    completed = _title_completed_period(text, year, quarter)
+    return "dated" if _flow_window(f"CARI DONEM {completed}", "CARI", year, quarter)[0] else "conflict"
+
+
+_PARTIAL_TITLE = re.compile(r"\b(\d{1,2}|UC|ALTI|DOKUZ) AYLIK\b")
+
+
+def _title_claim(label, year, quarter):
+    """A statement heading may itself name a shorter span than the annual workbook title."""
+    text = _header_key(label)
+    if not year or not quarter:
+        return None
+    if span := _PARTIAL_TITLE.search(text):
+        months = {"UC": 3, "ALTI": 6, "DOKUZ": 9}.get(span[1]) or int(span[1])
+        if months != 3 * quarter:
+            return "conflict"
+    if (span := _FLOW_RANGE.search(text)) and (end := _flow_date(span["end"])) and _flow_date(span["start"], end.year):
+        return None if _flow_window(f"CARI DONEM {span[0]}", "CARI", year, quarter)[0] else "conflict"
+    return None
+
+
 #: Output columns of :func:`parse_bytes`.
 COLUMNS = ["section", "row", "label", "current", "previous", "name", "code", "year", "period", "quarter",
-           "published", "statement_type", "source_file", *_EVIDENCE, "current_flow_interval", "previous_flow_interval"]
+           "published", "statement_type", "source_file", *_EVIDENCE, "current_flow_interval", "previous_flow_interval",
+           "filing_period_evidence"]
 
 
 _THOUSAND_TL_SPELLINGS = frozenset({"Bin TL", "BinTL", "BİN TL", "Bin T.L.", "TL (Bin)", "1.000 TL"})
@@ -273,6 +304,7 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     invalid_periods = set()
     # Never infer a duration from the document title or another statement/physical column.
     explicit_windows = {}
+    claims = set()  # what the whole workbook states about its current period; an amount-free table counts too
     filed_year = meta["year"]
     filed_quarter = PERIOD_TO_QUARTER.get(meta["period"])
     mult = prev_mult = np.nan
@@ -291,6 +323,8 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
                 previous_unit = before_scope = None
                 preheader_clear = True
                 mult = prev_mult = np.nan
+                if nm not in _SKIP:
+                    claims.add(_title_claim(section_label, filed_year, filed_quarter))
                 break
         if sec in _SKIP:
             continue
@@ -344,6 +378,12 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
                         conflicts.add(scope)
                     declarations[scope] = scale
             continue
+        if ccur is not None:
+            stated = role[ccur]
+            if key == "DONEM":
+                claims.add(_period_claim(stated, filed_year, filed_quarter))
+            elif _title_claim(stated, filed_year, filed_quarter) == "conflict":
+                claims.add("conflict")  # a contradictory range is one under any row label
         if key == "DONEM" and ccur is not None and sec in {"income", "cashflow", "comprehensive"}:
             for col, scope, prefix, year in ((ccur, cur_scope, "CARI", filed_year), (cprev, prev_scope, "ONCEKI", (filed_year or 0) - 1)):
                 if col is not None and cells[col]:
@@ -415,4 +455,6 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     d["quarter"] = PERIOD_TO_QUARTER.get(meta["period"]) if meta["period"] else None
     d["statement_type"] = statement_scope(next(iter(current_scopes), None))
     d["source_file"] = file_name
+    # One filing-level fact, never an amount-level one: a contradiction anywhere outranks a date elsewhere.
+    d["filing_period_evidence"] = "conflict" if "conflict" in claims else "dated" if "dated" in claims else "title_only"
     return d[COLUMNS].reset_index(drop=True)
