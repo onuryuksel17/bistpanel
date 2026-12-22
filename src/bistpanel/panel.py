@@ -3,8 +3,8 @@
 For every company and quarter the panel holds balance-sheet stocks, quarterly flows and
 trailing-twelve-month (TTM) flows, plus a point-in-time publication date.
 
-* **Duplicates.** Select one whole, identifiable filing; unresolved time, identity or scope
-  conflicts fail closed rather than filling fields from another filing.
+* **Duplicates.** Count identical whole copies once, then select one identifiable filing.
+  Unresolved time, identity or scope conflicts fail closed rather than filling fields from another filing.
 * **Quarterly flows** use direct reported amounts or a YTD difference only across verified
   calendar periods, identical scope and common measurement basis.
 * **TTM.** TTM is the sum of the last four quarterly flows. When a quarter is missing (semi-annual
@@ -74,6 +74,8 @@ def filings_as_of(
     supplied a lower bound rather than an exact time, publication_not_before
     preserves that constraint without promoting it to an observed release.
     Select one statement type per firm before passing rows to quarterly_panel.
+    Copies with identical whole contents and publication evidence, differing
+    only in file locations, do not compete as separate revisions.
     """
     return _vintages_as_of(filings, published_at, cutoff, allow_estimated_publication)[0]
 
@@ -89,12 +91,16 @@ def _vintages_as_of(filings, published_at, cutoff, allow_estimated_publication):
     if missing:
         raise ValueError(f"missing filing fields: {sorted(missing)}")
     cutoff_time = _istanbul_time(cutoff)
-    data = filings.copy().reset_index(drop=True)
+    raw = filings.reset_index(drop=True)
+    data = raw.copy()
     if data[[company, "year", "quarter", "notification_id"]].isna().any().any():
         raise ValueError("missing company, period or notification ID")
     effective, sources, rendered, days, floors = [], [], [], [], []
+    publications = []
     for _, row in data.iterrows():
-        release, day, precision, floor = _publication(row, mapping)
+        p = _publication(row, mapping)
+        publications.append(p)
+        release, day, precision, floor = p
         days.append(day)
         floors.append(floor)
         if release is None:
@@ -123,6 +129,8 @@ def _vintages_as_of(filings, published_at, cutoff, allow_estimated_publication):
     _check_periods(visible)
     if any(days[i] < quarter_end(row.year, row.quarter) for i, row in visible.iterrows()):
         raise ValueError("publication precedes the end of the reported period")
+    # Use the original evidence before rendering dates/mapping release instants.
+    visible = visible.drop(index=_filing_copies(raw.loc[visible.index], company, publications))
     if visible.notification_id.map(_source_number).duplicated().any():
         raise ValueError("ambiguous repeat of a visible notification ID")
     normalized = visible[keys]
@@ -301,6 +309,108 @@ def _publication(row, mapping):
     return None, publication_date(None, row.year, row.quarter), "estimate", None
 
 
+# Explicitly transport-only names. Do not ignore other source metadata, evidence,
+# notification IDs, declared units, interval fields or any monetary columns.
+_LOCATIONS = ("source_file", "source_path", "file_name", "filename", "archive_file", "archive_path", "zip_file", "zip_path", "member_path")
+_MONEY = frozenset((*BALANCE, *FLOWS))
+_OPTIONAL_MONEY = _MONEY | {"reported_q_revenue"}
+
+
+def _filing_scalar(value):
+    """A conservative, exact scalar identity; no approx comparisons or object coercion."""
+    if not pd.api.types.is_scalar(value):
+        raise ValueError("non-scalar filing content")
+    if pd.isna(value):
+        return ("missing",)
+    # NumPy's item() may turn a nanosecond datetime or duration into an integer.
+    if isinstance(value, (np.datetime64, np.timedelta64)):
+        return type(value), value
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, bool):
+        return "bool", value
+    if isinstance(value, (Real, Decimal)):
+        if not np.isfinite(float(value)):
+            raise ValueError("nonfinite filing content")
+        return "number", value
+    if isinstance(value, (str, bytes, date, timedelta, np.datetime64, np.timedelta64)):
+        return type(value), value
+    raise ValueError("unsupported filing content")
+
+
+def _filing_clock(value, *, display):
+    if display:
+        instant, lower_bound = _source_clock(value)
+        if instant is not None or lower_bound is not None:
+            return ("instant", instant) if instant is not None else ("bound", lower_bound)
+        day = _calendar_day(value)
+        if day is not None:
+            return "civil_day", day
+    elif pd.api.types.is_scalar(value) and pd.notna(value):
+        return "instant", _istanbul_time(value)
+    return _filing_scalar(value)
+
+
+def _filing_copies(data, company, publications):
+    """Find redundant proven copies only, leaving all conflicting rows to the normal selector."""
+    keys = [company, "year", "quarter"]
+    candidates = data.loc[data.duplicated(keys, keep=False)]
+    if candidates.empty:
+        return []
+    complete_schema = _MONEY.issubset(data.columns)
+    evidence = [c for c in data if c not in _LOCATIONS]
+    paths = [c for c in _LOCATIONS if c in data]
+    winners, copies = {}, []
+    for idx, row in candidates.iterrows():
+        # Unknown issuer, scope or source never becomes evidence by repetition.
+        scope, source = statement_scope(row.get("statement_type")), row.get("source")
+        if not isinstance(row[company], str) or not row[company].strip() or scope is None or not isinstance(source, str) or source not in SOURCE_PRIORITY:
+            continue
+        raw_sha = row.get("source_sha256")
+        digest = raw_sha.lower() if isinstance(raw_sha, str) and re.fullmatch(r"[a-fA-F0-9]{64}", raw_sha) else None
+        if digest is None and (not pd.api.types.is_scalar(raw_sha) or pd.notna(raw_sha)):
+            continue  # Declared but malformed proof is not permission to fall back.
+        release, day, precision, floor = publications[idx]
+        if digest is None and (release is None or not complete_schema):
+            continue
+        try:
+            amounts, fingerprint = {}, []
+            for name in evidence:
+                value = row[name]
+                if name == "statement_type":
+                    value = ("scope", scope)
+                elif name == "source_sha256":
+                    value = ("sha256", digest)
+                elif name == "notification_id" and pd.api.types.is_scalar(value) and pd.notna(value):
+                    value = ("notification_id", _source_number(value))
+                elif name in {"published", "published_at", "publication_not_before"}:
+                    value = _filing_clock(value, display=name == "published")
+                else:
+                    value = _filing_scalar(value)
+                if name in _OPTIONAL_MONEY:
+                    if value[0] not in {"number", "missing"}:
+                        raise ValueError("non-numeric filing amount")
+                    if value[0] == "number":
+                        amounts[name] = value[1]
+                fingerprint.append(value)
+            if digest is None and (amounts.get("total_assets", 0) <= 0 or len(amounts) < 2):
+                continue  # A nominal placeholder balance row is not a whole financial filing.
+            identity = (tuple(fingerprint), release, day, precision, floor)
+            # Pick an existing row deterministically. Never combine cells or manufacture provenance.
+            location = tuple((not isinstance(row[c], str), row[c] if isinstance(row[c], str) else "") for c in paths)
+            prev = winners.get(identity)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if prev is None:
+            winners[identity] = idx, location
+        elif location < prev[1]:
+            copies.append(prev[0])
+            winners[identity] = idx, location
+        else:
+            copies.append(idx)
+    return copies
+
+
 def _check_periods(data):
     for field, low, high in (("year", 1, 9999), ("quarter", 1, 4)):
         raw = data[field]
@@ -316,9 +426,11 @@ def _whole_filings(d, mapping=None, *, with_history=False):
     d = d.copy().reset_index(drop=True)
     _check_periods(d)
     publications = [_publication(r, mapping) for _, r in d.iterrows()]
-    d["_release"] = pd.to_datetime([p[0] for p in publications], utc=True)
-    d["pub"] = pd.to_datetime([p[1] for p in publications])
-    d["publication_date_source"] = [p[2] for p in publications]
+    d = d.drop(index=_filing_copies(d, "code", publications))
+    retained = [publications[i] for i in d.index]
+    d["_release"] = pd.to_datetime([p[0] for p in retained], utc=True)
+    d["pub"] = pd.to_datetime([p[1] for p in retained])
+    d["publication_date_source"] = [p[2] for p in retained]
     d["_scope"] = d.get("statement_type", pd.Series(index=d.index, dtype=object)).map(statement_scope)
     keys = ["year", "quarter"]
     duplicates = d.duplicated(keys, keep=False)
@@ -489,6 +601,12 @@ def _firm(d, fix_units=False, mapping=None, pit_suspects=None):
         warnings.warn(f"unit_suspect_1000: {row.code} {int(row.year)}Q{int(row.quarter)} ({row['_scope']}); "
                       "monetary fields left missing, not rescaled", UserWarning, stacklevel=3)
     raw_money = a.columns.intersection([*BALANCE, *FLOWS, "reported_q_revenue"])
+    # Object-backed inputs can retain pd.NA even after selecting an equivalent
+    # copy. Canonicalize only missing amounts before float arithmetic, never a
+    # nonmissing value or a monetary zero.
+    for c in raw_money:
+        if pd.api.types.is_object_dtype(a[c]):
+            a[c] = a[c].where(a[c].notna(), np.nan)
     if a.unit_suspect_1000.any():
         a.loc[a.unit_suspect_1000, raw_money] = np.nan
     if fix_units and a.paid_in_capital.notna().any():
@@ -609,6 +727,9 @@ def quarterly_panel(items: pd.DataFrame, fix_units: bool = False, *, published_a
     workbook title is not proof of a full income or cash-flow statement. Operating
     profit and operating cash flow each have distinct YTD, quarterly and TTM columns.
     Inputs without comparison evidence cannot substantiate cross-report TTM.
+    File and archive locations never distinguish copies. A valid optional
+    source_sha256 byte digest or a complete, precisely timed canonical record
+    can identify a copy, only when all other content and evidence agree.
     A 500–2,000× asset contrast in the same known scope quarantines the smaller
     filing: all its money is missing and unit_suspect_1000=True. On an upward jump
     this is the *prior* filing, only in snapshots where the larger amount is visible.
