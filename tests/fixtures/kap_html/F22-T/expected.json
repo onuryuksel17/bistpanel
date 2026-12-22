@@ -1,0 +1,102 @@
+{
+  "synthetic": true,
+  "file_name": "SENTETIK_990000000039_2098_4.xls",
+  "year": 2098,
+  "quarter": 4,
+  "statement_type": "Konsolide Olmayan",
+  "unit": "TL",
+  "items": {
+    "total_assets": 1051851720,
+    "total_equity": 438271550,
+    "paid_in_capital": 175308620,
+    "ytd_gross_profit": 262962930
+  },
+  "previous": {
+    "total_assets": 876543100,
+    "total_equity": 350617240,
+    "paid_in_capital": 175308620,
+    "ytd_gross_profit": 219135775
+  },
+  "checks": [
+    {
+      "section": "balance",
+      "label": "AKTİF TOPLAMI",
+      "tl": [
+        1051851720,
+        876543100
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "ÖZKAYNAKLAR",
+      "tl": [
+        438271550,
+        350617240
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "Ödenmiş Sermaye",
+      "tl": [
+        175308620,
+        175308620
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "PASİF TOPLAMI",
+      "tl": [
+        1051851720,
+        876543100
+      ]
+    },
+    {
+      "section": "income",
+      "label": "ESAS FAALİYET GELİRLERİ",
+      "tl": [
+        701234480,
+        631111032
+      ]
+    },
+    {
+      "section": "income",
+      "label": "NET DÖNEM KARI (ZARARI)",
+      "tl": [
+        105185172,
+        87654310
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Alınan Faizler ve Kiralama Gelirleri",
+      "tl": [
+        140246896,
+        113950603
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Ödenen Faizler ve Kiralama Giderleri",
+      "tl": [
+        -87654310,
+        -70123448
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Dönem Başındaki Nakit ve Nakde Eşdeğer Varlıklar",
+      "tl": [
+        157777758,
+        113950603
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Dönem Sonundaki Nakit ve Nakde Eşdeğer Varlıklar",
+      "tl": [
+        210370344,
+        157777758
+      ]
+    }
+  ]
+}

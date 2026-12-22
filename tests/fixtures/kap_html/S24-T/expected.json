@@ -1,0 +1,94 @@
+{
+  "synthetic": true,
+  "file_name": "SENTETIK_990000000054_2097_2.xls",
+  "year": 2097,
+  "quarter": 2,
+  "statement_type": "Konsolide",
+  "unit": "TL",
+  "items": {
+    "total_assets": 918518520
+  },
+  "previous": {
+    "total_assets": 765432100
+  },
+  "checks": [
+    {
+      "section": "balance",
+      "label": "KISA VADELİ YÜKÜMLÜLÜKLER TOPLAMI",
+      "tl": [
+        306172840,
+        267901235
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "UZUN VADELİ YÜKÜMLÜLÜKLER TOPLAMI",
+      "tl": [
+        229629630,
+        191358025
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "ÖZSERMAYE TOPLAMI",
+      "tl": [
+        382716050,
+        306172840
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "TOPLAM YÜKÜMLÜLÜKLER VE ÖZSERMAYE",
+      "tl": [
+        918518520,
+        765432100
+      ]
+    },
+    {
+      "section": "income",
+      "label": "TEKNİK BÖLÜM DENGESİ - EMEKLİLİK",
+      "tl": [
+        137777778,
+        114814815,
+        76543210,
+        61234568
+      ]
+    },
+    {
+      "section": "income",
+      "label": "DÖNEM NET KARI VEYA ZARARI",
+      "tl": [
+        91851852,
+        76543210,
+        53580247,
+        45925926
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Sigortacılık Faaliyetlerinden Elde Edilen Nakit Girişleri",
+      "tl": [
+        122469136,
+        99506173
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Sigortacılık Faaliyetleri Nedeniyle Yapılan Nakit Çıkışı (-)",
+      "tl": [
+        -76543210,
+        -61234568
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Nakit ve Nakit Benzerlerinde Meydana Gelen Net Artış",
+      "tl": [
+        45925926,
+        38271605
+      ]
+    }
+  ],
+  "current_3m_start": "2097-04-01",
+  "current_3m_end": "2097-06-30"
+}

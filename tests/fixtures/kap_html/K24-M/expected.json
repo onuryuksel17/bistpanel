@@ -1,0 +1,126 @@
+{
+  "synthetic": true,
+  "file_name": "SENTETIK_990000000050_2097_2.xls",
+  "year": 2097,
+  "quarter": 2,
+  "statement_type": "Konsolide",
+  "unit": "1.000.000 TL",
+  "items": {
+    "total_assets": 918518520000000,
+    "total_equity": 382716050000000,
+    "paid_in_capital": 153086420000000
+  },
+  "previous": {
+    "total_assets": 765432100000000,
+    "total_equity": 306172840000000,
+    "paid_in_capital": 153086420000000
+  },
+  "checks": [
+    {
+      "section": "balance",
+      "label": "VARLIKLAR TOPLAMI",
+      "tl": [
+        918518520000000,
+        765432100000000
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "ÖZKAYNAKLAR",
+      "tl": [
+        382716050000000,
+        306172840000000
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "Ödenmiş Sermaye",
+      "tl": [
+        153086420000000,
+        153086420000000
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "YÜKÜMLÜLÜKLER TOPLAMI",
+      "tl": [
+        918518520000000,
+        765432100000000
+      ]
+    },
+    {
+      "section": "income",
+      "label": "FAİZ GELİRLERİ",
+      "tl": [
+        612345680000000,
+        551111112000000,
+        329135803000000,
+        298518519000000
+      ]
+    },
+    {
+      "section": "income",
+      "label": "FAİZ GİDERLERİ (-)",
+      "tl": [
+        -382716050000000,
+        -359753087000000,
+        -206666667000000,
+        -199012346000000
+      ]
+    },
+    {
+      "section": "income",
+      "label": "NET FAİZ GELİRİ VEYA GİDERİ",
+      "tl": [
+        229629630000000,
+        191358025000000,
+        122469136000000,
+        99506173000000
+      ]
+    },
+    {
+      "section": "income",
+      "label": "DÖNEM NET KARI VEYA ZARARI",
+      "tl": [
+        91851852000000,
+        76543210000000,
+        53580247000000,
+        45925926000000
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Alınan Faizler",
+      "tl": [
+        122469136000000,
+        99506173000000
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Ödenen Faizler",
+      "tl": [
+        -76543210000000,
+        -61234568000000
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Dönem Başındaki Nakit ve Nakde Eşdeğer Varlıklar",
+      "tl": [
+        137777778000000,
+        99506173000000
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Dönem Sonundaki Nakit ve Nakde Eşdeğer Varlıklar",
+      "tl": [
+        183703704000000,
+        137777778000000
+      ]
+    }
+  ],
+  "current_3m_start": "2097-04-01",
+  "current_3m_end": "2097-06-30"
+}

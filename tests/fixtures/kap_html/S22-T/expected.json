@@ -1,0 +1,88 @@
+{
+  "synthetic": true,
+  "file_name": "SENTETIK_990000000053_2098_4.xls",
+  "year": 2098,
+  "quarter": 4,
+  "statement_type": "Konsolide",
+  "unit": "TL",
+  "items": {
+    "total_assets": 1051851720
+  },
+  "previous": {
+    "total_assets": 876543100
+  },
+  "checks": [
+    {
+      "section": "balance",
+      "label": "KISA VADELİ YÜKÜMLÜLÜKLER TOPLAMI",
+      "tl": [
+        350617240,
+        306790085
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "UZUN VADELİ YÜKÜMLÜLÜKLER TOPLAMI",
+      "tl": [
+        262962930,
+        219135775
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "ÖZSERMAYE TOPLAMI",
+      "tl": [
+        438271550,
+        350617240
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "TOPLAM YÜKÜMLÜLÜKLER VE ÖZSERMAYE",
+      "tl": [
+        1051851720,
+        876543100
+      ]
+    },
+    {
+      "section": "income",
+      "label": "TEKNİK BÖLÜM DENGESİ - EMEKLİLİK",
+      "tl": [
+        157777758,
+        131481465
+      ]
+    },
+    {
+      "section": "income",
+      "label": "DÖNEM NET KARI VEYA ZARARI",
+      "tl": [
+        105185172,
+        87654310
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Sigortacılık Faaliyetlerinden Elde Edilen Nakit Girişleri",
+      "tl": [
+        140246896,
+        113950603
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Sigortacılık Faaliyetleri Nedeniyle Yapılan Nakit Çıkışı (-)",
+      "tl": [
+        -87654310,
+        -70123448
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Nakit ve Nakit Benzerlerinde Meydana Gelen Net Artış",
+      "tl": [
+        52592586,
+        43827155
+      ]
+    }
+  ]
+}

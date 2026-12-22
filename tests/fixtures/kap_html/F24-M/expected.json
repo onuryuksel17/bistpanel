@@ -1,0 +1,118 @@
+{
+  "synthetic": true,
+  "file_name": "SENTETIK_990000000041_2098_2.xls",
+  "year": 2098,
+  "quarter": 2,
+  "statement_type": "Konsolide Olmayan",
+  "unit": "1.000.000 TL",
+  "items": {
+    "total_assets": 1051851720000000,
+    "total_equity": 438271550000000,
+    "paid_in_capital": 175308620000000,
+    "ytd_gross_profit": 262962930000000
+  },
+  "previous": {
+    "total_assets": 876543100000000,
+    "total_equity": 350617240000000,
+    "paid_in_capital": 175308620000000,
+    "ytd_gross_profit": 219135775000000
+  },
+  "checks": [
+    {
+      "section": "balance",
+      "label": "VARLIKLAR TOPLAMI",
+      "tl": [
+        1051851720000000,
+        876543100000000
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "ÖZKAYNAKLAR",
+      "tl": [
+        438271550000000,
+        350617240000000
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "Ödenmiş Sermaye",
+      "tl": [
+        175308620000000,
+        175308620000000
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "YÜKÜMLÜLÜKLER TOPLAMI",
+      "tl": [
+        1051851720000000,
+        876543100000000
+      ]
+    },
+    {
+      "section": "income",
+      "label": "ESAS FAALİYET GELİRLERİ",
+      "tl": [
+        701234480000000,
+        631111032000000,
+        376913533000000,
+        341851809000000
+      ]
+    },
+    {
+      "section": "income",
+      "label": "BRÜT KAR (ZARAR)",
+      "tl": [
+        262962930000000,
+        219135775000000,
+        140246896000000,
+        113950603000000
+      ]
+    },
+    {
+      "section": "income",
+      "label": "DÖNEM NET KARI VEYA ZARARI",
+      "tl": [
+        105185172000000,
+        87654310000000,
+        61358017000000,
+        52592586000000
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Alınan Faizler/ Alınan Kâr Payları / Kiralama Gelirleri",
+      "tl": [
+        140246896000000,
+        113950603000000
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Ödenen Faizler / Ödenen Kâr Payları / Kiralama Giderleri",
+      "tl": [
+        -87654310000000,
+        -70123448000000
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Dönem Başındaki Nakit ve Nakde Eşdeğer Varlıklar",
+      "tl": [
+        157777758000000,
+        113950603000000
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Dönem Sonundaki Nakit ve Nakde Eşdeğer Varlıklar",
+      "tl": [
+        210370344000000,
+        157777758000000
+      ]
+    }
+  ],
+  "current_3m_start": "2098-04-01",
+  "current_3m_end": "2098-06-30"
+}

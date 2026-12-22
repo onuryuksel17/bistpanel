@@ -268,7 +268,8 @@ def _unread(rows, col):
     status = f"{col}_tl_status"
     if status not in rows:
         return pd.Series(False, index=rows.index)
-    return rows[col].isna() & ~rows[status].eq("missing").fillna(False).astype(bool)
+    # A row outside the known layouts is a possible boundary, not an amount of its label.
+    return rows[col].isna() & ~rows[status].isin(["missing", "unrecognized_layout"]).astype(bool)
 
 
 def _candidate_value(source, rows, col, item):
@@ -605,16 +606,23 @@ def _distributions(gel, col, opening):
     """Amounts (parents, minorities) of each allocation block opened by a matching heading.
 
     ``None`` is a blank cell; an amount the parser refused stays visible as ``_REFUSED``.
+    The second result tells whether an unrecognized physical row took part as a boundary.
     """
     blocks = []
+    unclear = orphan = False
+    foreign = gel[f"{col}_tl_status"].eq("unrecognized_layout") if f"{col}_tl_status" in gel else [False] * len(gel)
     active = prev_scope = None
     has_region = "distribution_region" in gel
     regions = gel["distribution_region"] if has_region else [0] * len(gel)
-    for section, region, label, amount, refused in zip(gel.section, regions, gel.k, gel[col], _unread(gel, col)):
+    for section, region, label, amount, refused, strange in zip(gel.section, regions, gel.k, gel[col], _unread(gel, col), foreign):
         key = _allocation_key(label)
         if has_region and pd.isna(region):
+            # A broken physical layout cannot open or supply a block. Where it ends or
+            # replaces one, the block itself has no proven extent (K44).
+            unclear |= (active is not None and strange) or bool(opening.search(key))
+            orphan |= strange
             active = prev_scope = None
-            continue  # a broken physical layout cannot open or supply a block
+            continue
         scope = section, region
         if scope != prev_scope:
             active = None
@@ -627,7 +635,9 @@ def _distributions(gel, col, opening):
         else:
             active = None
     # A wholly blank block is an unused template copy, not a competing distribution.
-    return [b for b in blocks if any(v is not None for members in b for v in members)]
+    # Without any recognized opening, members below a strange row may well belong to one.
+    unclear |= orphan and not blocks and gel.k.map(_allocation_key).eq(_PARENT_MEMBER).any()
+    return [b for b in blocks if any(v is not None for members in b for v in members)], unclear
 
 
 def _amount(value):
@@ -637,7 +647,10 @@ def _amount(value):
 
 def _parent_income(gel, col, balance_minority=np.nan):
     """Select parent income inside a P&L distribution only, separately for each value column."""
-    blocks = _distributions(gel, col, _PARENT_BLOCK)
+    blocks, unclear = _distributions(gel, col, _PARENT_BLOCK)
+    if unclear:
+        warnings.warn(f"ytd_net_income_parent: unrecognized boundary of the profit distribution ({col}); left missing", UserWarning, stacklevel=3)
+        return np.nan
     candidates = {v for parents, _ in blocks for v in parents}
     if not candidates or candidates <= {None, _REFUSED}:
         return np.nan
@@ -662,8 +675,8 @@ def _parent_income(gel, col, balance_minority=np.nan):
         return np.nan
     # Attributing a whole result to minorities is also what a transposed pair of cells
     # looks like. The OCI allocation and the balance sheet have to tell the same story.
-    oci = _distributions(gel, col, _OCI_BLOCK)
-    agrees = bool(oci) and all(
+    oci, unclear = _distributions(gel, col, _OCI_BLOCK)
+    agrees = bool(oci) and not unclear and all(
         set(parents) == {0.0} and minority and all(isinstance(v, float) and v * net > 0 for v in minority) for parents, minority in oci
     )
     if not agrees or pd.isna(balance_minority) or balance_minority == 0:
