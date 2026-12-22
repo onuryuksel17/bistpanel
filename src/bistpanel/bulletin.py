@@ -294,8 +294,9 @@ def download(
     are skipped, so the function can be re-run to resume. In the Excel era (before 30 November 2015),
     both sessions are downloaded whenever available so daily OHLC, volume and value can be merged
     accurately. If only one session can be had, the other is requested again by every later run: neither
-    a 404 nor an announcement proves that a single session was the whole day. Such a day counts as
-    ``downloaded`` when something was stored, then as ``skipped`` (404) or ``failed`` (anything else).
+    a 404 nor an announcement proves that a single session was the whole day. A day with an uncertain
+    answer for either session counts as ``failed``, although the good file is kept. Where the other
+    session is a plain 404, the day counts as ``downloaded`` when something was stored, later as ``skipped``.
     Recent 404s (within the last 7 calendar days) are not persisted to ``missing.txt``.
     A custom fetch returns a readable bulletin ZIP on success, None only for confirmed absence, or
     'FAIL' for uncertain retrieval. Please keep the waits: the archive is a public service.
@@ -404,7 +405,7 @@ def download(
         if healthy:
             _retire_invalid_siblings(invalid, replaced=replaced)
 
-        if replaced:
+        if replaced and "failed" not in statuses:
             out["downloaded"] += 1
         elif healthy and set(statuses) == {"absent"}:
             log.warning("Bulletin %s: only one session is available; the day stays incomplete", key)
@@ -434,6 +435,8 @@ def _map_columns(header: Iterable) -> dict[str, int]:
     m: dict[str, int] = {}
     for j, h in enumerate(header):
         h = _norm_header(h)
+        if re.search(r"DEGISIM|%|\bFARK", h):  # "change against the previous close" is no price
+            continue
         if "KODU" in h and "code" not in m:
             m["code"] = j
         elif "ONCEKI KAPANIS" in h:
@@ -741,6 +744,29 @@ def _merge_excel_day(
     return pd.DataFrame(records)
 
 
+def _one_csv_day(files: list[pd.DataFrame], key: str) -> pd.DataFrame:
+    """One row per instrument from the CSV files of a day, whatever their order.
+
+    Two files that contradict each other about an instrument give no reason to prefer one:
+    its row stays empty, marked ``file_conflict``.
+    """
+    day = pd.concat(files, ignore_index=True)
+    copies = day[day["code"].duplicated(keep=False)]
+    if copies.empty:
+        return day
+    differing = copies.groupby("code").nunique().gt(1).any(axis=1)
+    disputed = day["code"].isin(differing.index[differing])
+    day = day.drop_duplicates("code").copy()
+    if disputed.any():
+        warnings.warn(f"bulletin files of {key} contradict each other for {int(differing.sum())} instrument(s); left missing",
+                      UserWarning, stacklevel=3)
+        disputed = disputed.loc[day.index]
+        for col in day.columns.difference(["code", "date"]):
+            day[col] = day[col].mask(disputed, False if col == "zero_close" else np.nan)
+        day["session_issue"] = day["session_issue"].astype(object).mask(disputed, "file_conflict")
+    return day.reset_index(drop=True)
+
+
 def parse_dir(
     folder: str | os.PathLike,
     limit: int | None = None,
@@ -783,7 +809,7 @@ def parse_dir(
                 except Exception as e:  # keep going; report at the end
                     bad.append((str(f), repr(e)))
             if day_parts:
-                parts.append(pd.concat(day_parts, ignore_index=True).drop_duplicates(["code", "date"]))
+                parts.append(_one_csv_day([d.drop_duplicates(["code", "date"]) for d in day_parts], key))
             continue
 
         by_session: dict[int, Path] = {}

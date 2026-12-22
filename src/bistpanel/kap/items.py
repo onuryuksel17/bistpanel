@@ -295,6 +295,11 @@ def _gross_profit(gel, keys, col):
     total = gel.loc[keys.str.fullmatch(gross)]
     trading = gel.loc[keys.str.fullmatch(r"TICARI FAALIYETLERDEN " + gross)]
     if total.empty:
+        # Without any total line the trading subtotal stands for it only if there is no other part.
+        if _states_amount(trading, col) and _states_amount(gel.loc[keys.str.fullmatch(r"FINANS SEKTORU FAALIYETLERINDEN " + gross)], col):
+            warnings.warn(f"ytd_gross_profit: trading and financial-sector subtotals without a total ({col}); left missing",
+                          UserWarning, stacklevel=3)
+            return np.nan
         return _candidate_value(gel, trading, col, "ytd_gross_profit")
     if _states_amount(total, col) or not _states_amount(trading, col):
         return _candidate_value(gel, total, col, "ytd_gross_profit")

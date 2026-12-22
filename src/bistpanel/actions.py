@@ -45,6 +45,7 @@ from .panel import quarter_end
 
 _UNVERIFIED_INCREASE = "unverified capital increase"
 _UNVERIFIED_REDUCTION = "unverified capital reduction"
+_DISPUTED_CAPITAL = "conflicting paid-in capital"
 
 
 @dataclass(frozen=True)
@@ -152,6 +153,19 @@ def _reject_conflicting_values(table: pd.DataFrame, keys: list[str], field: str)
     duplicates = table[table.duplicated(keys, keep=False)]
     if duplicates.groupby(keys, dropna=False)[field].nunique(dropna=False).gt(1).any():
         raise ValueError(f"conflicting {field} for the same {'/'.join(keys)}; resolve the source rows first")
+
+
+def _one_capital_per_quarter(items: pd.DataFrame) -> tuple[pd.DataFrame, list[list]]:
+    """One row per quarter and every capital stated for it; a disputed quarter has none of its own."""
+    keys = ["year", "quarter"]
+    stated = [sorted(g.paid_in_capital.unique()) for _, g in items.groupby(keys)]
+    one = items.drop_duplicates(keys, keep="last").reset_index(drop=True)
+    disputed = np.array([len(amounts) > 1 for amounts in stated], dtype=bool)
+    if disputed.any():
+        one["paid_in_capital"] = one.paid_in_capital.astype(float).mask(disputed)
+        if "ytd_dividends_paid" in one:
+            one["ytd_dividends_paid"] = one.ytd_dividends_paid.mask(disputed)
+    return one, stated
 
 
 def _require_finite_close(px: pd.DataFrame, i: int) -> None:
@@ -287,6 +301,9 @@ def adjust_firm(
     it for reductions of at least 1%. Verified reductions are not accepted
     by the current ``events`` API. Use ``"infer"`` for the old heuristic,
     not a verified return.
+    Rows that state different ``paid_in_capital`` for the same quarter (a correction, or a
+    consolidated and a solo filing) leave returns missing around that quarter in either mode,
+    whatever the row order; pass one filing per quarter to avoid this.
 
     Returns ``(daily, events)``. ``daily`` has: ``date, close, ratio, ret, event, shares, mcap, logret,
     adj_close``. ``events`` is a list of ``(label, date, factor, raw_ratio, description)``.
@@ -337,7 +354,7 @@ def adjust_firm(
     it = items.dropna(subset=["paid_in_capital"]).sort_values(["year", "quarter"])
     if events:
         _reject_conflicting_values(it, ["year", "quarter"], "paid_in_capital")
-    it = it.drop_duplicates(["year", "quarter"], keep="last").reset_index(drop=True)
+    it, stated_capital = _one_capital_per_quarter(it)
     it["qe"] = [quarter_end(y, q) for y, q in zip(it.year, it.quarter)]
     shares = np.full(len(px), np.nan)
     confirmed, used = _confirmed_events(px, it, events or {})
@@ -346,6 +363,7 @@ def adjust_firm(
     log: list[tuple] = []
     unresolved_increases = pd.Series(False, index=px.index)
     unresolved_reductions = unresolved_increases.copy()
+    unresolved_disputes = unresolved_increases.copy()
     unknown_shares = unresolved_increases.copy()
     previous_quote = px.date.shift()
     warned_about_inference: set[str] = set()
@@ -370,10 +388,21 @@ def adjust_firm(
                 change_days.append((px.at[i, "date"], it.paid_in_capital.iloc[j]))
                 log.append((label, str(px.at[i, "date"].date()), round(R, 4), round(px.at[i, "ratio"], 4), px.at[i, "event"]))
                 continue
-            if not np.isfinite(R):
-                continue
             lo = it.qe.iloc[j - 1]
             hi = it.qe.iloc[j] + pd.Timedelta(days=75)
+            if len(stated_capital[j - 1]) > 1 or len(stated_capital[j]) > 1:
+                # Any of the stated amounts may be the true one, so an increase and a reduction both may be.
+                start = lo - pd.offsets.QuarterEnd(1)
+                touched = px.date.gt(start) & (px.date.le(hi) | previous_quote.lt(hi))
+                unresolved_disputes |= touched
+                unknown_shares |= px.date.gt(start) & px.date.le(hi)
+                change_days.append((it.qe.iloc[j], it.paid_in_capital.iloc[j]))
+                note = (f"{_DISPUTED_CAPITAL}: candidate dates ({start.date()}, {hi.date()}]; "
+                        f"{int(touched.sum())} observed price row(s) affected; pass one filing per quarter")
+                log.append((label, str(it.qe.iloc[j].date()), np.nan, np.nan, note))
+                continue
+            if not np.isfinite(R):
+                continue
             increase_unknown = R > 1 and unverified_increases == "missing"
             reduction_unknown = R <= 0.99 and reduction_policy == "missing"
             if increase_unknown or reduction_unknown:
@@ -486,11 +515,12 @@ def adjust_firm(
                 px.at[i, "event"] = f"dividend {y:.4f} inferred; ex-date unverified"
                 log.append((label, str(px.at[i, "date"].date()), round(y, 4), round(px.at[i, "ratio"], 4), px.at[i, "event"]))
     _apply_verified_dividends(px, confirmed, dividend_days, label, log)
-    unresolved = unresolved_increases | unresolved_reductions
+    unresolved = unresolved_increases | unresolved_reductions | unresolved_disputes
     if unresolved.any():
         px.loc[unresolved, "ret"] = np.nan
         for mask, marker in (
-            (unresolved_increases, _UNVERIFIED_INCREASE), (unresolved_reductions, _UNVERIFIED_REDUCTION)
+            (unresolved_increases, _UNVERIFIED_INCREASE), (unresolved_reductions, _UNVERIFIED_REDUCTION),
+            (unresolved_disputes, _DISPUTED_CAPITAL),
         ):
             px.loc[mask, "event"] = px.loc[mask, "event"].map(
                 lambda value, marker=marker: f"{value}; {marker}" if value else marker

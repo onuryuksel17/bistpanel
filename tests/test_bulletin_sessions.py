@@ -82,7 +82,7 @@ def test_match_by_code_and_fail_closed_per_instrument(tmp_path):
 
 @pytest.mark.parametrize("first", [None, b"not a ZIP", "FAIL"])
 def test_missing_first_session_keeps_only_daily_fields(tmp_path, first):
-    assert get(tmp_path, lambda url: book(PM) if url.endswith("2.zip") else first)["downloaded"] == 1
+    assert get(tmp_path, lambda url: book(PM) if url.endswith("2.zip") else first)["downloaded" if first is None else "failed"] == 1
     row = daily(tmp_path).loc["SYNTH.E"]
     assert row[MERGED].isna().all()
     assert row.session_issue == "missing_first_session"
@@ -111,7 +111,7 @@ def test_missing_daily_vwap_and_incomplete_extremes_do_not_use_session_values(tm
 @pytest.mark.parametrize("second", [None, zip_bytes("notice.xlsx", xlsx_bytes([["İkinci seans yapılmamıştır."]]))])
 def test_a_day_without_second_session_file_stays_missing_and_is_asked_for_again(tmp_path, second):
     # K46: neither a 404 nor an announcement turns the first session into the day.
-    assert get(tmp_path, lambda url: second if url.endswith("2.zip") else book(AM))["downloaded"] == 1
+    assert get(tmp_path, lambda url: second if url.endswith("2.zip") else book(AM))["downloaded" if second is None else "failed"] == 1
     row = daily(tmp_path).loc["SYNTH.E"]
     assert row[[*MERGED, "close", "vwap", "vwap_source"]].isna().all()
     assert row.session_issue == "missing_second_session" and not row.zero_close
@@ -136,7 +136,7 @@ def test_notice_instead_of_second_session_via_default_fetch(tmp_path, monkeypatc
     monkeypatch.setattr(bulletin.time, "sleep", waits.append)
     result = bulletin.download("20120302", "20120302", tmp_path)
     # A readable answer without quotes is final for this run: no repeated requests, no long waits.
-    assert result["downloaded"] == 1 and calls == ["2", "1"] and max(waits) <= 2
+    assert result["failed"] == 1 and calls == ["2", "1"] and max(waits) <= 2
     assert daily(tmp_path).loc["SYNTH.E", "session_issue"] == "missing_second_session"
 
 
@@ -354,7 +354,7 @@ def test_d1_13_invalid_second_session_still_tries_first_session(tmp_path):
         calls.append(url[-5])
         return bad_pm if url.endswith("2.zip") else book(AM)
 
-    assert get(tmp_path, fetch)["downloaded"] == 1
+    assert get(tmp_path, fetch)["failed"] == 1
     assert calls == ["2", "1"]
     assert (tmp_path / f"thb{KEY}1.zip").exists() and not (tmp_path / f"thb{KEY}2.zip").exists()
     row = daily(tmp_path).loc["SYNTH.E"]
@@ -379,7 +379,7 @@ def test_d1_13_invalid_second_session_still_tries_first_session(tmp_path):
 ])
 def test_tur2_b1_non_cancellation_or_conditional_notice_does_not_confirm_single_session(tmp_path, msg):
     notice = zip_bytes("note.xlsx", xlsx_bytes([[msg]]))
-    assert get(tmp_path, lambda url: notice if url.endswith("2.zip") else book(AM))["downloaded"] == 1
+    assert get(tmp_path, lambda url: notice if url.endswith("2.zip") else book(AM))["failed"] == 1
     row = daily(tmp_path).loc["SYNTH.E"]
     assert row[[*MERGED, "close", "vwap"]].isna().all()
     assert row.session_issue == "missing_second_session"
@@ -706,7 +706,7 @@ def test_a_share_on_both_first_session_markets_still_proves_the_watchlist_was_op
 
 def test_first_session_workbook_under_the_second_name_is_rejected_and_requested_again(tmp_path):
     first = sheets(("N1- 1", [*AM, 10]), ("W1- 1", ["RIGHT.R", *AM[1:], 10]))
-    assert get(tmp_path, lambda url: first)["downloaded"] == 1
+    assert get(tmp_path, lambda url: first)["failed"] == 1
     assert not (tmp_path / f"thb{KEY}2.zip").exists()
     path = save(tmp_path, 2, first)
     with pytest.raises(ValueError, match="other session"):
