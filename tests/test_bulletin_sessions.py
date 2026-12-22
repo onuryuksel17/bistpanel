@@ -116,7 +116,8 @@ def test_a_day_without_second_session_file_stays_missing_and_is_asked_for_again(
     assert row[[*MERGED, "close", "vwap", "vwap_source"]].isna().all()
     assert row.session_issue == "missing_second_session" and not row.zero_close
     calls = []
-    assert get(tmp_path, lambda url: calls.append(url[-5]) or second)["failed"] == 1
+    # A 404 is the server's answer; anything else is a failure worth an error exit.
+    assert get(tmp_path, lambda url: calls.append(url[-5]) or second)["skipped" if second is None else "failed"] == 1
     assert calls == ["2"] and not (tmp_path / "missing.txt").exists()
     assert get(tmp_path, lambda url: book(PM))["downloaded"] == 1
     assert daily(tmp_path).loc["SYNTH.E", MERGED].tolist() == [9, 10, 8, 15, 560, 50]
@@ -683,6 +684,76 @@ def test_equal_watchlist_and_ordinary_rows_count_once_but_do_not_prove_a_watchli
     assert row[MERGED].isna().all() and row.session_issue == "missing_first_session"
 
 
+@pytest.mark.parametrize("w1_first", [False, True])
+@pytest.mark.parametrize("cells", [{}, {6: 99}])
+def test_a_share_on_both_first_session_markets_still_proves_the_watchlist_was_open(tmp_path, w1_first, cells):
+    twin = [*AM, 10]
+    for i, v in cells.items():
+        twin[i] = v
+    entries = [("N1- 1", [*AM, 10], ["TWIN.E", *AM[1:], 10]), ("W1- 1", ["TWIN.E", *twin[1:]])]
+    save(tmp_path, 1, sheets(*entries[::-1 if w1_first else 1]))
+    save(tmp_path, 2, sheets(("N2- 1", PM), ("W2- 1", WATCH)))
+    row = daily(tmp_path).loc["WATCH.E"]
+    assert row[MERGED].isna().all() and row.session_issue == "missing_first_session"
+
+
+def test_first_session_workbook_under_the_second_name_is_rejected_and_requested_again(tmp_path):
+    first = sheets(("N1- 1", [*AM, 10]), ("W1- 1", ["RIGHT.R", *AM[1:], 10]))
+    assert get(tmp_path, lambda url: first)["downloaded"] == 1
+    assert not (tmp_path / f"thb{KEY}2.zip").exists()
+    path = save(tmp_path, 2, first)
+    with pytest.raises(ValueError, match="other session"):
+        bulletin.parse_zip(path)
+    rows, bad = bulletin.parse_dir(tmp_path)
+    assert rows.close.isna().all() and set(rows.session_issue) == {"missing_second_session"} and len(bad) == 1
+    calls = []
+    assert get(tmp_path, lambda url: calls.append(url[-5]) or sheets(("N2- 1", PM)))["downloaded"] == 1
+    assert calls == ["2"] and daily(tmp_path).loc["SYNTH.E", "volume"] == 50
+
+
+def test_one_file_under_both_names_is_not_two_sessions(tmp_path):
+    flat = [AM[0], 11, *AM[2:], 10]
+    save(tmp_path, 1, book(flat))
+    save(tmp_path, 2, book(flat))
+    (tmp_path / f"thb{KEY}2.zip").write_bytes((tmp_path / f"thb{KEY}1.zip").read_bytes())
+    rows, bad = bulletin.parse_dir(tmp_path)
+    assert rows.close.isna().all() and rows.volume.isna().all() and "same file" in bad[0][1]
+
+
+@pytest.mark.parametrize("name,close,errors", [(f"thb{KEY}.zip", None, 1), (f"thb{KEY}2_copy.zip", 13, 0)])
+def test_only_a_file_naming_its_session_can_supply_it(tmp_path, name, close, errors):
+    if close:
+        save(tmp_path, 1, book(AM))
+        save(tmp_path, 2, book(PM))
+    (tmp_path / name).write_bytes(book([AM[0], *AM[1:], 10]))
+    rows, bad = bulletin.parse_dir(tmp_path)
+    assert len(bad) == errors and (rows.empty if close is None else rows.close.tolist() == [close])
+
+
+def test_missing_list_yields_to_stored_files_and_damage_is_no_holiday(tmp_path):
+    (tmp_path / "missing.txt").write_text(f"{KEY}\n")
+    save(tmp_path, 1, book(AM))
+    assert get(tmp_path, lambda url: book(PM))["downloaded"] == 1
+    other = tmp_path / "damaged"
+    other.mkdir()
+    save(other, 2, b"damaged")
+    assert get(other, lambda url: None)["failed"] == 1 and not (other / "missing.txt").exists()
+
+
+@pytest.mark.parametrize("cells", [{4: None}, {5: None}, {6: -1}, {7: None}, {6: 0}])
+def test_a_blank_or_impossible_cell_of_a_traded_session_is_named(tmp_path, cells):
+    pm = [*PM]
+    for i, v in cells.items():
+        pm[i] = v
+    assert pair(tmp_path, AM, pm, KEY).session_issue == "incomplete_session"
+
+
+def test_quote_of_an_untraded_second_session_is_no_close_even_without_the_first(tmp_path):
+    save(tmp_path, 2, book([PM[0], 11, 0, 0, 0, 99, 0, 0, 0, 0]))
+    row = daily(tmp_path).loc["SYNTH.E"]
+    assert pd.isna(row.close) and row.session_issue == "missing_first_session"
+
+
 @pytest.mark.parametrize("old", [
     lambda name, st: {name: [st.st_size, st.st_mtime_ns, True]}, lambda name, st: {name: [st.st_size, st.st_mtime_ns]},
     lambda name, st: {"schema": 1, "files": {name: [st.st_size, st.st_mtime_ns]}}, lambda name, st: ["other"],
@@ -695,7 +766,7 @@ def test_records_of_another_cache_schema_are_verified_again(tmp_path, monkeypatc
     original = bulletin._zip_problem
     monkeypatch.setattr(bulletin, "_zip_problem", lambda value: checked.append(value) or original(value))
     calls = []
-    assert get(tmp_path, lambda url: calls.append(url[-5]), "20120302")["failed"] == 1
+    assert get(tmp_path, lambda url: calls.append(url[-5]), "20120302")["skipped"] == 1
     assert calls == ["2"] and path in checked
     assert json.loads((tmp_path / bulletin._CACHE).read_text(encoding="utf-8"))["schema"] == 2
     assert daily(tmp_path).loc["SYNTH.E", "session_issue"] == "missing_second_session"

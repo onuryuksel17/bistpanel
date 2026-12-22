@@ -97,6 +97,18 @@ def _is_watchlist_sheet(sheet: object, session: str = "[12]") -> bool:
     return isinstance(sheet, str) and bool(re.match(rf"^W{session}(?:\b|[-_\s])", sheet.strip().upper()))
 
 
+def _wrong_session(rows: pd.DataFrame, session: int | None) -> bool:
+    """Every sheet names the other session (``N1- 1``, ``W2- 3`` ...), whatever the file is called."""
+    if session is None or "sheet" not in rows:
+        return False
+    named = {m[1] for s in rows["sheet"].dropna().unique() if (m := re.match(r"[^\W\d_]([12])(?!\d)", str(s).strip()))}
+    return bool(named) and str(session) not in named
+
+
+def _has_trades(rows: pd.DataFrame) -> bool:
+    return "volume" in rows and bool(_to_numeric(rows["volume"]).gt(0).any())
+
+
 def _official_vwap_source(series: pd.Series) -> pd.Series:
     out = pd.Series(np.nan, index=series.index, dtype=object)
     valid = series.notna() & np.isfinite(series) & series.gt(0)
@@ -137,7 +149,10 @@ def _read_bulletin_member(archive: zipfile.ZipFile) -> pd.DataFrame:
 
 
 def _zip_problem(value: object) -> str | None:
-    """None for a readable bulletin, otherwise a diagnostic; never infer absence."""
+    """None for a readable bulletin, otherwise a diagnostic; never infer absence.
+
+    A stored file is also checked against the session in its name.
+    """
     if isinstance(value, Path):
         source = value
     elif isinstance(value, bytes) and value.startswith(b"PK"):
@@ -146,7 +161,9 @@ def _zip_problem(value: object) -> str | None:
         return "response is not a ZIP"
     try:
         with zipfile.ZipFile(source) as archive:
-            _read_bulletin_member(archive)
+            rows = _read_bulletin_member(archive)
+            if isinstance(value, Path) and (m := _FILE_RE.match(value.name)) and _wrong_session(rows, int(m[2])):
+                return f"workbook of the other session under {value.name}"
     except (PermissionError, IsADirectoryError, FileNotFoundError):
         raise  # an inaccessible local path is not evidence of a damaged archive
     except Exception as exc:
@@ -239,9 +256,9 @@ def _fetch(url: str, timeout: float = 60, tries: int = 4) -> bytes | None | str:
             reason = _zip_problem(b)
             if reason is None:
                 return b
-            if reason.endswith(_NO_ROWS):
-                # The exchange answered with a readable document that is no bulletin, e.g. an
-                # announcement. Asking again within minutes cannot change it; a later run may.
+            if reason.endswith(_NO_ROWS) or "conflicting" in reason:
+                # The exchange answered with a readable document that is no usable bulletin, e.g.
+                # an announcement. Asking again within minutes cannot change it; a later run may.
                 log.warning("%s: %s", url, reason)
                 return "FAIL"
         except urllib.error.HTTPError as exc:
@@ -271,8 +288,9 @@ def download(
     Days with a complete readable cached bulletin and known non-trading days (``dest/missing.txt``)
     are skipped, so the function can be re-run to resume. In the Excel era (before 30 November 2015),
     both sessions are downloaded whenever available so daily OHLC, volume and value can be merged
-    accurately. A day of which only one session could be stored counts as ``failed`` and is requested
-    again by the next run: neither a 404 nor an announcement proves that a single session was the whole day.
+    accurately. If only one session can be had, the other is requested again by every later run: neither
+    a 404 nor an announcement proves that a single session was the whole day. Such a day counts as
+    ``downloaded`` when something was stored, then as ``skipped`` (404) or ``failed`` (anything else).
     Recent 404s (within the last 7 calendar days) are not persisted to ``missing.txt``.
     A custom fetch returns a readable bulletin ZIP on success, None only for confirmed absence, or
     'FAIL' for uncertain retrieval. Please keep the waits: the archive is a public service.
@@ -305,13 +323,20 @@ def download(
         if reason is not None:
             log.warning("Bulletin %s session %s: %s", key, session, reason)
             return "failed", None
+        if key < _CSV_START:
+            with zipfile.ZipFile(io.BytesIO(b)) as archive:
+                rows = _read_bulletin_member(archive)
+            sibling = dest / f"thb{key}{3 - session}.zip"
+            if _wrong_session(rows, session) or (sibling.exists() and sibling.read_bytes() == b and _has_trades(rows)):
+                log.warning("Bulletin %s session %s: the exchange returned the other session", key, session)
+                return "failed", None
         return "ok", b
 
     for t in pd.bdate_range(start, end):
         key = t.strftime("%Y%m%d")
         is_recent = t.date() > recent_after
         if key in missing:
-            if not is_recent:
+            if not is_recent and not any((dest / f"thb{key}{s}.zip").exists() for s in (1, 2)):
                 out["skipped"] += 1
                 continue
             missing.discard(key)
@@ -341,6 +366,9 @@ def download(
                 out["downloaded"] += 1
             elif got is None:
                 log.warning("Bulletin %s not confirmed; left retryable for a subsequent run", key)
+                out["failed"] += 1
+            elif invalid:
+                log.warning("Bulletin %s: the stored file is damaged and no copy is available", key)
                 out["failed"] += 1
             else:
                 out["missing"] += 1
@@ -373,7 +401,10 @@ def download(
 
         if replaced:
             out["downloaded"] += 1
-        elif not healthy and set(statuses) == {"absent"}:
+        elif healthy and set(statuses) == {"absent"}:
+            log.warning("Bulletin %s: only one session is available; the day stays incomplete", key)
+            out["skipped"] += 1
+        elif not healthy and not invalid and set(statuses) == {"absent"}:
             out["missing"] += 1
             if not is_recent:
                 missing.add(key)
@@ -430,6 +461,9 @@ def _merge_sheet_copies(combined: pd.DataFrame) -> pd.DataFrame:
     """
     combined = combined.copy()
     combined["code"] = combined["code"].astype(str).str.strip()
+    # Taken before copies are merged: a share printed on both kinds of sheet proves it as well.
+    watch_opened = bool((combined["sheet"].map(_is_watchlist_sheet) & combined["code"].str.endswith(".E")).any())
+    combined.attrs["watchlist_shares"] = watch_opened
     if not combined["code"].duplicated().any():
         return combined
     merged_rows = []
@@ -444,7 +478,9 @@ def _merge_sheet_copies(combined: pd.DataFrame) -> pd.DataFrame:
                 sides = [{"code": code, "sheet": sides[0]["sheet"], "session_issue": "sheet_conflict"}]
         merged_rows.append(sides[0])
     columns = [*combined.columns, *(["session_issue"] if any("session_issue" in r for r in merged_rows) else [])]
-    return pd.DataFrame(merged_rows, columns=columns)
+    out = pd.DataFrame(merged_rows, columns=columns)
+    out.attrs["watchlist_shares"] = watch_opened
+    return out
 
 
 def _merge_copies(code: str, grp: pd.DataFrame) -> dict[str, object]:
@@ -554,11 +590,11 @@ def _with_date_and_numbers(d: pd.DataFrame, date: pd.Timestamp | str, *, session
             d[c] = _to_numeric(d[c])
     for price_col in ("prev", "open", "low", "high", "vwap", "daily_vwap"):
         if price_col in d:
-            d.loc[d[price_col].eq(0), price_col] = np.nan
+            d.loc[d[price_col].le(0), price_col] = np.nan
     if "close" in d:
         zero = d["close"].eq(0)
         d["zero_close"] = zero
-        d.loc[zero, "close"] = np.nan
+        d.loc[d["close"].le(0), "close"] = np.nan
     else:
         d["zero_close"] = False
     if session is not None:
@@ -574,6 +610,8 @@ def parse_zip(path: str | os.PathLike) -> pd.DataFrame:
     session = int(match.group(2)) if match else (int(path.name[11]) if len(path.name) >= 12 and path.name[11] in "12" else None)
     with zipfile.ZipFile(path) as z:
         rows = _read_bulletin_member(z)
+    if match and _wrong_session(rows, session):
+        raise ValueError(f"{path.name} holds the workbook of the other session")
     return _with_date_and_numbers(rows, pd.Timestamp(day_str), session=session)
 
 
@@ -623,9 +661,7 @@ def _merge_excel_day(
     """
     # The watchlist market also opens in some first sessions. Its sheet then lists shares (.E),
     # not only rights and other instruments.
-    watch_opened = s1 is not None and "sheet" in s1 and bool(
-        (s1["sheet"].map(_is_watchlist_sheet) & s1["code"].astype(str).str.endswith(".E")).any()
-    )
+    watch_opened = s1 is not None and bool(s1.attrs.get("watchlist_shares", False))
     first, second = ({} if s is None else {row["code"]: row for _, row in s.drop_duplicates("code").iterrows()} for s in (s1, s2))
     records = []
     for code in dict.fromkeys([*first, *second]):
@@ -646,7 +682,8 @@ def _merge_excel_day(
             continue
 
         # What the second session states about the whole day by itself.
-        rec["close"], rec["zero_close"] = _cell(r2, "close"), bool(_cell(r2, "zero_close"))
+        rec["zero_close"] = bool(_cell(r2, "zero_close"))
+        rec["close"] = np.nan if _untraded(r2) else _cell(r2, "close")  # a quote beside zero lots is no trade
         official = _cell(r2, "daily_vwap")
         if r1 is None:
             sessions = [r2]
@@ -665,8 +702,8 @@ def _merge_excel_day(
         rec["prev"] = _cell(sessions[0], "prev")
         if not live:
             rec["value"] = rec["volume"] = 0.0
-            if _finite_pos(rec["close"]):
-                rec["close"], rec["session_issue"] = np.nan, "untraded_quotes"
+            if _finite_pos(_cell(r2, "close")):
+                rec["session_issue"] = "untraded_quotes"
             continue
         rec["open"], rec["close"] = _cell(live[0], "open"), _cell(live[-1], "close")
         rec["zero_close"] = bool(_cell(live[-1], "zero_close"))
@@ -675,6 +712,8 @@ def _merge_excel_day(
             if all(map(_finite_pos, prices)):
                 rec[col] = pick(map(float, prices))
         rec["value"], rec["volume"] = _day_totals(live)
+        if any(pd.isna(rec[c]) for c in ("low", "high", "value", "volume")) or (pd.isna(rec["close"]) and not rec["zero_close"]):
+            rec["session_issue"] = "incomplete_session"  # a cell of a traded session is blank or impossible
         if not _finite_pos(official) and live[-1] is r1:
             official = _cell(r1, "daily_vwap")  # nothing traded afterwards
         if _finite_pos(official):
@@ -704,7 +743,8 @@ def parse_dir(
     ``vwap`` is the exchange's own daily average (``vwap_source="official"``), never a session's.
     Workbooks print it since 30 April 2010. For earlier days ``value / volume`` of the merged day is
     used (``"computed"``), provided each session reproduces its printed session average; pass
-    ``compute_missing_vwap=False`` to leave those days empty.
+    ``compute_missing_vwap=False`` to leave those days empty. A missing ``vwap`` on a day without
+    ``session_issue`` means just that: no official average was printed and none could be reproduced.
     """
     folder = Path(folder)
     grouped: dict[str, list[Path]] = {}
@@ -732,9 +772,13 @@ def parse_dir(
 
         by_session: dict[int, Path] = {}
         for f in paths:
-            m = _FILE_RE.match(f.name)
-            sess = int(m.group(2)) if m else (int(f.name[11]) if len(f.name) >= 12 and f.name[11] in "12" else 2)
-            by_session[sess] = f
+            if m := _FILE_RE.match(f.name):
+                by_session[int(m.group(2))] = f
+        for f in paths:
+            if f not in by_session.values():  # a renamed or foreign copy cannot say which half of the day it holds
+                log.warning("Ignoring %s: its name does not state the session", f.name)
+                if not by_session:
+                    bad.append((str(f), "ValueError('file name does not state the session')"))
         f1, f2 = by_session.get(1), by_session.get(2)
         s1 = s2 = None
         if f1 is not None:
@@ -747,6 +791,9 @@ def parse_dir(
                 s2 = parse_zip(f2)
             except Exception as e:
                 bad.append((str(f2), repr(e)))
+        if s1 is not None and s2 is not None and _has_trades(s1) and f1.read_bytes() == f2.read_bytes():
+            bad.append((str(f2), "ValueError('both sessions are the same file')"))
+            s2 = None
         if s1 is not None or s2 is not None:
             parts.append(_merge_excel_day(s1, s2, day=pd.Timestamp(key), compute_missing_vwap=compute_missing_vwap))
 
