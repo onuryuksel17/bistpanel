@@ -34,7 +34,7 @@ def test_repeated_filing_identity_fails_before_writing(tmp_path, html_statement,
                 z.writestr(other, payload)
         if layout == "two_archives":
             with zipfile.ZipFile(tmp_path / "second.zip", "w") as z:
-                z.writestr(other, payload)
+                z.writestr(other, payload + b"<!-- distinct filing bytes -->")
     out = tmp_path / "prior.parquet"
     out.write_bytes(b"unchanged")
     result = _run(tmp_path, out, kind=kind)
@@ -57,7 +57,7 @@ def test_legitimate_legacy_periods_may_reuse_basename_in_different_zips(tmp_path
 def test_conflicting_disclosure_beyond_limit_is_not_hidden(tmp_path, html_statement):
     for name, member in [("a.zip", "SYNTH_101_2019_1.xls"), ("b.zip", "SYNTH_0101_2019_1.xls")]:
         with zipfile.ZipFile(tmp_path / name, "w") as z:
-            z.writestr(member, html_statement)
+            z.writestr(member, html_statement if name == "a.zip" else html_statement + b"<!-- distinct bytes beyond limit -->")
     out = tmp_path / "new.parquet"
     res = _run(tmp_path, out, limit=1)
     assert res.returncode != 0 and "repeated" in res.stderr and not out.exists()
