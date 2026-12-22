@@ -104,7 +104,9 @@ def _wrong_session(rows: pd.DataFrame, session: int | None) -> bool:
     """
     if session is None or "sheet" not in rows:
         return False
-    named = {m[1] for s in rows["sheet"].dropna().unique() if (m := re.match(r"[^\W\d_]([12])(?!\d)", str(s).strip()))}
+    # Names as printed, before copies of a share were merged into one row.
+    names = rows.attrs.get("quoted_sheets", tuple(rows["sheet"].dropna().unique()))
+    named = {m[1] for s in names if (m := re.match(r"[^\W\d_]([12])(?!\d)", str(s).strip()))}
     return bool(named - {str(session)})
 
 
@@ -541,6 +543,7 @@ def _parse_excel(b: bytes) -> pd.DataFrame:
             continue
         r = v[s[m["code"]].str.strip().str.match(_CODE)]
         if r.empty:
+            unread_shares |= _is_watchlist_sheet(name) and shares
             continue
         d = pd.DataFrame({c: r[j].values for c, j in m.items()})
         d["sheet"] = str(name)
@@ -548,6 +551,7 @@ def _parse_excel(b: bytes) -> pd.DataFrame:
     if not out:
         return pd.DataFrame()
     rows = _merge_sheet_copies(pd.concat(out, ignore_index=True))
+    rows.attrs["quoted_sheets"] = tuple(d["sheet"].iloc[0] for d in out)
     # A watchlist sheet that lists shares but cannot be read still says the market was open.
     rows.attrs["watchlist_shares"] |= bool(unread_shares)
     return rows

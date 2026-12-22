@@ -721,6 +721,14 @@ def test_one_sheet_of_the_other_session_disqualifies_the_file(tmp_path, session,
     assert rows.set_index("code").loc["SYNTH.E", MERGED].isna().all() and rows.session_issue.notna().all()
 
 
+def test_a_sheet_of_the_other_session_cannot_hide_behind_a_merged_copy(tmp_path):
+    flat = [AM[0], 11, *AM[2:], 10]
+    save(tmp_path, 1, sheets(("N1- 1", flat)))
+    save(tmp_path, 2, sheets(("N2- 1", [AM[0], *[None] * 9], ["OTHER.E", *PM[1:]]), ("W1- 1", flat)))
+    rows, bad = bulletin.parse_dir(tmp_path)
+    assert "other session" in bad[0][1] and rows[MERGED].isna().all().all()
+
+
 def test_a_rejected_sibling_does_not_block_the_right_file(tmp_path):
     second = sheets(("N2- 1", PM))
     save(tmp_path, 1, second)  # the second session under the first name
@@ -728,15 +736,16 @@ def test_a_rejected_sibling_does_not_block_the_right_file(tmp_path):
     assert bulletin.parse_dir(tmp_path)[0].set_index("code").loc["SYNTH.E", "close"] == 13
 
 
-def test_an_unreadable_first_session_watchlist_with_shares_was_still_open(tmp_path):
+@pytest.mark.parametrize("header", [["İŞLEM KODU", "BİLİNMEYEN"], ["GRUP KODU", *HEADER]])
+def test_an_unreadable_first_session_watchlist_with_shares_was_still_open(tmp_path, header):
     wb = Workbook()
     ws = wb.active
     ws.title = "N1- 1"
     ws.append(HEADER)
     ws.append([*AM, 10])
     ws = wb.create_sheet("W1- 1")
-    ws.append(["İŞLEM KODU", "BİLİNMEYEN"])
-    ws.append(["WATCH.E", 5])
+    ws.append(header)
+    ws.append([5, "WATCH.E", *PM[1:]] if len(header) > 2 else ["WATCH.E", 5])
     out = io.BytesIO()
     wb.save(out)
     save(tmp_path, 1, zip_bytes("b.xlsx", out.getvalue()))
