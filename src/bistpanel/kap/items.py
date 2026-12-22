@@ -391,7 +391,7 @@ _CASH_COMPONENT = re.compile(
     r"DURDURUL|SINIF|DIGER|ONCE|SATILMAK|DUZELT|MUTABAKAT|SERMAYE|OLUSAN|ODE(?:NEN|ME)|TAHSIL|(?<!NET )NAKIT (?:GIRISLERI|CIKISLARI)\b"
 )
 # Wording of a result, even where a component word stands beside it.
-_CASH_RESULT = re.compile(r"NET NAKIT|SAGLANAN|KAYNAKLANAN|KULLANILAN|ELDE EDILEN|OLUSAN")
+_CASH_RESULT = re.compile(r"GIRISLERI ?/? ?\( ?CIKISLARI|NET NAKIT|SAGLANAN|KAYNAKLANAN|KULLANILAN|ELDE EDILEN|OLUSAN")
 _CASH_PART = re.compile(r"DURDURUL|SINIF|DIGER|ONCE\b|ONCESI|SERMAYE")
 _CASH_HEADING_TOTAL = re.compile(rf"(?:A *[.)] *)?{_CFO_ACTIVITY} (?:NET )?NAKIT AKISLARI *:?")
 _NEXT_CASH_BLOCK = re.compile(r"(?P<ordinal>\(?(?:[BC]|II|III|2|3) *[-.)]+ *)?(?:YATIRIM|FINANSMAN) FAA?L")
@@ -411,7 +411,7 @@ def _final_operating_cash(section, labels, col, seed):
     if verified not in section or status not in section or not labels.str.fullmatch(seed, na=False).any():
         return None
     comparative = section[other] if other in section else pd.Series(np.nan, index=section.index)
-    totals, items = [], []  # (position, amount or None, strong, heading on top, component), (position, amount or None)
+    totals, items = [], []  # (position, amount or None, strong, heading on top, step), (position, amount or None)
     for at, (label, amount, state, beside) in enumerate(zip(labels, section[verified], section[status], comparative)):
         blank = state == "missing"
         usable = state == "ok" and pd.notna(amount)
@@ -427,16 +427,10 @@ def _final_operating_cash(section, labels, col, seed):
             named = bool(_OPERATING_NAME.search(label))
             # Only a heading with nothing above it is the total of what follows.
             on_top = not items and not totals and bool(_CASH_HEADING_TOTAL.fullmatch(label))
-            if part and any(t[2] for t in totals) and (_CASH_PART.search(label) or not _CASH_RESULT.search(label)):
-                items.append((at, amount if usable else None))  # a payment or step below a total moves it
-            else:
-                totals.append((at, amount if usable else None, named and not part, on_top, part))
+            step = part and bool(_CASH_PART.search(label) or not _CASH_RESULT.search(label))
+            totals.append((at, amount if usable else None, named and not part, on_top, step))
         elif not blank:
             items.append((at, amount if usable else None))
-    strong = [t for t in totals if t[2]]
-    if not strong or (len(totals) == 1 and strong[0][1] is None):
-        return None  # a single refused total has its own, more precise reason
-
     def between(low, high):
         amounts = [v for at, v in items if low < at < high]
         return None if any(v is None for v in amounts) else sum(amounts)
@@ -449,6 +443,20 @@ def _final_operating_cash(section, labels, col, seed):
         # Printed figures are rounded to the reporting unit.
         unit = 1000.0 if all(v % 1000 == 0 for v in (start[1], moved, goal)) else 1.0
         return abs(start[1] + moved - goal) <= min(2 * unit, max(2.0, 0.01 * max(abs(start[1]), abs(goal))))
+
+    # Below a total, a payment or partial step moves it, unless the rows already lead to that line.
+    kept = []
+    for total in totals:
+        if total[4] and any(t[2] for t in kept):
+            base = next((t for t in reversed(kept) if t[1] is not None), None)
+            if base is None or not leads(base, total[0], total[1]):
+                items.append(total[:2])
+                continue
+        kept.append(total)
+    totals = kept
+    strong = [t for t in totals if t[2]]
+    if not strong or (len(totals) == 1 and strong[0][1] is None):
+        return None  # a single refused total has its own, more precise reason
 
     first, end = strong[0], len(labels)
     later = [t for t in totals if t[0] > first[0]]
