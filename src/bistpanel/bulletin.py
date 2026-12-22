@@ -45,6 +45,8 @@ USER_AGENT = "bistpanel (academic research; low request rate)"
 COLUMNS = ["code", "date", "prev", "open", "low", "high", "close", "vwap", "value", "volume", "ca", "ref", "b100", "mkt", "zero_close", "session_issue", "vwap_source"]
 _NUMERIC = ["prev", "open", "low", "high", "close", "vwap", "daily_vwap", "value", "volume", "ref"]
 _MERGED = ["prev", "open", "low", "high", "value", "volume"]
+# The whole header: anything beside it ("... FİYATINA GÖRE DEĞİŞİM") is another figure.
+_PREVIOUS_CLOSE = re.compile(r"(?:BIR )?ONCEKI (?:GUN )?KAPANIS(?: FIYATI)?(?: \((?:TL|TRY|YTL)\))?[ :.*]*")
 _CODE = re.compile(r"^[A-Z0-9]{3,6}\.[A-Z]{1,2}$")
 _FILE_RE = re.compile(r"^thb(\d{8})([12])\.zip$")
 _TOTALS = {"", "TOPLAM", "ARA TOPLAM", "GENEL TOPLAM", "BULTEN TOPLAMI", "TOTAL", "SUBTOTAL", "GRAND TOTAL"}
@@ -439,7 +441,7 @@ def _map_columns(header: Iterable) -> dict[str, int]:
             continue
         if "KODU" in h and "code" not in m:
             m["code"] = j
-        elif "ONCEKI KAPANIS" in h:
+        elif _PREVIOUS_CLOSE.fullmatch(" ".join(h.split())):
             m["prev"] = j
         elif h.startswith("ACILIS FIYATI"):
             m["open"] = j
@@ -747,14 +749,14 @@ def _merge_excel_day(
 def _one_csv_day(files: list[pd.DataFrame], key: str) -> pd.DataFrame:
     """One row per instrument from the CSV files of a day, whatever their order.
 
-    Two files that contradict each other about an instrument give no reason to prefer one:
-    its row stays empty, marked ``file_conflict``.
+    Two files that differ about an instrument, be it a blank against a value, give no reason to
+    prefer one: its row stays empty, marked ``file_conflict``.
     """
     day = pd.concat(files, ignore_index=True)
     copies = day[day["code"].duplicated(keep=False)]
     if copies.empty:
         return day
-    differing = copies.groupby("code").nunique().gt(1).any(axis=1)
+    differing = copies.groupby("code").nunique(dropna=False).gt(1).any(axis=1)
     disputed = day["code"].isin(differing.index[differing])
     day = day.drop_duplicates("code").copy()
     if disputed.any():

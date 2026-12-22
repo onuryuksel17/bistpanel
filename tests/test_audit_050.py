@@ -108,6 +108,7 @@ def test_flows_with_their_own_interval_survive_a_foreign_balance_sheet():
     (None, "01.06.2012-30.11.2012", "01.01.2012-30.06.2012", True),  # one statement confirms the filing period
     (None, "01.04.2012-30.06.2012", None, True),  # another span with the same end says nothing against the date
     (None, "30.11.2012", None, True),
+    (None, "01.01.2011-30.06.2011", "30.06.2012", True),  # a plain end date confirms it as well
 ])
 def test_an_undated_balance_sheet_shares_the_end_of_all_flow_statements(own, income, cashflow, kept):
     with warnings.catch_warnings():
@@ -120,6 +121,12 @@ def test_an_undated_balance_sheet_shares_the_end_of_all_flow_statements(own, inc
 
 @pytest.mark.parametrize("name,under,period,kept", [
     ("Bilanço (31.08.2009)", (), None, False),
+    ("Bilanço (31.03.2009 - 31.12.2008)", (), None, True),  # two dates, no interval
+    ("Bilanço (31.12.2008 - 31.03.2009)", (), None, True),
+    ("Bilanço", ([["31 Mart 2009 - 31 Aralık 2008 Tarihli Bilanço"]]), None, True),
+    ("Bilanço", ([["31.03.2009"], ["31.12.2008"]]), None, True),
+    ("Bilanço (31.03.2009)", ([["31.12.2008 Tarihli Bilanço ile Karşılaştırmalı"]]), None, True),
+    ("Bilanço", (), ("31.03.2009 - 31.12.2008", None), True),
     ("Bilanço", ([["31.08.2009 Tarihli Bilanço"]]), None, False),
     ("Bilanço (31.03.2009 ve 31.12.2008)", (), None, True),
     ("Bilanço (31.12.2008)", (), ("31.03.2009", "31.12.2008"), True),  # a title left from the last filing
@@ -133,6 +140,50 @@ def test_a_date_in_the_balance_sheet_title_counts_where_the_column_has_none(name
 
 
 # ---------------------------------------------------------------- spans stated by a flow statement's own heading
+@pytest.mark.parametrize("said", ["Mart 2013", "31.Mart.2013", "31-3-2013", "2013/3", "03.2013", "31 03 2013", "Eylül 2012", "2013", "30092012", "30/09/2012"])
+def test_a_contradicting_date_counts_in_any_spelling(said):
+    with pytest.warns(UserWarning, match="another period"):
+        assert workbook("2012/6 Aylık", balance((said, None))).current.isna().all()
+
+
+@pytest.mark.parametrize("said", ["Haziran 2012", "30.Haziran.2012", "30-6-2012", "2012/6", "06.2012", "30 06 2012", "2012/2", "30062012", "2012/II"])
+def test_the_filing_month_counts_in_any_spelling(said):
+    assert workbook("2012/6 Aylık", balance((said, None))).current.tolist() == [900]
+
+
+def test_a_dated_title_keeps_its_balance_sheet_beside_a_stale_cash_flow():
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for name, income in (("Bilanço (30.06.2012)", "Gelir Tablosu"), ("Bilanço", "Gelir Tablosu (01.01.2012-30.06.2012)"), ("Bilanço", "Gelir Tablosu (6 Aylık)")):
+            d = workbook("2012/6 Aylık", balance(None, name=name), table(income, None, ["Hasılat", 300, 200]),
+                         table("Nakit Akış Tablosu", ("01.01.2011-30.06.2010", None), ["Amortisman", 41, 32]),
+                         table("Nakit Akış Tablosu", ("01.01.2011-30.06.2011", None), ["Amortisman", 41, 32]))
+            assert items.from_legacy(d).total_assets.item() == 900
+
+
+@pytest.mark.parametrize("lines", [
+    ["Cari Dönem: 01.01.2012 - 30.09.2012", "Karşılaştırmalı Dönem: 01.01.2011 - 30.09.2011"], ["01.01.2011 - 30.09.2011", "01.01.2012 - 30.09.2012"],
+    ["01.01.2012 - 30.09.2012 Dönemine Ait", "01.07.2012 - 30.09.2012 Dönemi"], ["9 Aylık", "3 Aylık"],
+    ["30.09.2012 - 30.09.2011"], ["30.09.2011 - 30.09.2012 Dönemleri"], ["30.09.2012 / 30.09.2011"], ["Eylül 2012 - Eylül 2011"], ["9 (Dokuz) Aylık"],
+    ["01.01.2012/30.09.2012"], ["Ocak 2012 - Eylül 2012"], ["01.01.2012 ile 30.09.2012 arası"], ["Bağımsız Denetimden Geçmemiş 01.01.2012 - 30.09.2012"],
+])
+@pytest.mark.parametrize("in_title", [False, True])
+@pytest.mark.parametrize("period", [None, ("GG.AA.YYYY", None), ("30.09.2012", "30.09.2011")])
+def test_a_heading_is_read_as_a_whole(lines, in_title, period):
+    name, under = (f"Gelir Tablosu ({lines[0]})", lines[1:]) if in_title else ("Gelir Tablosu", lines)
+    d = workbook("2012/9 Aylık", balance(("30.09.2012", None)), table(name, period, ["Hasılat", 300, 200], under=[[x] for x in under]))
+    assert items.from_legacy(d).ytd_revenue.item() == 300
+
+
+@pytest.mark.parametrize("line", ["Bağımsız Denetimden Geçmemiş 01.07.2012 - 30.09.2012", "(01.07.2012 - 30.09.2012) Konsolide", "01.07.2012/30.09.2012",
+                                  "01.07.2012 ile 30.09.2012 arası", "Temmuz 2012 - Eylül 2012", "3 (Üç) Aylık"])
+@pytest.mark.parametrize("title,evidence", [("2012/9 Aylık", "conflict"), ("2012/Yıllık", "conflict")])
+def test_another_span_beside_other_words_still_counts(line, title, evidence):
+    with pytest.warns(UserWarning, match="another period"):
+        d = workbook(title, table("Gelir Tablosu", None, ["Hasılat", 300, 200], under=[[line]]))
+    assert d.current.isna().all() and set(d.filing_period_evidence) == {evidence}
+
+
 OTHER_9M = ["01.07.2012 - 30.09.2012", "1 Temmuz - 30 Eylül 2012", "3 Aylık", "Temmuz - Eylül 2012", "01.07-30.09.2012", "Üç Aylık", "6 Aylık", "Yarı Yıllık",
             "01.01.2012 - 30.06.2012"]
 
@@ -239,6 +290,9 @@ TRADE, FINANCE, TOTAL = "TİCARİ FAALİYETLERDEN BRÜT KAR (ZARAR)", "FİNANS S
 def test_the_trading_subtotal_is_no_total_beside_a_financial_one():
     assert np.isnan(gross((TRADE, 80, 60), (FINANCE, 20, 10)))
     assert np.isnan(gross((TRADE, 80, 60), (FINANCE, 80, 10)))
+    assert np.isnan(gross((TRADE, 0, 0), (FINANCE, 80, 10)))
+    assert np.isnan(gross((TRADE, 0, 0), (FINANCE, 80, 10), (TOTAL, 0, 0)))
+    assert gross((TRADE, 0, 0), (FINANCE, 0, 0), (TOTAL, 0, 0)) == 0
     assert gross((TRADE, 80, 60)) == 80
     assert gross((TRADE, 80, 60), (FINANCE, 0, 0)) == 80
     assert gross((TRADE, 80, 60), (FINANCE, 0, 10)) == 80  # each column is judged on its own
@@ -272,6 +326,13 @@ def test_the_order_of_contradicting_filings_changes_nothing(rows, mode):
     for d, events in results[1:]:
         pd.testing.assert_frame_equal(d, results[0][0])
         assert str(events) == str(results[0][1])
+
+
+@pytest.mark.parametrize("mode", ["missing", "infer"])
+def test_a_single_disputed_quarter_is_no_evidence_of_an_unchanged_capital(mode):
+    for rows in ([(2021, 1, 100), (2021, 1, 200)], [(2021, 1, 200), (2021, 1, 100)]):
+        d, events = actions.adjust_firm(quotes(100, 50), capital(*rows), unverified_increases=mode)
+        assert pd.isna(d.ret.iloc[1]) and d.shares.isna().all() and len(events) == 1
 
 
 def test_equal_copies_of_a_quarter_are_no_dispute():
@@ -308,7 +369,8 @@ def pack(name, body):
     return out.getvalue()
 
 
-@pytest.mark.parametrize("extra", ["ÖNCEKİ KAPANIŞ FİYATINA GÖRE DEĞİŞİM (%)", "ÖNCEKİ KAPANIŞA GÖRE DEĞİŞİM", "% FARK (ÖNCEKİ KAPANIŞ)"])
+@pytest.mark.parametrize("extra", ["ÖNCEKİ KAPANIŞ FİYATINA GÖRE DEĞİŞİM (%)", "ÖNCEKİ KAPANIŞA GÖRE DEĞİŞİM", "% FARK (ÖNCEKİ KAPANIŞ)",
+                                   "ÖNCEKİ KAPANIŞA GÖRE DEĞİŞİKLİK", "ÖNCEKİ KAPANIŞA GÖRE DEĞ.", "ÖNCEKİ KAPANIŞA GÖRE ARTIŞ/AZALIŞ", "ÖNCEKİ KAPANIŞA GÖRE GETİRİ"])
 def test_a_change_against_the_previous_close_is_no_price(tmp_path, extra):
     for s, row in enumerate([[9.9, 10, 10, 10, 10, 100, 10, 10, 10, 1.01], [10, 11, 11, 11, 11, 110, 10, 11, 10.5, 10]], 1):
         (tmp_path / f"thb20110607{s}.zip").write_bytes(book(f"N{s}-1", row, extra))
@@ -356,6 +418,13 @@ def test_contradicting_csv_files_of_one_day_leave_only_the_disputed_share_empty(
     pd.testing.assert_frame_equal(one, other, check_like=True)
     assert one.loc["AAAA.E", ["prev", "close", "volume"]].isna().all() and one.loc["AAAA.E", "session_issue"] == "file_conflict"
     assert one.loc["BBBB.E", "close"] == 6 and one.loc["CCCC.E", "close"] == 2 and one.session_issue.notna().sum() == 1
+
+
+def test_a_blank_against_a_value_depends_on_no_file_order(tmp_path):
+    a, b = csv(("AAAA.E", 9, 10, 200), ("BBBB.E", 5, 6, 10)), csv(("AAAA.E", 9, "", 200), ("BBBB.E", 5, 6, 10))
+    one, other = csv_day(tmp_path, a, b), csv_day(tmp_path, b, a)
+    pd.testing.assert_frame_equal(one, other)
+    assert one.loc["AAAA.E", "session_issue"] == "file_conflict" and one.loc["BBBB.E", "close"] == 6
 
 
 def test_identical_csv_files_of_one_day_count_once(tmp_path):

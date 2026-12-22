@@ -369,6 +369,20 @@ def adjust_firm(
     warned_about_inference: set[str] = set()
     if len(it) and len(px):
         change_days: list[tuple] = []
+
+        def dispute(j: int, lo: pd.Timestamp) -> None:
+            # Any of the stated amounts may be the true one, so an increase and a reduction both may be.
+            nonlocal unresolved_disputes, unknown_shares
+            start, hi = lo - pd.offsets.QuarterEnd(1), it.qe.iloc[j] + pd.Timedelta(days=75)
+            touched = px.date.gt(start) & (px.date.le(hi) | previous_quote.lt(hi))
+            unresolved_disputes |= touched
+            unknown_shares |= px.date.gt(start) & px.date.le(hi)
+            note = (f"{_DISPUTED_CAPITAL}: candidate dates ({start.date()}, {hi.date()}]; "
+                    f"{int(touched.sum())} observed price row(s) affected; pass one filing per quarter")
+            log.append((label, str(it.qe.iloc[j].date()), np.nan, np.nan, note))
+
+        if len(stated_capital[0]) > 1:
+            dispute(0, it.qe.iloc[0] - pd.offsets.QuarterEnd(1))
         for j in range(1, len(it)):
             R = it.paid_in_capital.iloc[j] / it.paid_in_capital.iloc[j - 1]
             if j in confirmed:
@@ -391,15 +405,8 @@ def adjust_firm(
             lo = it.qe.iloc[j - 1]
             hi = it.qe.iloc[j] + pd.Timedelta(days=75)
             if len(stated_capital[j - 1]) > 1 or len(stated_capital[j]) > 1:
-                # Any of the stated amounts may be the true one, so an increase and a reduction both may be.
-                start = lo - pd.offsets.QuarterEnd(1)
-                touched = px.date.gt(start) & (px.date.le(hi) | previous_quote.lt(hi))
-                unresolved_disputes |= touched
-                unknown_shares |= px.date.gt(start) & px.date.le(hi)
+                dispute(j, lo)
                 change_days.append((it.qe.iloc[j], it.paid_in_capital.iloc[j]))
-                note = (f"{_DISPUTED_CAPITAL}: candidate dates ({start.date()}, {hi.date()}]; "
-                        f"{int(touched.sum())} observed price row(s) affected; pass one filing per quarter")
-                log.append((label, str(it.qe.iloc[j].date()), np.nan, np.nan, note))
                 continue
             if not np.isfinite(R):
                 continue
