@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 
 from .._text import ascii_upper, tr_number
+from .items import _DATE, _EVIDENCE, _flow_window, _header_key, _tl_observation
 
 SECTIONS = [
     ("balance", re.compile(r"^Finansal Durum Tablosu")),
@@ -30,10 +31,9 @@ FILE_NAME = re.compile(r"^(.+?)_(\d+)_(\d{4})_(\d)\.xls$")
 
 #: Output columns of :func:`parse_bytes`; optional local date evidence is appended.
 COLUMNS = ["section", "row", "label", "note", "current", "previous", "current_3m", "previous_3m",
-           "codes", "notification_id", "year", "quarter", "statement_type", "unit", "current_3m_start", "current_3m_end"]
+           "codes", "notification_id", "year", "quarter", "statement_type", "unit", "current_3m_start", "current_3m_end", "current_flow_interval", *_EVIDENCE]
 
 _TL = re.compile(r"(?:(1|BIN|1\.000|1000|MILYON|1\.000\.000|1000000) )?(?:TL|TRY|TURK LIRASI)")
-_DATE = r"(\d{2}\.\d{2}\.\d{4})"
 _CURRENT_RANGE = re.compile(rf"CARI DONEM {_DATE}\s*[-–—]\s*{_DATE}")
 _CURRENT_LABEL = re.compile(rf"CARI DONEM(?: {_DATE}(?:\s*[-–—]\s*{_DATE})?)?")
 
@@ -66,6 +66,22 @@ def _cells(td):
     return [re.sub(r"\s+", " ", " ".join(x.itertext())).strip() if not x.xpath(".//table") else "" for x in td]
 
 
+def _metadata(cells, name):
+    # Leading blank physical cells may indent a declaration. Never search arbitrary
+    # text or accept a value after a different, nonempty leading label.
+    first = next((i for i, v in enumerate(cells) if v), None)
+    if first is None:
+        return None
+    raw = cells[first].strip()
+    key, colon, inline = raw.partition(":")
+    if _header_key(key) == name:
+        return [name, *([inline.strip()] if colon and inline.strip() else []), *cells[first + 1:]]
+    folded = _header_key(raw)
+    if folded.startswith(name + " "):
+        return [name, folded[len(name):].strip(), *cells[first + 1:]]
+    return None
+
+
 def _preamble(table):
     """Only an immediately adjacent, unit-row-only sibling can preface a title."""
     prev = table.getprevious()
@@ -75,7 +91,8 @@ def _preamble(table):
     if len(rows) != 1 or [s.strip() for s in prev.itertext() if s.strip()] != [s.strip() for s in rows[0].itertext() if s.strip()]:
         return []
     c = _cells(rows[0].xpath("./td|./th"))
-    return [_unit(c)] if c and c[0] == "Sunum Para Birimi" else []
+    decl = _metadata(c, "SUNUM PARA BIRIMI")
+    return [_unit(decl)] if decl is not None else []
 
 
 def _quarter_window(c, flat):
@@ -115,6 +132,12 @@ class _Section:
     """Buffer just one section so a contradiction cannot leave half of it verified."""
     name: str | None = None
     fallback: float = np.nan
+    fallback_proven: bool = False
+    periods_proven: bool = True
+    current_ytd: bool = True
+    previous_ytd: bool = True
+    current_flow_interval: str | None = None
+    quarter_roles: bool = True
     declarations: list = field(default_factory=list)
     windows: list = field(default_factory=list)
     rows: list = field(default_factory=list)
@@ -126,13 +149,30 @@ class _Section:
         window = _unique(self.windows, None)
         for i, label, note, values, flat, width in self.rows:
             # No local title, folded amount columns or a conflicting declaration: keep the line, not an invented TL value.
-            unit = scale if self.name is not None and flat else np.nan
+            unit = scale if self.name is not None and flat and self.periods_proven else np.nan
             amounts = [v * unit for v in values]
+            if not self.current_ytd:
+                amounts[0] = np.nan
+            if not self.previous_ytd:
+                amounts[1] = np.nan
+            if not self.quarter_roles:
+                amounts[2:] = [np.nan, np.nan]
             dates = window[1:] if window and window[0] == width and np.isfinite(amounts[2]) else (None, None)
-            yield self.name, i, label, note, *amounts, unit, *dates
+            # In multi-table filings the strict A1 totals require a local declaration.
+            # A0 still reports the four ordinary amounts with the established table default.
+            proven = np.isfinite(unit) and (bool(self.declarations) or self.fallback_proven)
+            cur = _tl_observation(values[0], amounts[0], proven)
+            prev = _tl_observation(values[1], amounts[1], proven)
+            # Never certify a contradictory explicit current/previous role or YTD interval.
+            if not (self.periods_proven and self.current_ytd) and not np.isnan(values[0]):
+                cur = (np.nan, "unverified_period")
+            if not (self.periods_proven and self.previous_ytd) and not np.isnan(values[1]):
+                prev = (np.nan, "unverified_period")
+            interval = self.current_flow_interval if self.current_ytd and np.isfinite(amounts[0]) else None
+            yield self.name, i, label, note, *amounts, unit, *dates, interval, *cur, *prev
 
 
-def _table_rows(table, records):
+def _table_rows(table, records, *, single_table, year, quarter):
     pending = _preamble(table)
     can_default = not pending
     default = np.nan
@@ -143,15 +183,16 @@ def _table_rows(table, records):
         # A preceding rowspan changes the physical positions even on rows with no span attribute of their own.
         flat = not spanning and all(cell.get(a, "1") == "1" for cell in td for a in ("rowspan", "colspan"))
         spanning = max(0, spanning - 1, _remaining_span(td, len(records)))
-        if c[0] == "Sunum Para Birimi":
-            scale = _unit(c)
+        declaration = _metadata(c, "SUNUM PARA BIRIMI")
+        if declaration is not None:
+            scale = _unit(declaration)
             if has_title and not section.rows:
                 section.declarations.append(scale)
                 if scale != default:
                     default = np.nan
             else:
                 pending.append(scale)
-                if has_title:  # a section-specific change ends any leading table default for future sections
+                if has_title and scale != default:  # a section-specific change ends any leading table default for future sections
                     default = np.nan
             continue
         if len(c) == 2 and not c[0] and c[1]:
@@ -161,14 +202,33 @@ def _table_rows(table, records):
                 default = _unique(pending, np.nan)
             if name is None:  # an unfamiliar title is not proof of the old section
                 default = np.nan
-            section = _Section(name, default, pending)
+            section = _Section(name=name, fallback=default, fallback_proven=single_table, declarations=pending)
             pending = []
             has_title = True
             continue
-        if len(c) < 5 or c[0]:
-            continue
-        if ascii_upper(c[1]) == "KALEM" or any(ascii_upper(x).startswith(("CARI DONEM", "ONCEKI DONEM")) for x in c[3:]):
+        # Merged cells can shorten a period header below five physical cells.
+        # Detect it before the shape filter so an explicitly reversed role never looks absent.
+        keys = [_header_key(x) for x in c]
+        header = "KALEM" in keys[:2] or any(x in {"CARI", "ONCEKI"} or re.match(r"(?:CARI|ONCEKI) DONEM(?: |:|$)", x) for x in keys[2:])
+        if header:
+            roles = keys[3:]
+            ordered = (flat and not c[0] and 2 <= len(roles) <= 4 and re.match(r"CARI DONEM(?: |$)", roles[0])
+                       and re.match(r"ONCEKI DONEM(?: |$)", roles[1]))
+            if not ordered:
+                section.periods_proven = False
+            else:
+                if len(roles) >= 3 and (not re.match(r"CARI DONEM(?: |$)", roles[2]) or
+                                        (len(roles) == 4 and not re.match(r"ONCEKI DONEM(?: |$)", roles[3]))):
+                    section.quarter_roles = False
+                if section.name in {"income", "cashflow"}:
+                    valid, explicit = _flow_window(roles[0], "CARI", year, quarter)
+                    section.current_ytd &= valid
+                    section.previous_ytd &= _flow_window(roles[1], "ONCEKI", year - 1, quarter)[0]
+                    if explicit and not section.rows:
+                        section.current_flow_interval = explicit
             section.windows.append(_quarter_window(c, flat) if not section.rows else None)
+            continue
+        if len(c) < 5 or c[0]:
             continue
         if not c[1]:
             continue
@@ -177,7 +237,10 @@ def _table_rows(table, records):
             continue  # a nonnumeric grouping row is not a data run or a unit boundary
         if pending:
             if has_title:
-                section.declarations.append(np.nan)  # unit between data runs without a new title: owner ambiguous
+                prior = _unique(section.declarations, np.nan) if section.declarations else section.fallback
+                if not np.isfinite(prior) or any(x != prior for x in pending):
+                    # A genuinely changed or unproved declaration between data runs has no unambiguous owner.
+                    section.declarations.append(np.nan)
             pending = []
         if not has_title:
             can_default = False  # no preamble can jump over an intervening amount
@@ -193,7 +256,7 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
     section, not the previous one's amounts. A headingless continuation, unknown
     currency/scale, or ambiguous section remains unverified. An isolated one-row
     unit preamble may also govern the *first* title of its adjacent sibling only.
-    The optional ISO dates require an unmerged, local current-quarter column header;
+    The optional YTD interval and ISO quarter dates require an unmerged, local column header;
     downstream users must still check its dates against the requested fiscal period.
     """
     import lxml.html
@@ -215,21 +278,28 @@ def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
             continue
         c = _cells(td)
         tables[table].append((i, c, td))
-        if c[0] == "Finansal Tablo Niteliği":
-            for value in c[1:]:
+        scope = _metadata(c, "FINANSAL TABLO NITELIGI")
+        if scope is not None:
+            for value in scope[1:]:
                 if value:
-                    statement_types.setdefault(ascii_upper(value), value)
-    rows = [r for table, records in tables.items() for r in _table_rows(table, records)]
-    d = pd.DataFrame(rows, columns=COLUMNS[:8] + COLUMNS[-3:]).sort_values("row", ignore_index=True)
+                    statement_types.setdefault(_header_key(value), value)
+    single_table = len(doc.xpath("descendant-or-self::table")) == 1
+    year, quarter = int(m.group(3)), int(m.group(4))
+    rows = [r for table, records in tables.items() for r in _table_rows(table, records, single_table=single_table, year=year, quarter=quarter)]
+    local = ["unit", "current_3m_start", "current_3m_end", "current_flow_interval", *_EVIDENCE]
+    d = pd.DataFrame(rows, columns=COLUMNS[:8] + local).sort_values("row", ignore_index=True)
     d["codes"] = m.group(1)
     d["notification_id"] = int(m.group(2))
-    d["year"] = int(m.group(3))
-    d["quarter"] = int(m.group(4))
+    d["year"] = year
+    d["quarter"] = quarter
     d["statement_type"] = next(iter(statement_types.values()), None)
     if len(statement_types) > 1:
         # The one-row-per-filing items API cannot represent these scopes as one statement.
         warnings.warn("conflicting statement types in HTML filing; amounts and units withheld", UserWarning, stacklevel=2)
         d["statement_type"] = None
         d[COLUMNS[4:8] + ["unit"]] = np.nan
-        d[["current_3m_start", "current_3m_end"]] = None
+        d[["current_3m_start", "current_3m_end", "current_flow_interval"]] = None
+        for amount, status in zip(_EVIDENCE[::2], _EVIDENCE[1::2]):
+            d[amount] = np.nan
+            d.loc[d[status].ne("missing"), status] = "unverified_unit"
     return d[COLUMNS]

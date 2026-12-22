@@ -11,13 +11,98 @@ easiest ways to contribute: see CONTRIBUTING.md.
 from __future__ import annotations
 
 import re
+import unicodedata
 import warnings
+from calendar import monthrange
+from datetime import date
 from numbers import Integral, Real
 
 import numpy as np
 import pandas as pd
 
 from .._text import ascii_upper, norm_label
+
+
+def _header_key(value):
+    """Compare supported Turkish template labels without case/composition artifacts."""
+    return ascii_upper(unicodedata.normalize("NFC", str(value)))
+
+
+_DATE = r"(\d{2}\.\d{2}\.\d{4})"
+_FLOW_LABEL = re.compile(r"(CARI|ONCEKI) DONEM(?: (.*))?")
+_FLOW_MONTHS = {
+    "OCAK": 1, "SUBAT": 2, "MART": 3, "NISAN": 4, "MAYIS": 5, "HAZIRAN": 6,
+    "TEMMUZ": 7, "AGUSTOS": 8, "EYLUL": 9, "EKIM": 10, "KASIM": 11, "ARALIK": 12,
+}
+_FLOW_MONTH_NAME = "|".join(_FLOW_MONTHS)
+_NUMERIC_FLOW_DATE = r"(?:\d{8}|\d{1,2}\s*[./]\s*\d{1,2}(?:\s*[./]\s*\d{4})?)"
+_TEXT_FLOW_DATE = rf"\d{{1,2}}\s+(?:{_FLOW_MONTH_NAME})\s+\d{{4}}"
+_FLOW_DATE_TOKEN = rf"(?:{_NUMERIC_FLOW_DATE}|{_TEXT_FLOW_DATE})"
+_FLOW_RANGE = re.compile(rf"(?P<start>{_FLOW_DATE_TOKEN})\s*[-–—/]\s*(?P<end>{_FLOW_DATE_TOKEN})")
+
+
+def _flow_date(value, default_year=None):
+    """Parse one complete date token; only a range start may inherit its end's year."""
+    text = _header_key(value)
+    match = re.fullmatch(r"(\d{2})(\d{2})(\d{4})", text)
+    if match:
+        day, month, year = (int(part) for part in match.groups())
+    else:
+        match = re.fullmatch(r"(\d{1,2})\s*[./]\s*(\d{1,2})(?:\s*[./]\s*(\d{4}))?", text)
+        if match:
+            day, month = int(match[1]), int(match[2])
+            if match[3] is None and default_year is None:
+                return None
+            year = int(match[3] or default_year)
+        else:
+            match = re.fullmatch(rf"(\d{{1,2}})\s+({_FLOW_MONTH_NAME})\s+(\d{{4}})", text)
+            if not match:
+                return None
+            day, month, year = int(match[1]), _FLOW_MONTHS[match[2]], int(match[3])
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _flow_window(label, role, year, quarter):
+    """Return (not contradictory, explicit interval) for one calendar YTD column.
+
+    Numeric separators, compact dates and Turkish month names are presentation variants,
+    not permission to ignore a contradictory start/end or an incomplete two-digit year.
+    """
+    match = _FLOW_LABEL.fullmatch(_header_key(label))
+    if not match or match[1] != role or not year or not quarter or not 1 <= quarter <= 4 or not 1 <= year <= 9999:
+        return False, None
+    if not match[2]:
+        return True, None  # ordinal template header: no evidence of a twelve-month span
+    year, quarter = int(year), int(quarter)
+    expected_end = date(year, 3 * quarter, monthrange(year, 3 * quarter)[1])
+    # Some workbooks retain the date separator after a yearless start: 01.01.-30.06.2009.
+    period = re.sub(r"(?<=\d)[./](?=\s*[-–—])", "", match[2])
+    interval = _FLOW_RANGE.fullmatch(period)
+    if interval:
+        end = _flow_date(interval["end"])
+        start = _flow_date(interval["start"], end.year) if end else None
+        ok = start == date(year, 1, 1) and end == expected_end
+        return ok, f"{start.isoformat()}/{end.isoformat()}" if ok else None
+    return _flow_date(period) == expected_end, None
+
+
+# Additional evidence for strict reported totals, not a second currency converter.
+_EVIDENCE = ["verified_current_tl", "current_tl_status", "verified_previous_tl", "previous_tl_status"]
+
+
+def _tl_observation(raw, normalized, proven):
+    """Describe an A0 parser amount; a zero is not exempt from the proof requirement."""
+    if np.isnan(raw):
+        return np.nan, "missing"
+    if not proven:
+        return np.nan, "unverified_unit"
+    if not np.isfinite(normalized):
+        return np.nan, "nonfinite"
+    return normalized, "ok"
+
 
 #: Standard items and their meaning. Keys starting with ``ytd_`` are year-to-date flows.
 ITEMS: dict[str, str] = {
@@ -40,6 +125,8 @@ ITEMS: dict[str, str] = {
     "ppe": "Maddi duran varlıklar / property, plant and equipment",
     "intangibles": "Maddi olmayan duran varlıklar / intangible assets",
     "ytd_revenue": "Hasılat / revenue",
+    "ytd_operating_profit": "Esas faaliyet karı (zararı) / operating profit or loss",
+    "ytd_cfo": "İşletme faaliyetlerinden nakit akışları / cash flow from operating activities",
     "ytd_gross_profit": "Brüt kar / gross profit",
     "ytd_pretax_income": "Sürdürülen faaliyetler vergi öncesi karı / pre-tax income",
     "ytd_net_income_parent": "Ana ortaklık payları / net income attributable to parent",
@@ -57,6 +144,7 @@ _SHORT = {  # internal short names used by the matching rules -> public names
     "stdebt": "st_debt", "ltdebt": "lt_debt", "taxp": "tax_payable", "oz": "parent_equity",
     "toz": "total_equity", "mi": "minority_interest", "re1": "retained_earnings", "re2": "net_income_bs",
     "ps": "paid_in_capital", "ppe": "ppe", "intg": "intangibles", "c_sat": "ytd_revenue",
+    "c_op": "ytd_operating_profit", "c_cfo": "ytd_cfo",
     "c_bk": "ytd_gross_profit", "c_pt": "ytd_pretax_income", "c_nk": "ytd_net_income_parent",
     "c_nkt": "ytd_net_income", "c_fi": "ytd_fin_income", "c_fe": "ytd_fin_expense",
     "c_dp": "ytd_depreciation", "c_wc": "ytd_wc_change", "c_capex": "ytd_capex", "c_div": "ytd_dividends_paid",
@@ -154,6 +242,69 @@ def _first(d, rx, col, after=None, before=None):
     return m[col].iloc[0] if len(m) else np.nan
 
 
+# Full-label matches, not "contains": finance-before-tax, operating cash before
+# interest/tax, notes and investing subtotals are different financial measures.
+_BIPOLAR = r" *(?:\( *ZARARI *\)|/ *ZARARI)"
+# One numeric note, not an arbitrary parenthesis, year or qualifying subtitle.
+_NOTE_DIGITS = r"[1-9][0-9]{0,2}"
+_NOTE_NO = rf"(?:(?:DIPNOT|NOT) *:? *)?{_NOTE_DIGITS}"
+_SUP_NOTE = r"[¹²³⁴⁵⁶⁷⁸⁹][⁰¹²³⁴⁵⁶⁷⁸⁹]{0,2}"
+_OP_NOTE = rf"(?: +{_NOTE_NO}| *\[ *{_NOTE_NO} *\]| *\( *{_NOTE_NO} *\)| *{_SUP_NOTE})"
+# HTML flattens <sup>3</sup> to a separate token; a workbook may retain ³.
+# Match only one 1–3 digit marker after a colon, never a year or a qualifier.
+_OP_END = rf"(?:{_OP_NOTE}? *:?| *:(?: +{_NOTE_DIGITS}| *{_SUP_NOTE}))"
+_OPERATING_PROFIT = re.compile(
+    rf"ESAS FAALIYET (?:KARI(?:{_BIPOLAR})?|(?P<loss_only>ZARARI)){_OP_END}"
+    rf"|FAALIYET KARI{_BIPOLAR}"  # preserve the old bipolar spelling; no new legacy aliases
+)
+_CFO = re.compile(r"(?:A[.)] *)?ISLETME FAALIYETLERINDEN (?:NAKIT AKISLARI|(?:KAYNAKLANAN|SAGLANAN) NET NAKIT)")
+
+
+def _reported_total(section, pattern, col, item):
+    if section.empty:
+        return np.nan
+    # Do not strip leading sub-item markers. Remember which exact total was a
+    # loss-only label: an unsigned positive magnitude cannot establish a sign.
+    def label_kind(label):
+        m = pattern.fullmatch(_header_key(label).replace("Â", "A"))
+        return None if m is None else (m.lastgroup or "signed")
+
+    kinds = section.label.map(label_kind)
+    selected = kinds.notna()
+    matched = section.loc[selected].assign(total_kind=kinds[selected])
+    if matched.empty:
+        return np.nan
+    verified, status = f"verified_{col}_tl", f"{col}_tl_status"
+    if verified not in matched or status not in matched:
+        reason = "no explicit TL-unit evidence; reparse original statement"
+    else:
+        if not matched[status].isin(["ok", "missing"]).all():
+            reason = "unverified unit or period, or conflicting/nonfinite reported total"
+        else:
+            ok_rows = matched[matched[status].eq("ok")]
+            non_ok_values = matched.loc[matched[status].ne("ok"), verified].dropna()
+            if not non_ok_values.empty:
+                reason = "inconsistent unit status for reported total"
+            elif ok_rows.empty:
+                return np.nan
+            elif not ok_rows[verified].map(lambda v: isinstance(v, Real) and not isinstance(v, (bool, np.bool_)) and np.isfinite(v)).all():
+                reason = "inconsistent ok status with missing or nonfinite value"
+            else:
+                values = ok_rows[verified].unique()
+                if len(values) != 1:
+                    reason = "conflicting reported total"
+                elif values[0] > 0 and ok_rows.total_kind.eq("loss_only").any():
+                    reason = "ambiguous sign for positive amount on loss-only label"
+                else:
+                    return values[0]
+    # A batch user needs to find the filing, without logging its values or local file paths.
+    keys = ("codes", "notification_id") if "notification_id" in section else ("code", "year", "quarter")
+    origin = ", ".join(f"{key}={section[key].iloc[0]}" for key in keys if key in section)
+    where = f" ({origin})" if origin else ""
+    warnings.warn(f"{item}{where}: {reason} ({col}); left missing", UserWarning, stacklevel=3)
+    return np.nan
+
+
 def _rowpos(d, rx):
     m = d[d.k.str.contains(rx, regex=True)]
     return m.row.iloc[0] if len(m) else None
@@ -203,6 +354,11 @@ def _extract_short(bil: pd.DataFrame, gel: pd.DataFrame, nak: pd.DataFrame, col:
     o["ps"] = _first(bil, r"^Ödenmiş Sermaye$|^Sermaye$", col)
     o["ppe"] = _first(bil, r"^Maddi Duran Varlıklar$", col)
     o["intg"] = _first(bil, r"^Maddi Olmayan Duran Varlıklar$", col)
+    # A separate OCI statement is not a second P&L; some legacy filings have
+    # only one combined comprehensive-income statement.
+    pnl = gel[gel.section == "income"]
+    o["c_op"] = _reported_total(pnl if not pnl.empty else gel, _OPERATING_PROFIT, col, "ytd_operating_profit")
+    o["c_cfo"] = _reported_total(nak, _CFO, col, "ytd_cfo")
     # income statement (YTD)
     o["c_sat"] = _first(gel, _REVENUE, col)
     o["c_bk"] = _first(gel, r"^BRÜT KAR", col)
@@ -210,8 +366,9 @@ def _extract_short(bil: pd.DataFrame, gel: pd.DataFrame, nak: pd.DataFrame, col:
         o["c_bk"] = _first(gel, r"^Ticari Faaliyetlerden Brüt Kar|^TİCARİ FAALİYETLERDEN BRÜT KAR", col)
     o["c_pt"] = _first(gel, r"^SÜRDÜRÜLEN FAALİYETLER VERGİ ÖNCESİ", col)
     o["c_nkt"] = _first(gel, r"^DÖNEM KARI", col)
-    pdag = _rowpos(gel, r"^Dönem Kar(ı|ının).*Dağılımı")
-    o["c_nk"] = _first(gel, r"^Ana Ortaklık Payları$", col, after=pdag)
+    pdag = _rowpos(pnl, r"^Dönem Kar(ı|ının).*Dağılımı")
+    # OCI's "Toplam Kapsamlı Gelirin Dağılımı" is a different measure, never a fallback for P&L parent income.
+    o["c_nk"] = _first(pnl, r"^Ana Ortaklık Payları$", col, after=pdag)
     o["c_fi"] = _first(gel, r"^(Esas Faaliyet Dışı Finansal Gelirler|Finansman Gelirleri|Finansal Gelirler|Finansman Geliri)( \(\+\))?$", col)
     o["c_fe"] = _first(gel, r"^(Esas Faaliyet Dışı Finansal Giderler|Finansman Giderleri|Finansal Giderler)( \(-\))?$", col)
     # cash flow (YTD)
@@ -239,6 +396,10 @@ def extract(lines: pd.DataFrame, value_col: str = "current") -> dict[str, float]
 
     ``lines`` needs the columns ``section``, ``row``, ``label`` and ``value_col``
     (as produced by :func:`bistpanel.kap.legacy.parse_bytes` or :func:`bistpanel.kap.html.parse_bytes`).
+    Operating profit and operating cash flow also require the explicit TL-unit
+    evidence produced by the parsers; reparse older long tables for those items.
+    The operating total retains the reported sign. A positive number on a loss-only
+    label or conflicting signed totals gives a warning and a missing value.
     """
     d = lines.sort_values("row").assign(k=lines["label"].map(norm_label).astype(str))
     bil = d[d.section == "balance"]
@@ -296,6 +457,8 @@ def from_legacy(long: pd.DataFrame, include_2008: bool = True) -> pd.DataFrame:
             raise ValueError(f"invalid legacy filing period for {f}")
         base = dict(code=r.code, year=year, quarter=q, source="kap_legacy",
                     published=r.published, statement_type=r.statement_type, source_file=f)
+        if q == 4 and "period" in d and d.period.map(_header_key).isin(["YILLIK", "12 AYLIK"]).all():
+            base.update(period_start=f"{year:04d}-01-01", period_end=f"{year:04d}-12-31")
         out.append({**base, **extract(d, "current")})
         if include_2008 and int(r.year) == 2009 and int(r.quarter) == 1:
             prev = extract(d, "previous")
@@ -326,12 +489,18 @@ def from_html(long: pd.DataFrame) -> pd.DataFrame:
     if long[keys].drop_duplicates().duplicated("notification_id").any():
         raise ValueError("one HTML notification has conflicting company or period")
     for (codes, nid, y, q), d in long.groupby(keys, sort=False):
-        if d.statement_type.nunique(dropna=False) != 1:
+        if d.statement_type.map(lambda v: _header_key(v) if isinstance(v, str) else v).nunique(dropna=False) != 1:
             raise ValueError(f"mixed statement_type within HTML notification {nid}")
         _unique_rows(d)
         base = dict(code=codes, year=int(y), quarter=int(q), source="kap_html", published="",
                     statement_type=d.statement_type.iloc[0], source_file=f"{codes}_{nid}", notification_id=int(nid))
         fields = extract(d.reset_index(drop=True), "current")
+        if q == 4 and "current_flow_interval" in d:
+            # A dated income statement cannot certify an undated cash-flow statement or vice versa.
+            for section in ("income", "cashflow"):
+                used = d.loc[d.section.eq(section) & d.current.notna(), "current_flow_interval"]
+                expected = f"{y:04d}-01-01/{y:04d}-12-31"
+                base[f"fy_{section}_interval"] = expected if len(used) and used.fillna("").eq(expected).all() else None
         # current_3m without its actual table/section header dates is not a verified
         # interval. Pass the two dates together with a unique, directly reported amount.
         income = d.loc[d.section.eq("income")]
