@@ -68,7 +68,7 @@ def test_date_only_evidence_never_opens_at_midnight_or_before_its_reported_day()
     with pytest.raises(ValueError, match="timestamp"):
         panel.filings_as_of(data, {}, "2024-06-25T12:00:00")
     assert panel.filings_as_of(data, {}, "2024-06-25T23:59:59", allow_estimated_publication=True).empty
-    assert panel.filings_as_of(data, {}, "2024-06-26T00:00:00", allow_estimated_publication=True).publication_date_source.item() == "estimate"
+    assert panel.filings_as_of(data, {}, "2024-06-26T00:00:00", allow_estimated_publication=True).publication_date_source.item() == "date_only"
     with pytest.raises(ValueError, match="contradict"):
         panel.filings_as_of(data, {41: "2024-05-30T19:00:00"}, "2024-06-12T12:00:00")
 
@@ -170,7 +170,7 @@ def test_tz_conversion_cannot_turn_a_display_day_into_proof_of_an_intraday_relea
         with pytest.raises(ValueError, match="timestamp"):
             helper(data, {}, "2024-06-25T10:00:00+03:00")
         assert helper(data, {}, "2024-06-25T23:59:59+03:00", allow_estimated_publication=True).empty
-        assert helper(data, {}, "2024-06-26T00:00:00+03:00", allow_estimated_publication=True).publication_date_source.item() == "estimate"
+        assert helper(data, {}, "2024-06-26T00:00:00+03:00", allow_estimated_publication=True).publication_date_source.item() == "date_only"
         actual = day  # Independent evidence for this same instant, including true civil midnight.
         assert helper(data.assign(published_at=actual), {}, actual).published_at.item() == actual
         assert helper(data, {41: actual}, actual).published_at.item() == actual
