@@ -405,7 +405,7 @@ def _final_operating_cash(section, labels, col):
     comparative = section[other] if other in section else pd.Series(np.nan, index=section.index)
     value = heading = final = None
     bridge = 0.0
-    rival = unreadable = False
+    rival = unreadable = broken = False
     for label, amount, state, beside in zip(labels, section[verified], section[status], comparative):
         blank = state == "missing"
         refused = not blank and (state != "ok" or pd.isna(amount))
@@ -425,7 +425,7 @@ def _final_operating_cash(section, labels, col):
                 value = amount
             continue
         if total and (refused or (blank and pd.notna(beside) and beside != 0)):
-            rival, unreadable, final = True, True, None  # the total is there, but not for this column
+            rival, unreadable, broken, final = True, True, True, None  # the total is there, but not for this column
         elif blank:
             continue
         elif refused:
@@ -440,10 +440,11 @@ def _final_operating_cash(section, labels, col):
             unit = 1000.0 if all(v % 1000 == 0 for v in (value, bridge, amount)) else 1.0
             slack = min(2 * unit, max(2.0, 0.01 * max(abs(value), abs(amount))))
             final = amount if not unreadable and bridge != 0 and abs(value + bridge - amount) <= slack else None
-            value, bridge, unreadable = amount, 0.0, final is None
-    if not rival or (heading is not None and final == heading):
+            broken |= final is None
+            value, bridge, unreadable = amount, 0.0, False
+    if not rival:
         return None
-    if final is not None and heading is None:
+    if final is not None and (final == heading if heading is not None else not broken):
         return final
     if heading is not None and final is None:
         return None  # components in no recognizable order below a stated total
