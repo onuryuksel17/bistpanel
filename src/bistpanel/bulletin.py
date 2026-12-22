@@ -734,7 +734,9 @@ def _merge_excel_day(
             rec["vwap"], rec["vwap_source"] = official, "official"
         elif compute_missing_vwap and day < _DAILY_AOF_START:
             average = _computed_vwap(live, rec["value"], rec["volume"])
-            if _finite_pos(average):
+            # An average of trades lies between the day's extremes; the session check allows a price step.
+            inside = _finite_pos(rec["low"]) and _finite_pos(rec["high"]) and rec["low"] - 0.005 <= average <= rec["high"] + 0.005
+            if inside:
                 rec["vwap"], rec["vwap_source"] = average, "computed"
     return pd.DataFrame(records)
 

@@ -596,6 +596,13 @@ def test_computed_vwap_needs_every_session_to_reproduce_its_own_average(tmp_path
     assert (row.vwap_source == "computed") if ok else (pd.isna(row.vwap) and pd.isna(row.vwap_source))
 
 
+def test_computed_vwap_outside_the_day_range_is_withheld(tmp_path):
+    am = ["SYNTH.E", 1.42, 1.42, 1.41, 1.42, 1.42, 140.2, 100, 1.41]
+    pm = ["SYNTH.E", 1.42, 1.42, 1.41, 1.43, 1.42, 140.2, 100, 1.41]
+    row = pair(tmp_path, am, pm)
+    assert pd.isna(row.vwap) and pd.isna(row.vwap_source) and row.low == 1.41 and pd.isna(row.session_issue)
+
+
 @pytest.mark.parametrize("day,source", [("20100429", "computed"), ("20100430", None), ("20120914", None)])
 def test_computed_vwap_ends_where_the_official_column_starts(tmp_path, day, source):
     row = pair(tmp_path, AM, PM[:-1], day)
