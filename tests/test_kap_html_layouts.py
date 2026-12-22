@@ -358,3 +358,95 @@ def test_tur2_medium_equivalent_scope_alias_preserved_and_real_conflict_rejected
     with pytest.warns(UserWarning, match="conflicting statement types"):
         bad = _parse(doc, expected)
     assert bad[AMOUNTS + ["verified_current_tl", "verified_previous_tl"]].isna().all().all()
+
+
+@pytest.mark.parametrize("existing_parent", [False, True])
+@pytest.mark.parametrize("geometry", ["inner_padding", "decorative_sibling", "extra_panel_class", "text_only"])
+def test_tur3_b3_malformed_nested_oci_panel_still_closes_pl_allocation(geometry, existing_parent):
+    from copy import deepcopy
+
+    data, expected = _case("B24-T-k")
+    doc = lxml.html.fromstring(data)
+    b = doc.xpath("//body/table[contains(@class,'financial-table')]")[1].find("tbody")
+    pl = deepcopy(b[1])
+    pl[1].xpath(".//td[1]/div")[0].text = "Dönem Kârının (Zararının) Dağılımı"
+    oci = deepcopy(b[1])
+    oci[1].xpath(".//td[1]/div")[0].text = "Toplam Kapsamlı Gelirin Dağılımı"
+    if geometry == "inner_padding":
+        inner_row = oci[1][0].find("tbody/tr")
+        while len(inner_row) < 6:
+            inner_row.append(lxml.html.fromstring("<td/>"))
+    elif geometry == "decorative_sibling":
+        oci[1].append(lxml.html.fromstring('<span aria-hidden="true"/>'))
+    elif geometry == "extra_panel_class":
+        oci[1][0].set("class", "taxonomy-title-panel-decorated")
+    elif geometry == "text_only":
+        oci[1].remove(oci[1][0])
+        oci[1].text = "Toplam Kapsamlı Gelirin Dağılımı"
+
+    def make_owner(cur, prev):
+        row = deepcopy(b[2])
+        row[1].xpath(".//td[1]/div")[0].text = "Ana Ortaklık Payları"
+        for cell, val in zip(row[3:], (cur, prev, None, None)):
+            cell.xpath(".//div[not(div)]")[0].text = None if val is None else str(val)
+        return row
+
+    b.append(pl)
+    if existing_parent:
+        b.append(make_owner(42, 32))
+    b.extend((oci, make_owner(91, 81)))
+
+    lines = _parse(doc, expected)
+    assert items.extract(lines)["total_assets"] == expected["items"]["total_assets"]
+    cur = items.extract(lines, "current")["ytd_net_income_parent"]
+    prev = items.extract(lines, "previous")["ytd_net_income_parent"]
+    if existing_parent:
+        assert (cur, prev) == (42.0, 32.0)
+    else:
+        assert pd.isna(cur) and pd.isna(prev)
+
+
+@pytest.mark.parametrize("different_proof", [False, True])
+def test_tur3_b2_duplicate_copy_order_independent_for_distribution_region_proof(different_proof):
+    from copy import deepcopy
+
+    observations = []
+    for malformed_first in (False, True):
+        data, expected = _case("B24-T-k")
+        doc = lxml.html.fromstring(data)
+        first = doc.xpath("//body/table[contains(@class,'financial-table')]")[1]
+        metadata = first.getprevious()
+        body = first.find("tbody")
+        body[1][1].xpath(".//td[1]/div")[0].text = "Kar veya Zarar Tablosu"
+        start = deepcopy(body[1])
+        start[1].xpath(".//td[1]/div")[0].text = "Dönem Kârının (Zararının) Dağılımı"
+        owner = deepcopy(body[2])
+        owner[1].xpath(".//td[1]/div")[0].text = "Ana Ortaklık Payları"
+        for cell, val in zip(owner[3:], (42, 32, None, None)):
+            cell.xpath(".//div[not(div)]")[0].text = None if val is None else str(val)
+        body.extend((start, owner))
+
+        other, other_meta = deepcopy(first), deepcopy(metadata)
+        if different_proof:
+            other.find("tbody")[-2][0].text = "FİHRİST"
+        if malformed_first:
+            metadata.addprevious(other_meta)
+            metadata.addprevious(other)
+        else:
+            first.addnext(other)
+            first.addnext(other_meta)
+
+        if different_proof:
+            with pytest.warns(UserWarning, match="conflicting duplicate income tables"):
+                lines = _parse(doc, expected)
+        else:
+            lines = _parse(doc, expected)
+        assert items.extract(lines)["total_assets"] == expected["items"]["total_assets"]
+        vals = tuple(
+            None if pd.isna(items.extract(lines, col)["ytd_net_income_parent"]) else items.extract(lines, col)["ytd_net_income_parent"]
+            for col in ("current", "previous")
+        )
+        observations.append(vals)
+
+    assert observations[0] == observations[1]
+    assert observations[0] == ((None, None) if different_proof else (42.0, 32.0))

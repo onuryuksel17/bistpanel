@@ -426,12 +426,20 @@ def _bulk_rows(table, records, title, name, year, quarter):
                 clean_heading = (flat and not text[0] and _has_class(cells[0], "taxonomy-nondimensional-context-cell")
                                  and all(not t for t in text[2:]))
                 yield from section.grouping(i, label, "", clean_heading)
-            elif section.name == "income" and section.allocation_seen and any(text):
-                yield from section.grouping(i, next(t for t in text if t), "", False)
+            elif section.name == "income" and section.allocation_seen:
+                visible = next((t for t in text if t), "") or unicodedata.normalize(
+                    "NFC", re.sub(r"\s+", " ", " ".join(c.text_content() for c in cells)).strip()
+                )
+                if visible:
+                    yield from section.grouping(i, visible, "", False)
             continue
         if not label:
-            if section.name == "income" and section.allocation_seen and any(text):
-                yield from section.grouping(i, next(t for t in text if t), "", False)
+            if section.name == "income" and section.allocation_seen:
+                visible = next((t for t in text if t), "") or unicodedata.normalize(
+                    "NFC", re.sub(r"\s+", " ", " ".join(c.text_content() for c in cells)).strip()
+                )
+                if visible:
+                    yield from section.grouping(i, visible, "", False)
             continue
         aligned = (flat and len(cells) == width and _has_class(cells[2], "taxonomy-footnote-cell")
                    and all(_has_class(c, "taxonomy-context-value") for c in cells[3:]))
@@ -472,14 +480,19 @@ def _bulk_statements(tables, year, quarter):
             name = "income"
         grouped[name].append(list(_bulk_rows(table, records, pos, name, year, quarter)))
 
-    def _sig(row):
-        return tuple(None if isinstance(x, float) and np.isnan(x) else x for x in (row[0], *row[2:-1]))
+    def _copy_sig(rows):
+        regions: dict[object, int] = {}
+        out = []
+        for r in rows:
+            reg = None if r[-1] is None else regions.setdefault(r[-1], len(regions))
+            out.append((*((None if isinstance(x, float) and np.isnan(x) else x) for x in (r[0], *r[2:-1])), reg))
+        return tuple(out)
 
     for name, copies in grouped.items():
         if len(copies) == 1:
             yield from copies[0]
             continue
-        sigs = [tuple(_sig(r) for r in rows) for rows in copies]
+        sigs = [_copy_sig(rows) for rows in copies]
         if len(set(sigs)) == 1:
             yield from copies[0]
             continue
@@ -495,11 +508,13 @@ def _bulk_statements(tables, year, quarter):
 def parse_bytes(b: bytes, file_name: str) -> pd.DataFrame:
     """Parse one bulk-named HTML filing. Never share a last-seen multiplier across the document.
 
-    A leading same-table declaration may govern that table's titled sections. A
-    declaration before a new title or before its first amount belongs to that
-    section, not the previous one's amounts. A headingless continuation, unknown
-    currency/scale, or ambiguous section remains unverified. An isolated one-row
-    unit preamble may also govern the *first* title of its adjacent sibling only.
+    A leading same-table declaration may govern that table's titled sections when
+    the document has a single table; in multi-table documents each section requires
+    its own local unit declaration. A declaration before a new title or before its
+    first amount belongs to that section, not the previous one's amounts. A
+    headingless continuation, unknown currency/scale, or ambiguous section remains
+    unverified. An isolated one-row unit preamble may also govern the *first* title
+    of its adjacent sibling only.
     Nested financial tables instead require an adjacent two-row unit/scope header
     and dated period columns. Only explicit TP/YP totals enter the balance sheet.
     The optional YTD interval and ISO quarter dates require an unmerged, local flow header;
