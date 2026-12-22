@@ -7,7 +7,7 @@ kap       parse KAP financial statements (legacy xls, current HTML, PDF/OCR) int
 panel     quarterly panel with TTM flows and point-in-time publication dates
 actions   estimated total returns from prices, paid-in capital and dividends, where inputs exist
 """
-__version__ = "0.5.0rc1"
+__version__ = "0.5.0"
 
 from . import actions, bulletin, kap, panel  # noqa: F401
 
