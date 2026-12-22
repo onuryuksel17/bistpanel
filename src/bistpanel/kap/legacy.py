@@ -18,12 +18,13 @@ import re
 import unicodedata
 import warnings
 from calendar import monthrange
+from datetime import date
 
 import numpy as np
 import pandas as pd
 
 from .._text import statement_scope, tr_number
-from .items import _EVIDENCE, _flow_window, _header_key, _tl_observation
+from .items import _EVIDENCE, _FLOW_MONTH_NAME, _FLOW_MONTHS, _flow_window, _header_key, _tl_observation
 
 SECTIONS = [
     ("balance", re.compile(r"^(Bilanço|Finansal Durum Tablosu)", re.I)),
@@ -41,6 +42,7 @@ HEADER = re.compile(
 # The issuer field may contain punctuation and slashes. Only inspect a code list
 # immediately before a filing period, never the filename or free-form scope.
 _TITLE_BEFORE_PERIOD = re.compile(r"^(.*),\s*\d{4}\s*/\s*(?:\d+\s+AYLIK|YILLIK)\s*\[", re.I)
+_TITLE_LIKE = re.compile(r"\d{4}\s*/\s*(?:\d+\s*AYLIK|YILLIK)", re.I)
 _CODE = r"[A-Z0-9]+(?:-[A-Z0-9]+)*"
 _CODE_SEP = r"(?:\s*[,;/+|&_]\s*|\s+-\s+|\s+)"
 _MULTI_CODE_TAIL = re.compile(rf"/\s*{_CODE}(?:{_CODE_SEP}{_CODE})+\s*$")
@@ -111,9 +113,131 @@ def _title_completed_period(value, year, quarter):
     return text
 
 
+_CLAIM_DATE = (
+    rf"(?:(?<!\d)(?P<{{0}}d>\d{{{{1,2}}}})(?: *[./] *(?P<{{0}}m>\d{{{{1,2}}}})(?!\d)| *(?P<{{0}}n>{_FLOW_MONTH_NAME}))"
+    r"(?: *[./]? *(?P<{0}y>\d{{4}}|\d{{2}})(?!\d))?|(?<!\d)(?P<{0}c>\d{{8}})(?!\d))"
+)
+_CLAIM_RANGE = re.compile(_CLAIM_DATE.format("a") + r" *[./]? *[-–—] *[./]? *" + _CLAIM_DATE.format("b"))
+_CLAIM_POINT = re.compile(_CLAIM_DATE.format("a"))
+_CLAIM_SPAN = re.compile(r"(?<!\d)(\d{1,2}|UC|ALTI|DOKUZ|ON ?IKI)[ -]*AY(?:LIK)?\b")
+_PERIOD_HINT = re.compile(
+    rf"\bAY(?:LIK|DA)?\b|YARI ?YIL(?:LIK)?|CEYREK|{_FLOW_MONTH_NAME}|\bARA DONEM|\b(?:I{{1,3}}|IV)\b\.? ?DONEM|(?<=\d)[-/ ]+(?:I{{1,3}}|IV)\b"
+)
+_PERIOD_WORDS = re.compile(
+    r"(?:CARI |ONCEKI |HESAP |ARA )*DONEM(?:I|INE|LIK)?|TARIH(?:I|LI|INDE)?|ITIBARIYL[AE]|SONA EREN|ARASI|\b(?:ILE|AIT|VE|YILI?|YILLIK|SON)\b"
+    r"|[\s:;,.()'\"/-]+"
+)
+_NUMBER_WORDS = re.compile(r"\b(?:IKI|IKINCI|UC|UCUNCU|DORDUNCU|ALTI|DOKUZ|ILK|BIRINCI|\d{1,2})\b")
+# Reporting units and the communiqué number are no periods.
+_NOT_A_PERIOD = re.compile(r"\b1(?:[. ]?000){0,2} ?(?=(?:TL|TRY|TURK)\b)|\bSERI ?:? ?[IVX]+ ?,? ?NO ?:? ?\d+")
+
+
+def _claim_date(match, side, default_year=None):
+    if compact := match[side + "c"]:
+        day, month, year = int(compact[:2]), int(compact[2:4]), int(compact[4:])
+    else:
+        year = match[side + "y"]
+        if year is None and default_year is None:
+            return None
+        year = default_year if year is None else int(year) + (2000 if len(year) == 2 else 0)
+        day, month = int(match[side + "d"]), int(match[side + "m"] or _FLOW_MONTHS[match[side + "n"]])
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _plain_dates(text):
+    """Write ISO and dashed dates, also native Excel ones, the way the rest of the code reads them."""
+    text = re.sub(r"(\d{4})-(\d{2})-(\d{2})(?:[ T]00:00(?::00)?)?(?!\d)", r"\3.\2.\1", _header_key(text))
+    return re.sub(r"(?<!\d)(\d{2})-(\d{2})-(\d{4})(?!\d)", r"\1.\2.\3", text)
+
+
+def _claims(text, year, quarter, *, points=True):
+    """All statements about a reporting period inside one text, relative to the filing's own.
+
+    "dated": ends with (or spans) the filing period; "conflict": another span or end of this
+    year; "earlier": the comparative period. Reads more spellings than the parser accepts
+    for amounts, because evidence against a period must not depend on its spelling.
+    """
+    text = _plain_dates(text)
+    if not year or not quarter:
+        return set()
+    end = date(year, 3 * quarter, monthrange(year, 3 * quarter)[1])
+    # Balance sheets compare with the last year end, flows with the same span a year before.
+    past = {date(year - 1, 12, 31), end.replace(year=year - 1, day=monthrange(year - 1, end.month)[1])}
+    found = set()
+
+    def note(start, stop):
+        if stop == end and (start is None or start == date(year, 1, 1)):
+            found.add("dated")
+        elif stop in past and (start is None or start == date(year - 1, 1, 1)):
+            found.add("earlier")
+        else:
+            found.add("conflict")
+
+    rest = text
+    for match in _CLAIM_RANGE.finditer(text):
+        if (stop := _claim_date(match, "b")) and (start := _claim_date(match, "a", stop.year)):
+            note(start, stop)
+            rest = rest.replace(match[0], " ")
+    for match in _CLAIM_POINT.finditer(rest):
+        if stop := _claim_date(match, "a"):
+            rest = rest.replace(match[0], " ")
+            if points and (stop.month, stop.day) != (1, 1):  # else the start of a span
+                note(None, stop)
+    for match in _CLAIM_SPAN.finditer(rest):
+        months = {"UC": 3, "ALTI": 6, "DOKUZ": 9}.get(match[1]) or (int(match[1]) if match[1].isdigit() else 12)
+        found.add("span" if months == 3 * quarter else "conflict")
+        rest = rest.replace(match[0], " ")
+    if re.search(r"(?<=\d)[-/ ]+(?:I{1,3}|IV)\b", rest):
+        found.add("conflict")
+    # Whatever is left and still speaks of time was not understood. It outranks a date beside it.
+    rest = re.sub(rf"(?<![\d./]){year}(?![\d./])|(?<![\d./]){year - 1}(?![\d./])", " ", _NOT_A_PERIOD.sub(" ", rest))
+    if re.search(r"\d", rest) or _PERIOD_HINT.search(rest):
+        found.add("conflict")
+    return found
+
+
+def _period_claim(text, year, quarter):
+    """Evidence of a period cell or a statement heading: "dated", "conflict" or None.
+
+    A blank GG.AA.YYYY template or a bare year neither proves nor contradicts the title.
+    """
+    found = _claims(text, year, quarter)
+    if "conflict" in found:
+        return "conflict"
+    return "dated" if "dated" in found else "conflict" if "earlier" in found else None
+
+
+def _row_claim(cells, year, quarter, *, points):
+    """Evidence of a row whose cells are not (yet) tied to a period column.
+
+    The current period is printed first. Columns to its right legitimately show the
+    comparative period or the last three months.
+    """
+    for cell in cells:
+        found = _claims(cell, year, quarter, points=points) if isinstance(cell, str) and cell else set()
+        if "conflict" in found:
+            return "conflict"
+        if "dated" in found:
+            return "dated"
+        if "earlier" in found:
+            break
+    return None
+
+
+def _says_period_only(text):
+    """Nothing but dates, spans and words about periods: not an item that merely mentions one."""
+    text = _CLAIM_SPAN.sub(" ", _CLAIM_POINT.sub(" ", _CLAIM_RANGE.sub(" ", _plain_dates(text))))
+    text = _NUMBER_WORDS.sub(" ", _PERIOD_HINT.sub(" ", re.sub(r"\b\d{4}\b", " ", text)))
+    return not _PERIOD_WORDS.sub("", text)
+
+
 #: Output columns of :func:`parse_bytes`.
 COLUMNS = ["section", "row", "label", "current", "previous", "name", "code", "year", "period", "quarter",
-           "published", "statement_type", "source_file", *_EVIDENCE, "current_flow_interval", "previous_flow_interval"]
+           "published", "statement_type", "source_file", *_EVIDENCE, "current_flow_interval", "previous_flow_interval",
+           "filing_period_evidence"]
 
 
 _THOUSAND_TL_SPELLINGS = frozenset({"Bin TL", "BinTL", "BİN TL", "Bin T.L.", "TL (Bin)", "1.000 TL"})
@@ -224,7 +348,17 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         warnings.simplefilter("ignore")
         v = pd.read_excel(io.BytesIO(b), header=None, dtype=object, keep_default_na=False)
     lab = v[0].map(lambda x: str(x).strip() if pd.notna(x) else "")
-    h = HEADER.match(lab.iloc[0]) if len(lab) else None
+    # Some exports list the annexes of the disclosure first. The identity row then follows
+    # further down; it is used only if the whole sheet holds a single one.
+    top = 0
+    if len(lab) and not HEADER.match(lab.iloc[0]):
+        titles = [i for i, text in enumerate(lab) if _TITLE_LIKE.search(text)]
+        named = re.fullmatch(r"MT_(.+)\.xlsx?", os.path.basename(file_name.split("::")[-1]), re.I)
+        if titles and len({lab.iloc[i] for i in titles}) == 1 and (own := HEADER.match(lab.iloc[titles[0]])):
+            # An annex may cite another filing. The file name has to name the same share.
+            if named and named[1].upper() == own[2]:
+                top = titles[0]
+    h = HEADER.match(lab.iloc[top]) if len(lab) else None
     # Check displaced or repeated filing titles, not just a previously valid first
     # one. An explicit code list must never become the filename or first issuer.
     for possible_title in lab[lab.str.contains("/", regex=False) & lab.str.contains("[", regex=False)]:
@@ -273,10 +407,11 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     invalid_periods = set()
     # Never infer a duration from the document title or another statement/physical column.
     explicit_windows = {}
+    claims = set()  # what the whole workbook states about its current period; an amount-free table counts too
     filed_year = meta["year"]
     filed_quarter = PERIOD_TO_QUARTER.get(meta["period"])
     mult = prev_mult = np.nan
-    for i in range(1, len(v)):
+    for i in range(top + 1, len(v)):
         previous_unit, pending = pending, None  # exactly adjacent rows, never across a blank or a section
         before_scope, pending_scope = pending_scope, None
         label = lab.iloc[i]
@@ -291,13 +426,34 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
                 previous_unit = before_scope = None
                 preheader_clear = True
                 mult = prev_mult = np.nan
+                if nm not in _SKIP:
+                    claims.add(_period_claim(section_label, filed_year, filed_quarter))
                 break
         if sec in _SKIP:
+            if sec != "notes":
+                # The lines above the first statement and the equity statement are never read for
+                # amounts, but the spans they state describe the same filing.
+                texts = [str(x) for x in v.iloc[i] if isinstance(x, str) and x.strip()]
+                if texts and all(map(_says_period_only, texts)):
+                    claims.add(_row_claim(texts, filed_year, filed_quarter, points=sec is None))
             continue
         cells = [str(x).strip() if pd.notna(x) else "" for x in v.iloc[i].tolist()]
         key = _header_key(label).removesuffix(":").rstrip()
         role = [_header_key(x) for x in cells]
         layout = _period_layout(role)
+        texts = [x for x in role if x and np.isnan(tr_number(x))]
+        if texts and not (key == "DONEM" and ccur is not None):
+            # Columns already bound to the comparative period or to three months speak for themselves.
+            bound = (scope_columns["CARI"] | scope_columns["ONCEKI"]) - {ccur} if ccur is not None and layout is None else set()
+            free = [x for col, x in enumerate(role) if x and col not in bound and not _PERIOD_HEADER.fullmatch(x) and np.isnan(tr_number(x))]
+            # A span printed in a value cell is a period whatever its row is called.
+            values = [role[ccur]] if bound or (ccur is not None and layout is None) else role[1:]
+            spans = [x for x in values if x and np.isnan(tr_number(x)) and (_CLAIM_POINT.search(_plain_dates(x)) or _PERIOD_HINT.search(x))
+                     and not _PERIOD_HEADER.fullmatch(x)]
+            if spans and _row_claim(spans, filed_year, filed_quarter, points=True) == "conflict":
+                claims.add("conflict")
+            if all(map(_says_period_only, free)) or any(re.match(r"(?:CARI|ONCEKI) DONEM\b", x) and _says_period_only(x) for x in free):
+                claims.add(_row_claim(free, filed_year, filed_quarter, points=True))
         if before_scope is not None and (layout is None or layout[0] is None):
             raise ValueError("unbound legacy statement scope; expected an immediately adjacent period header")
         if layout is not None:
@@ -344,6 +500,8 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
                         conflicts.add(scope)
                     declarations[scope] = scale
             continue
+        if key == "DONEM" and ccur is not None:
+            claims.add(_period_claim(role[ccur], filed_year, filed_quarter))
         if key == "DONEM" and ccur is not None and sec in {"income", "cashflow", "comprehensive"}:
             for col, scope, prefix, year in ((ccur, cur_scope, "CARI", filed_year), (cprev, prev_scope, "ONCEKI", (filed_year or 0) - 1)):
                 if col is not None and cells[col]:
@@ -415,4 +573,6 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     d["quarter"] = PERIOD_TO_QUARTER.get(meta["period"]) if meta["period"] else None
     d["statement_type"] = statement_scope(next(iter(current_scopes), None))
     d["source_file"] = file_name
+    # One filing-level fact, never an amount-level one: a contradiction anywhere outranks a date elsewhere.
+    d["filing_period_evidence"] = "conflict" if "conflict" in claims else "dated" if "dated" in claims else "title_only"
     return d[COLUMNS].reset_index(drop=True)
