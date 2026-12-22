@@ -273,10 +273,31 @@ def test_single_operating_total_is_kept_whatever_its_wording(tail):
     assert pair(cash([("Net dönem karı", 60., 50.), (SUB, 100., 80.), *tail]), "ytd_cfo") == [100., 80.]
 
 
-def test_components_below_a_filled_heading_are_not_later_totals():
+def test_a_named_total_disagreeing_with_the_heading_leaves_both_unproven():
     d = cash([("A. İŞLETME FAALİYETLERİNDEN NAKİT AKIŞLARI", 100., 80.), ("Esas Faaliyetlerden Kaynaklanan Nakit Akışları", 100., 80.),
               TAX, ("İşletme Faaliyetlerinden Elde Edilen Nakit", 40., 30.), *INVEST])
+    with pytest.warns(UserWarning, match="ytd_cfo"):
+        assert pair(d, "ytd_cfo") == [None, None]
+
+
+def test_components_below_a_filled_heading_are_not_later_totals():
+    d = cash([("A. İŞLETME FAALİYETLERİNDEN NAKİT AKIŞLARI", 100., 80.), ("İşletme Faaliyetlerinden Kaynaklanan Nakit Girişi Sınıfları", 500., 400.),
+              ("İşletme Faaliyetlerinden Kaynaklanan Diğer Nakit Çıkışları", -20., -10.), ("Faaliyetlerden Elde Edilen Nakit Akışları", 112., 86.),
+              TAX, INTEREST, *INVEST])
     assert pair(d, "ytd_cfo") == [100., 80.]
+
+
+@pytest.mark.parametrize("final", ["İşletme Faaliyetlerinden Sağlanan Nakit Girişleri / (Çıkışları)", "İşletme Faaliyetlerinden Oluşan Net Nakit",
+                                   "Ödenen Faiz ve Vergiler Sonrası İşletme Faaliyetlerinden Sağlanan Net Nakit"])
+def test_a_result_with_a_component_word_still_disputes_the_subtotal(final):
+    d = cash([("Net Dönem Karı", 60., 50.), (SUB, 100., 80.), ("Ödenen Faiz", 10., -4.), ("Ödenen Vergi", 2., -2.), (final, 88., 74.), *INVEST])
+    with pytest.warns(UserWarning, match="ytd_cfo.*current"):
+        assert pair(d, "ytd_cfo") == [None, 74.]
+
+
+def test_a_discontinued_operations_line_moves_the_total():
+    d = cash([(SUB, 91., 80.), ("Durdurulan faaliyetlerden nakit", -3., -6.), (FINAL, 88., 74.), *INVEST])
+    assert pair(d, "ytd_cfo") == [88., 74.]
 
 
 INCOME, CFO = [("Hasılat", 150., 120.)], [(SUB, 41., 32.)]
