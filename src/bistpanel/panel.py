@@ -553,79 +553,60 @@ def _contrast(a, b):
     return max(a, b) / min(a, b)
 
 
-def _outliers(values, earlier, low, high):
+def _outliers(values, low, high):
     """Positions of filings on the wrong or unprovable side of a ~1,000x step.
 
-    ``values`` are the visible amounts in period order; ``earlier`` holds superseded amounts
-    per position. Neither direction is presumed wrong: a filing is an outlier when the level
-    on its other side returns to that of its neighbour. Without a deciding filing both sides go.
+    ``values`` are the visible amounts in period order, one filing in force per period. Neither
+    direction is presumed wrong. Where a level returns after a step, the level with more filings
+    behind it stands. Without a return the newest step is open on both sides until a later
+    filing decides; an older one is settled only against a shorter opening run.
     """
-    n = len(values)
-    if n < 2:
+    if len(values) < 2:
         return set()
-    steps = [_contrast(values[i], values[i + 1]) for i in range(n - 1)]
+    steps = [_contrast(a, b) for a, b in zip(values, values[1:])]
     runs, start = [], 0
     for i, step in enumerate(steps):
         if step >= _LEVEL_BREAK:
             runs.append(range(start, i + 1))
             start = i + 1
-    runs.append(range(start, n))
+    runs.append(range(start, len(values)))
 
-    def around(k, limit):
-        """The runs on both sides of run k report one level."""
-        return 0 < k < len(runs) - 1 and _contrast(values[runs[k - 1][-1]], values[runs[k + 1][0]]) <= limit
-
-    def majority(k):
-        """Filings behind the level around run k minus those behind run k itself."""
-        # Two levels may alternate. Count each one over the whole alternation, so that a
-        # correct filing between two inflated ones is not outvoted by them.
-        first, last = k - 1, k + 1
-        while around(first, _LIKELY_LEVEL):
-            first -= 1
-        while around(last, _LIKELY_LEVEL):
-            last += 1
-        return sum(len(runs[m]) * (1 if (m - k) % 2 else -1) for m in range(first, last + 1))
-
-    def returns(k):
-        return around(k, _SAME_LEVEL) and majority(k) > 0
-
-    def doubted(k):
-        """Surrounded by another level, but too loosely or too evenly to be settled."""
-        return around(k, _LIKELY_LEVEL) and majority(k) >= 0
+    def gap(k):
+        """Distance between the two runs around run k; infinite at either end."""
+        inside = 0 < k < len(runs) - 1
+        return _contrast(values[runs[k - 1][-1]], values[runs[k + 1][0]]) if inside else np.inf
 
     flagged = set()
     for k in range(len(runs) - 1):
-        left, right = runs[k], runs[k + 1]
-        a, b = left[-1], right[0]
+        a, b = runs[k][-1], runs[k + 1][0]
         if not low <= steps[a] <= high:
             continue
-        wrong_left, wrong_right = returns(k), returns(k + 1)
-        if not (wrong_left or wrong_right):
-            # A superseded vintage of either period is a filing too, and may side with the other.
-            wrong_left = any(_contrast(v, values[b]) <= _SAME_LEVEL for v in earlier[a])
-            wrong_right = any(_contrast(v, values[a]) <= _SAME_LEVEL for v in earlier[b])
-            if wrong_left != wrong_right:
-                flagged.add(a if wrong_left else b)
-                continue
-            wrong_left = wrong_right = False
-        if wrong_left or wrong_right:
-            flagged.update(left if wrong_left else (), right if wrong_right else ())
-        elif doubted(k) or doubted(k + 1):
-            flagged.update((a, b))
-            flagged.update(left if doubted(k) else (), right if doubted(k + 1) else ())
-        elif k + 1 == len(runs) - 1 and len(right) == 1:
-            flagged.update((a, b))   # newest filing: the next one decides
-        elif k == 0 and len(left) == 1:
-            flagged.add(a)           # the filings after it already agree with each other
+        # The whole alternation between the same two levels gives one answer.
+        first, last = k, k + 1
+        while gap(first) <= _LIKELY_LEVEL:
+            first -= 1
+        while gap(last) <= _LIKELY_LEVEL:
+            last += 1
+        ours, theirs = (sum(len(runs[m]) for m in range(first, last + 1) if (m - k) % 2 == side) for side in (0, 1))
+        if last - first > 1:
+            for losing, m in ((ours <= theirs, k), (theirs <= ours, k + 1)):
+                if losing:
+                    flagged.update(runs[m])
+                    if gap(m) > _SAME_LEVEL:  # surrounded too loosely, or open-ended: its neighbour is not cleared
+                        flagged.update((a, b))
+        elif len(runs[k + 1]) == 1 and k + 2 == len(runs):
+            flagged.update((a, b))           # the newest filing: the next one decides
+        elif k == 0 and len(runs[0]) < len(runs[1]):
+            flagged.update(runs[0])          # the filings after it already outnumber it
         else:
             # A lasting change of level. The shorter run is the unproven one, or both.
             flagged.update((a, b))
-            flagged.update(left if len(left) <= len(right) else (), right if len(right) <= len(left) else ())
+            flagged.update(runs[k] if ours <= theirs else (), runs[k + 1] if theirs <= ours else ())
     return flagged
 
 
 def _visible_series(history, *, pit):
-    """Per company and scope: the filing in force for every period, with its superseded vintages."""
+    """Per company and scope: the filing in force for every period."""
     events = []
     for idx, row in history.iterrows():
         scope = row.statement_type if pit else row["_scope"]
@@ -653,9 +634,8 @@ def _visible_series(history, *, pit):
         if period in active and priority > active[period][0]:
             continue  # A lower-priority retrospective cannot displace the plain panel's primary.
         top = [e for e in group if e[4] == priority]
-        older = [*active[period][3], active[period][2]] if period in active else []
         # A tied leading disclosure is not a numeric baseline.
-        active[period] = (priority, top[0][5], top[0][6] if len(top) == 1 else [None, None], older)
+        active[period] = (priority, top[0][5], top[0][6] if len(top) == 1 else [None, None])
     return series
 
 
@@ -671,8 +651,7 @@ def _unit_suspects(history, *, pit):
 
         def screen(item, low, high, skip=(), active=active, periods=periods):
             use = [p for p in periods if active[p][2][item] is not None and active[p][1] not in skip]
-            earlier = [[v[item] for v in active[p][3] if v[item] is not None] for p in use]
-            return {active[use[i]][1] for i in _outliers([active[p][2][item] for p in use], earlier, low, high)}
+            return {active[use[i]][1] for i in _outliers([active[p][2][item] for p in use], low, high)}
 
         found = screen(0, 500, 2000)
         filings |= found
