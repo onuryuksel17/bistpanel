@@ -11,6 +11,8 @@ from bistpanel._text import ascii_upper, norm_label, tr_number, tr_upper
         ("1.234.567,89", 1234567.89),
         ("(1.234)", -1234.0),
         ("-12,5", -12.5),
+        ("−8", -8.0),
+        ("−1.234,50", -1234.5),
         ("12,5", 12.5),
         ("1234", 1234.0),
         ("1.234", 1234.0),
@@ -22,7 +24,7 @@ def test_tr_number(raw, expected):
     assert tr_number(raw) == pytest.approx(expected)
 
 
-@pytest.mark.parametrize("raw", ["", "-", None, "abc", "nan"])
+@pytest.mark.parametrize("raw", ["", "-", None, "abc", "nan", "−", "−−8", "8−1", "–8", "—8", "(−8)"])
 def test_tr_number_missing(raw):
     assert math.isnan(tr_number(raw))
 
