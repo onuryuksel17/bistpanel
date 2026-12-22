@@ -20,7 +20,7 @@ from numbers import Integral, Real
 import numpy as np
 import pandas as pd
 
-from .._text import ascii_upper, norm_label
+from .._text import ascii_upper, norm_label, number_status
 
 
 def _header_key(value):
@@ -93,10 +93,10 @@ def _flow_window(label, role, year, quarter):
 _EVIDENCE = ["verified_current_tl", "current_tl_status", "verified_previous_tl", "previous_tl_status"]
 
 
-def _tl_observation(raw, normalized, proven):
+def _tl_observation(raw, normalized, proven, *, token=None):
     """Describe an A0 parser amount; a zero is not exempt from the proof requirement."""
     if np.isnan(raw):
-        return np.nan, "missing"
+        return np.nan, number_status(token, raw)
     if not proven:
         return np.nan, "unverified_unit"
     if not np.isfinite(normalized):
@@ -216,19 +216,61 @@ def reported_revenue(long: pd.DataFrame) -> pd.DataFrame:
     keys = ["codes", "notification_id", "year", "quarter", "statement_type"]
     filings = long[keys].drop_duplicates()
     income = long.loc[long.section == "income"]
-    rows = income.loc[income.label.map(norm_label).str.fullmatch(_REVENUE, na=False)] if len(income) else income
-    values = rows[keys + ["current", "current_3m"]].drop_duplicates()
-    conflict = values.duplicated(keys, keep=False)
-    conflicting = pd.MultiIndex.from_frame(values.loc[conflict, keys].drop_duplicates())
-    values = values.loc[~conflict]
+    records = []
+    for identity, group in income.groupby(keys, sort=False, dropna=False):
+        rows = group.loc[group.label.map(norm_label).str.fullmatch(_REVENUE, na=False)]
+        columns = _candidate_columns(group, "current")
+        rows = _without_zero_templates(rows, columns)
+        conflict = len(rows[columns].drop_duplicates()) > 1
+        if conflict:
+            warnings.warn("ytd_revenue: conflicting financial candidate rows; left missing", UserWarning, stacklevel=2)
+        amounts = [np.nan, np.nan] if conflict or rows.empty else list(rows[["current", "current_3m"]].iloc[0])
+        records.append([*identity, *amounts, conflict])
+    values = pd.DataFrame(records, columns=[*keys, "current", "current_3m", "_candidate_conflict"])
     result = filings.merge(values, how="left", on=keys, validate="one_to_one")
     first = result.quarter.eq(1) & result.current_3m.isna() & result.current.notna()
     result["method"] = np.where(result.current_3m.notna(), "reported_3m", "missing")
     result.loc[first, "current_3m"] = result.loc[first, "current"]
     result.loc[first, "method"] = "q1_ytd"
-    if len(conflicting):
-        result.loc[pd.MultiIndex.from_frame(result[keys]).isin(conflicting), "method"] = "conflict"
+    result.loc[result.pop("_candidate_conflict").eq(True), "method"] = "conflict"
     return result.rename(columns={"current": "ytd_revenue", "current_3m": "q_revenue"})
+
+
+_MONEY_COLUMNS = ("current", "previous", "current_3m", "previous_3m")
+
+
+def _candidate_columns(source, col):
+    # The parsed HTML schema includes optional 3m columns even in two-column
+    # tables. Only an observed amount or its stated physical dates activate one.
+    return [k for k in dict.fromkeys((*_MONEY_COLUMNS, col)) if k in source and (
+        not k.endswith("_3m") or k == col or source[k].notna().any()
+        or any(t in source and source[t].notna().any() for t in (k + "_start", k + "_end"))
+    )]
+
+
+def _without_zero_templates(rows, columns):
+    if len(rows) < 2:
+        return rows
+    values = rows[columns]
+    # A missing value is not zero; nor is a boolean. Never count a note, row
+    # number, scale, accession or unit-status flag as a financial value.
+    def literal_zero(v):
+        return isinstance(v, Real) and not isinstance(v, (bool, np.bool_)) and v == 0
+
+    zero = values.eq(0).fillna(False).all(axis=1)
+    for idx in np.flatnonzero(zero.to_numpy()):
+        zero.iloc[idx] = all(literal_zero(v) for v in values.iloc[idx])
+    return rows.loc[~zero]
+
+
+def _candidate_value(source, rows, col, item):
+    if len(rows) > 1:
+        columns = _candidate_columns(source, col)
+        rows = _without_zero_templates(rows, columns)
+        if len(rows[columns].drop_duplicates()) > 1:
+            warnings.warn(f"{item}: conflicting financial candidate rows ({col}); left missing", UserWarning, stacklevel=3)
+            return np.nan
+    return rows[col].iloc[0] if len(rows) and pd.notna(rows[col].iloc[0]) else np.nan
 
 
 def _first(d, rx, col, after=None, before=None):
@@ -238,8 +280,7 @@ def _first(d, rx, col, after=None, before=None):
     if before is not None:
         x = x[x.row < before]
     m = x[x.k.str.contains(rx, regex=True)]
-    m = m[m[col].notna()]
-    return m[col].iloc[0] if len(m) else np.nan
+    return _candidate_value(x, m, col, "standard item")
 
 
 # Full-label matches, not "contains": finance-before-tax, operating cash before
@@ -252,12 +293,82 @@ _SUP_NOTE = r"[¹²³⁴⁵⁶⁷⁸⁹][⁰¹²³⁴⁵⁶⁷⁸⁹]{0,2}"
 _OP_NOTE = rf"(?: +{_NOTE_NO}| *\[ *{_NOTE_NO} *\]| *\( *{_NOTE_NO} *\)| *{_SUP_NOTE})"
 # HTML flattens <sup>3</sup> to a separate token; a workbook may retain ³.
 # Match only one 1–3 digit marker after a colon, never a year or a qualifier.
-_OP_END = rf"(?:{_OP_NOTE}? *:?| *:(?: +{_NOTE_DIGITS}| *{_SUP_NOTE}))"
+_OP_END = rf"(?:{_OP_NOTE}? *:?| *:{_OP_NOTE})"
 _OPERATING_PROFIT = re.compile(
     rf"ESAS FAALIYET (?:KARI(?:{_BIPOLAR})?|(?P<loss_only>ZARARI)){_OP_END}"
-    rf"|FAALIYET KARI{_BIPOLAR}"  # preserve the old bipolar spelling; no new legacy aliases
+    rf"|FAALIYET KARI{_BIPOLAR}{_OP_END}"
 )
 _CFO = re.compile(r"(?:A[.)] *)?ISLETME FAALIYETLERINDEN (?:NAKIT AKISLARI|(?:KAYNAKLANAN|SAGLANAN) NET NAKIT)")
+
+# New equivalents are intentionally legacy-Excel-only. In HTML an empty
+# operating/investing heading can disappear from long output; even an "A."
+# on a newly spelled amount must not silently change the historical matcher.
+_CFO_ACTIVITY = r"(?:ISLETME FAALIYETLERINDEN|ESAS FAALIYETLERDEN)"
+_CFO_AMOUNT = r"(?:NET )?NAKIT(?: AKISLARI)?"
+_CFO_USED = r" *(?:/ *)?\( *KULLANILAN *\)"
+_CFO_SOURCE = rf"(?:KAYNAKLANAN|SAGLANAN)(?:{_CFO_USED} {_CFO_AMOUNT}| {_CFO_AMOUNT}(?:{_CFO_USED})?)"
+_LEGACY_CFO = re.compile(rf"(?:A[.)] *)?{_CFO_ACTIVITY} (?:(?:NET )?NAKIT AKISLARI|{_CFO_SOURCE}) *:?")
+_OTHER_CASH_BLOCK = re.compile(rf"(?P<ordinal>[BC][.)] *)?(?:YATIRIM|FINANSMAN) FAALIYETLERI(?:NDEN (?:(?:NET )?NAKIT AKISLARI|{_CFO_SOURCE}))? *:?")
+_OPERATING_CASH_BLOCK = re.compile(r"(?P<ordinal>A[.)] *)?(?:ISLETME FAALIYETLERI|ESAS FAALIYETLERI?) *:?")
+
+
+def _legacy_cash_origin(section):
+    """Positive original-workbook identity; absent HTML columns are not proof."""
+    from .legacy import PERIOD_TO_QUARTER
+
+    keys = ["source_file", "code", "year", "quarter", "period"]
+    if not set(keys).issubset(section):
+        return False
+    if any(k in section and section[k].notna().any() for k in ("codes", "notification_id", "distribution_region", "current_3m", "previous_3m")):
+        return False
+    identities = section[keys].drop_duplicates()
+    if len(identities) != 1:
+        return False
+    path, code, raw_year, raw_quarter, period = identities.iloc[0]
+    if not all(isinstance(x, str) and x.strip() for x in (path, code, period)):
+        return False
+    name = path.replace("\\", "/").rsplit("::", 1)[-1].rsplit("/", 1)[-1].upper()
+    # Both KAP formats may be named .xls. Legacy archive members carry MT_<code>
+    # plus the old title's period, year and issuer, not an HTML notification ID.
+    if not re.fullmatch(r"MT_" + re.escape(code.strip().upper()) + r"\.XLSX?", name):
+        return False
+    try:
+        return _source_number(raw_year) <= 9999 and PERIOD_TO_QUARTER.get(period) == _source_number(raw_quarter)
+    except ValueError:
+        return False
+
+
+def _reported_cfo(section, col):
+    if section.empty:
+        return np.nan
+    labels = section.label.map(_header_key)
+    original = labels.str.fullmatch(_CFO, na=False)
+    new = labels.str.fullmatch(_LEGACY_CFO, na=False) & ~original
+    if not new.any() or not _legacy_cash_origin(section):
+        return _reported_total(section, _CFO, col, "ytd_cfo")
+    if labels.str.fullmatch(_OTHER_CASH_BLOCK, na=False).any():
+        # A blank unnumbered investing/financing total is a heading; a filled
+        # unnumbered line is not proof of a block change. Malformed is not blank.
+        amounts = [k for k in _MONEY_COLUMNS if k in section]
+        blank = section[amounts].isna().all(axis=1)
+        for role in ("current", "previous"):
+            status = f"{role}_tl_status"
+            if status in section:
+                blank &= section[status].eq("missing").fillna(False)
+        keep = []
+        blocked = False
+        for label, empty, is_new in zip(labels, blank, new):
+            other = _OTHER_CASH_BLOCK.fullmatch(label)
+            operating = _OPERATING_CASH_BLOCK.fullmatch(label)
+            if other and (other["ordinal"] or empty):
+                blocked = True
+            elif (operating and (operating["ordinal"] or empty)) or (re.match(r"A[.)]", label) and _LEGACY_CFO.fullmatch(label)):
+                blocked = False
+            keep.append(not (blocked and is_new))
+        section = section.loc[keep]
+    # Keep the reported sign; "(Kullanılan)" is not a second numeric minus.
+    return _reported_total(section, _LEGACY_CFO, col, "ytd_cfo")
+
 
 
 def _reported_total(section, pattern, col, item):
@@ -278,7 +389,9 @@ def _reported_total(section, pattern, col, item):
     if verified not in matched or status not in matched:
         reason = "no explicit TL-unit evidence; reparse original statement"
     else:
-        if not matched[status].isin(["ok", "missing"]).all():
+        if matched[status].eq("unparseable").any():
+            reason = "unparseable nonempty reported total; cannot exclude conflicting evidence"
+        elif not matched[status].isin(["ok", "missing"]).all():
             reason = "unverified unit or period, or conflicting/nonfinite reported total"
         else:
             ok_rows = matched[matched[status].eq("ok")]
@@ -290,6 +403,15 @@ def _reported_total(section, pattern, col, item):
             elif not ok_rows[verified].map(lambda v: isinstance(v, Real) and not isinstance(v, (bool, np.bool_)) and np.isfinite(v)).all():
                 reason = "inconsistent ok status with missing or nonfinite value"
             else:
+                # Eligibility and signed-value/status coherence above must be checked
+                # before dropping any candidate, including a broken ok+NaN template.
+                cols = _candidate_columns(section, col)
+                # Even inconsistent precomputed long tables cannot suppress a nonzero
+                # verified amount by presenting raw zeroes in every period.
+                cols += [k for k in ("verified_current_tl", "verified_previous_tl") if k in ok_rows]
+                ok_rows = _without_zero_templates(ok_rows, cols)
+                if ok_rows.empty:
+                    return np.nan
                 values = ok_rows[verified].unique()
                 if len(values) != 1:
                     reason = "conflicting reported total"
@@ -308,6 +430,72 @@ def _reported_total(section, pattern, col, item):
 def _rowpos(d, rx):
     m = d[d.k.str.contains(rx, regex=True)]
     return m.row.iloc[0] if len(m) else None
+
+
+# Work with the physical sequence: the same ownership labels occur again under OCI.
+# An unrelated item/header ends the allocation block; a statement's name alone proves nothing.
+_PARENT_BLOCK = re.compile(
+    r"DONEM (?:NET )?KAR(?:I|ININ)(?: *\( *ZARAR(?:I|ININ) *\)| */ *ZARAR(?:I|ININ)| VEYA ZARAR(?:I|ININ))? DAGILIMI"
+)
+_NET_TOTAL = re.compile(r"(?:NET DONEM|DONEM(?: NET)?) KARI(?: *\( *ZARARI *\)| */ *ZARARI| VEYA ZARARI)?")
+_PARENT_MEMBER = "ANA ORTAKLIK PAYLARI"
+_MINORITY_MEMBERS = {"AZINLIK PAYLARI", "KONTROL GUCU OLMAYAN PAYLAR", "ANA ORTAKLIK DISI PAYLAR"}
+
+
+def _allocation_key(label):
+    return _header_key(norm_label(label)).replace("Â", "A").rstrip(":").rstrip()
+
+
+def _parent_income(gel, col):
+    """Select parent income inside a P&L distribution only, separately for each value column."""
+    blocks = []
+    net_values = set()
+    active = None
+    prev_scope = None
+    has_region = "distribution_region" in gel
+    regions = gel["distribution_region"] if has_region else [0] * len(gel)
+    for section, region, label, amount in zip(gel.section, regions, gel.k, gel[col]):
+        key = _allocation_key(label)
+        if has_region and pd.isna(region):
+            active = prev_scope = None
+            continue  # a broken physical layout cannot open or supply a block
+        scope = section, region
+        if scope != prev_scope:
+            active = None
+        prev_scope = scope
+        value = float(amount) if isinstance(amount, Real) and not isinstance(amount, (bool, np.bool_)) and np.isfinite(amount) else None
+        if _NET_TOTAL.fullmatch(key) and value is not None:
+            net_values.add(value)
+        if _PARENT_BLOCK.fullmatch(key):
+            active = ([], [])
+            blocks.append(active)
+        elif active is not None and key == _PARENT_MEMBER:
+            active[0].append(value)
+        elif active is not None and key in _MINORITY_MEMBERS:
+            active[1].append(value)
+        else:
+            active = None
+
+    candidates = {v for parents, _ in blocks for v in parents}
+    if not candidates or candidates == {None}:
+        return np.nan
+    if len(candidates) != 1:
+        warnings.warn(f"ytd_net_income_parent: ambiguous parent distributions ({col}); left missing", UserWarning, stacklevel=3)
+        return np.nan
+    value = candidates.pop()
+    # A reported zero is possible, e.g. 100% of a nonzero result attributed to NCI.
+    # Evidence for that explanation must come from the very same allocation block.
+    if value == 0 and any(net != 0 for net in net_values):
+        net_rows = gel[gel.k.map(_allocation_key).str.fullmatch(_NET_TOTAL)]
+        if has_region:
+            net_rows = net_rows[net_rows.distribution_region.notna()]
+        # A template is not a second net total. Parent ownership evidence itself
+        # remains specific to its original physical allocation block.
+        net = _candidate_value(gel, net_rows, col, "ytd_net_income")
+        if pd.isna(net) or any(set(minority) != {net} for parents, minority in blocks if parents):
+            warnings.warn(f"ytd_net_income_parent: unexplained zero in profit allocation ({col}); left missing", UserWarning, stacklevel=3)
+            return np.nan
+    return value
 
 
 def _extract_short(bil: pd.DataFrame, gel: pd.DataFrame, nak: pd.DataFrame, col: str) -> dict:
@@ -358,17 +546,18 @@ def _extract_short(bil: pd.DataFrame, gel: pd.DataFrame, nak: pd.DataFrame, col:
     # only one combined comprehensive-income statement.
     pnl = gel[gel.section == "income"]
     o["c_op"] = _reported_total(pnl if not pnl.empty else gel, _OPERATING_PROFIT, col, "ytd_operating_profit")
-    o["c_cfo"] = _reported_total(nak, _CFO, col, "ytd_cfo")
+    o["c_cfo"] = _reported_cfo(nak, col)
     # income statement (YTD)
-    o["c_sat"] = _first(gel, _REVENUE, col)
-    o["c_bk"] = _first(gel, r"^BRÜT KAR", col)
-    if np.isnan(o["c_bk"]):
-        o["c_bk"] = _first(gel, r"^Ticari Faaliyetlerden Brüt Kar|^TİCARİ FAALİYETLERDEN BRÜT KAR", col)
+    o["c_sat"] = _first(pnl, _REVENUE, col)
+    keys = gel.k.map(_allocation_key)
+    gross = r"BRUT KAR(?:I)?(?: *\( *ZARAR(?:I)? *\)| */ *ZARAR(?:I)?| VEYA ZARAR(?:I)?)?"
+    gross_rows = gel.loc[keys.str.fullmatch(gross)]
+    if gross_rows.empty:  # trading subtotal is a fallback, not an override for disputed full totals
+        gross_rows = gel.loc[keys.str.fullmatch(r"TICARI FAALIYETLERDEN " + gross)]
+    o["c_bk"] = _candidate_value(gel, gross_rows, col, "ytd_gross_profit")
     o["c_pt"] = _first(gel, r"^SÜRDÜRÜLEN FAALİYETLER VERGİ ÖNCESİ", col)
-    o["c_nkt"] = _first(gel, r"^DÖNEM KARI", col)
-    pdag = _rowpos(pnl, r"^Dönem Kar(ı|ının).*Dağılımı")
-    # OCI's "Toplam Kapsamlı Gelirin Dağılımı" is a different measure, never a fallback for P&L parent income.
-    o["c_nk"] = _first(pnl, r"^Ana Ortaklık Payları$", col, after=pdag)
+    o["c_nkt"] = _candidate_value(gel, gel.loc[keys.str.fullmatch(_NET_TOTAL)], col, "ytd_net_income")
+    o["c_nk"] = _parent_income(gel, col)
     o["c_fi"] = _first(gel, r"^(Esas Faaliyet Dışı Finansal Gelirler|Finansman Gelirleri|Finansal Gelirler|Finansman Geliri)( \(\+\))?$", col)
     o["c_fe"] = _first(gel, r"^(Esas Faaliyet Dışı Finansal Giderler|Finansman Giderleri|Finansal Giderler)( \(-\))?$", col)
     # cash flow (YTD)
@@ -457,9 +646,30 @@ def from_legacy(long: pd.DataFrame, include_2008: bool = True) -> pd.DataFrame:
             raise ValueError(f"invalid legacy filing period for {f}")
         base = dict(code=r.code, year=year, quarter=q, source="kap_legacy",
                     published=r.published, statement_type=r.statement_type, source_file=f)
-        if q == 4 and "period" in d and d.period.map(_header_key).isin(["YILLIK", "12 AYLIK"]).all():
-            base.update(period_start=f"{year:04d}-01-01", period_end=f"{year:04d}-12-31")
-        out.append({**base, **extract(d, "current")})
+        current = d
+        if q == 4:
+            # Only a source-local explicit interval can certify a calendar FY. In particular,
+            # an annual workbook title, a year-end point date or a sibling's dates are not proof.
+            expected = f"{year:04d}-01-01/{year:04d}-12-31"
+            base.update(fy_income_interval=None, fy_cashflow_interval=None)
+            current = d.copy()
+            intervals = d.get("current_flow_interval", pd.Series(index=d.index, dtype=object))
+            for section in ("income", "comprehensive", "cashflow"):
+                use = d.section.eq(section) & d.current.notna()
+                if not use.any():
+                    continue
+                if intervals[use].fillna("").eq(expected).all():
+                    target = "cashflow" if section == "cashflow" else "income"
+                    base[f"fy_{target}_interval"] = expected
+                else:
+                    # Never blend unsupported amounts with a proved table or promote old long
+                    # extracts (no interval column). Stocks and comparative columns are unchanged.
+                    current.loc[use, "current"] = np.nan
+                    if "verified_current_tl" in current:
+                        current.loc[use, "verified_current_tl"] = np.nan
+                    if "current_tl_status" in current:
+                        current.loc[use, "current_tl_status"] = "unverified_period"
+        out.append({**base, **extract(current, "current")})
         if include_2008 and int(r.year) == 2009 and int(r.quarter) == 1:
             prev = extract(d, "previous")
             bal = {k: v for k, v in prev.items() if not k.startswith("ytd_")}
@@ -505,7 +715,9 @@ def from_html(long: pd.DataFrame) -> pd.DataFrame:
         # interval. Pass the two dates together with a unique, directly reported amount.
         income = d.loc[d.section.eq("income")]
         rows = income.loc[income.label.map(norm_label).str.fullmatch(_REVENUE, na=False)] if len(income) else income
-        cols = ["current", "current_3m", "current_3m_start", "current_3m_end", "unit"]
+        monetary = _candidate_columns(income, "current")
+        rows = _without_zero_templates(rows, monetary)
+        cols = list(dict.fromkeys([*monetary, "current", "current_3m", "current_3m_start", "current_3m_end", "unit"]))
         amounts = rows.reindex(columns=cols).drop_duplicates()
         if len(amounts) > 1:
             fields.update(ytd_revenue=np.nan, reported_revenue_method="conflict")
