@@ -120,6 +120,21 @@ def test_period_cell_in_words(said, evidence):
     assert result(income=said)[0] == [evidence]
 
 
+@pytest.mark.parametrize("said", ["1 Temmuz - 31 Aralık", "01.07 - 31.12", "30 Eylül", "31.12.2013 (Son Altı Ay)", "31.12.2013 - 3 Ay",
+                                  "31.12.2013 2. Yarıyıl"])
+def test_a_year_end_beside_unread_words_does_not_make_them_annual(said):
+    evidence, r = result(income=said)
+    assert evidence == ["conflict"] and pd.isna(r.ytd_cfo)
+    evidence, r = result(income=None, income_title=f"Gelir Tablosu ({said})")
+    assert evidence == ["conflict"] and pd.isna(r.ytd_revenue) and pd.isna(r.ytd_cfo)
+
+
+@pytest.mark.parametrize("amount", [-12104567, 12104567, "12.104.567"])
+def test_an_amount_that_looks_like_a_compact_date_is_an_amount(amount):
+    evidence, r = result(extra=[["Cari Dönem Vergi Gideri", amount, 5]])
+    assert evidence == ["dated"] and r.ytd_cfo == 41
+
+
 @pytest.mark.parametrize("label", ["Kredi (01.03.2010 - 01.03.2015)", "Vadesi 3 Aylık Mevduatlar", "Hisse Başına Kazanç (3 Aylık)"])
 @pytest.mark.parametrize("amounts", [(7, 5), (None, None)])
 def test_items_that_mention_a_span_are_not_period_statements(label, amounts):
