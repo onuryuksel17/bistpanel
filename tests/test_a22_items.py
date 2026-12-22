@@ -218,6 +218,25 @@ def test_the_working_capital_step_before_the_total_is_no_rival(step):
         assert pair(d, "ytd_cfo") == [100., 80.]
 
 
+def test_a_heading_below_other_amounts_is_an_ordinary_total():
+    d = cash([("Net Dönem Karı", 60., 50.), ("Amortisman", 40., 30.), ("İşletme Faaliyetlerinden Nakit Akışları", 100., 80.),
+              ("Ödenen Faiz", 10., -4.), ("Ödenen Vergi", 2., -2.), (FINAL, 88., 74.), *INVEST])
+    with pytest.warns(UserWarning, match="ytd_cfo.*current"):  # payments printed without their sign
+        assert pair(d, "ytd_cfo") == [None, 74.]
+
+
+def test_direct_method_receipts_and_payments_are_no_rival_totals():
+    d = cash([("İşletme Faaliyetlerinden Nakit Girişleri", 500., 400.), ("İşletme Faaliyetlerinden Nakit Çıkışları", -300., -250.),
+              ("İşletme Faaliyetlerinden Kaynaklanan Net Nakit", 200., 150.), *INVEST])
+    assert pair(d, "ytd_cfo") == [200., 150.]
+
+
+def test_a_zero_total_on_top_is_not_a_starting_point():
+    d = cash([(FINAL, 0., 74.), ("Dönem Karı", 60., 50.), ("Düzeltmeler", 40., 30.), (SUB, 100., 80.), TAX, INTEREST, *INVEST])
+    with pytest.warns(UserWarning, match="ytd_cfo.*current"):
+        assert pair(d, "ytd_cfo") == [None, 74.]
+
+
 def test_unfilled_rows_are_neither_totals_nor_headings():
     heading, final = "A. İŞLETME FAALİYETLERİNDEN NAKİT AKIŞLARI", "İşletme Faaliyetlerinden Elde Edilen Nakit"
     assert pair(cash([(SUB, 100., 80.), (final, 0., 0.), *INVEST]), "ytd_cfo") == [100., 80.]
