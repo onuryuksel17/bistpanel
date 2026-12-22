@@ -47,28 +47,14 @@ _NUMERIC = ["prev", "open", "low", "high", "close", "vwap", "daily_vwap", "value
 _MERGED = ["prev", "open", "low", "high", "value", "volume"]
 _CODE = re.compile(r"^[A-Z0-9]{3,6}\.[A-Z]{1,2}$")
 _FILE_RE = re.compile(r"^thb(\d{8})([12])\.zip$")
-_NOTICE_RE = re.compile(
-    r"\b(?:2\.?|IKINCI)\s*SEANS\b.*\b(?:"
-    r"YAPILMAMIS(?:TIR)?|YAPILMADI|YAPILMAYACAK(?:TIR)?|"
-    r"GERCEKLESMEMIS(?:TIR)?|GERCEKLESTIRILMEMIS(?:TIR)?|"
-    r"ACILMAMIS(?:TIR)?|ACILMADI|ACILMAYACAK(?:TIR)?|"
-    r"IPTAL\s+EDILMIS(?:TIR)?|IPTAL\s+EDILDI|IPTAL\s+OLMUS(?:TUR)?"
-    r")\b"
-)
-_NOTICE_EXCLUDE_RE = re.compile(
-    r"\b(?:EGER|ISE|HALINDE|DURUMUNDA|TAKDIRDE|OLURSA|OLMAZSA|EDILIRSE|EDILMEZSE|"
-    r"YAPILIRSA|YAPILMAZSA|ACILIRSA|ACILMAZSA|GERCEKLESIRSE|GERCEKLESMEZSE|"
-    r"IPTAL\s+EDILME\w*)\b"
-)
 _TOTALS = {"", "TOPLAM", "ARA TOPLAM", "GENEL TOPLAM", "BULTEN TOPLAMI", "TOTAL", "SUBTOTAL", "GRAND TOTAL"}
 _CSV_START = "20151130"
 _CACHE = ".thb-validated-v1.json"
-_NO_SECOND = "notice: second session cancelled"
+_CACHE_SCHEMA = 2
+_NO_ROWS = "no instrument rows"
 _RECENT_DAYS = 7
-
-
-class _SessionNotice(ValueError):
-    """An explicit single-cell second-session cancellation notice."""
+#: From this date the workbook itself carries the official daily average price.
+_DAILY_AOF_START = pd.Timestamp("2010-04-30")
 
 
 class _SheetConflict(ValueError):
@@ -106,10 +92,9 @@ def _is_blank_cell(value: object) -> bool:
     return isinstance(value, str) and value.strip() in {"", "-"}
 
 
-def _is_second_session_only_sheet(sheet: object) -> bool:
-    if pd.isna(sheet):
-        return False
-    return bool(re.match(r"^W2(?:\b|[-_\s])", str(sheet).strip().upper()))
+def _is_watchlist_sheet(sheet: object, session: str = "[12]") -> bool:
+    """The watchlist market (``W1-``/``W2-`` sheets) may trade in the second session only."""
+    return isinstance(sheet, str) and bool(re.match(rf"^W{session}(?:\b|[-_\s])", sheet.strip().upper()))
 
 
 def _official_vwap_source(series: pd.Series) -> pd.Series:
@@ -134,7 +119,7 @@ def _read_bulletin_member(archive: zipfile.ZipFile) -> pd.DataFrame:
             kind = "CSV" if lower.endswith(".csv") else "workbook"
             try:
                 rows = _parse_csv(body, require_header=True) if kind == "CSV" else _parse_excel(body)
-            except (_SheetConflict, _SessionNotice):
+            except _SheetConflict:
                 raise
             except Exception as exc:  # CSV/Excel engines use different exceptions for malformed input
                 raise ValueError(f"unreadable bulletin {kind} ({type(exc).__name__})") from exc
@@ -142,14 +127,12 @@ def _read_bulletin_member(archive: zipfile.ZipFile) -> pd.DataFrame:
             # and do not require equity-only codes or a nonmissing trade/price.
             codes = rows["code"].dropna().map(_norm_header).str.rstrip(" :") if not rows.empty else ()
             if not any(code not in _TOTALS for code in codes):
-                raise ValueError(f"empty or unrecognized bulletin {kind}: no instrument rows")
+                raise ValueError(f"empty or unrecognized bulletin {kind}: {_NO_ROWS}")
             return rows
         except _SheetConflict:
             raise
         except Exception as exc:  # a damaged member or workbook need not be the only candidate
             reasons.append(str(exc))
-    if reasons == [_NO_SECOND]:
-        raise _SessionNotice(_NO_SECOND)
     raise ValueError("; ".join(dict.fromkeys(reasons)) or "no bulletin member (expected CSV, XLS or XLSX)")
 
 
@@ -164,8 +147,6 @@ def _zip_problem(value: object) -> str | None:
     try:
         with zipfile.ZipFile(source) as archive:
             _read_bulletin_member(archive)
-    except _SessionNotice:
-        return _NO_SECOND
     except (PermissionError, IsADirectoryError, FileNotFoundError):
         raise  # an inaccessible local path is not evidence of a damaged archive
     except Exception as exc:
@@ -174,10 +155,16 @@ def _zip_problem(value: object) -> str | None:
 
 
 def _load_cache(dest: Path) -> dict:
+    """Files already verified as readable, by name. Never a statement about a trading day.
+
+    Records of an earlier schema also certified single-session days; none of them is reused.
+    """
     try:
-        entries = json.loads((dest / _CACHE).read_text(encoding="utf-8"))
-        if isinstance(entries, dict):
-            return entries
+        content = json.loads((dest / _CACHE).read_text(encoding="utf-8"))
+        if isinstance(content, dict) and content.get("schema") == _CACHE_SCHEMA and isinstance(content.get("files"), dict):
+            return content["files"]
+        log.info("Rebuilding the bulletin validation cache in %s", dest)
+        return {}
     except FileNotFoundError:
         return {}
     except (ValueError, OSError):
@@ -196,9 +183,9 @@ def _write_text(path: Path, text: str) -> None:
         staged.unlink(missing_ok=True)
 
 
-def _stamp(path: Path, *, single: bool = False) -> list:
+def _stamp(path: Path) -> list:
     stat = path.stat()
-    return [stat.st_size, stat.st_mtime_ns, single]
+    return [stat.st_size, stat.st_mtime_ns]
 
 
 def _inspect_cache(dest: Path, key: str, entries: dict) -> tuple[dict[int, Path], list[Path]]:
@@ -210,7 +197,7 @@ def _inspect_cache(dest: Path, key: str, entries: dict) -> tuple[dict[int, Path]
         except FileNotFoundError:
             entries.pop(path.name, None)
             continue
-        if entries.get(path.name) not in (stamp, [*stamp[:2], True]):
+        if entries.get(path.name) != stamp:
             reason = _zip_problem(path)
             if reason is not None:
                 entries.pop(path.name, None)
@@ -252,8 +239,11 @@ def _fetch(url: str, timeout: float = 60, tries: int = 4) -> bytes | None | str:
             reason = _zip_problem(b)
             if reason is None:
                 return b
-            if reason == _NO_SECOND and url.endswith("2.zip"):
-                return _NO_SECOND
+            if reason.endswith(_NO_ROWS):
+                # The exchange answered with a readable document that is no bulletin, e.g. an
+                # announcement. Asking again within minutes cannot change it; a later run may.
+                log.warning("%s: %s", url, reason)
+                return "FAIL"
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 return None
@@ -281,8 +271,9 @@ def download(
     Days with a complete readable cached bulletin and known non-trading days (``dest/missing.txt``)
     are skipped, so the function can be re-run to resume. In the Excel era (before 30 November 2015),
     both sessions are downloaded whenever available so daily OHLC, volume and value can be merged
-    accurately; single-session days confirmed by a 404 or cancellation notice are remembered in the
-    validation cache. Recent 404s (within the last 7 calendar days) are not persisted to ``missing.txt``.
+    accurately. A day of which only one session could be stored counts as ``failed`` and is requested
+    again by the next run: neither a 404 nor an announcement proves that a single session was the whole day.
+    Recent 404s (within the last 7 calendar days) are not persisted to ``missing.txt``.
     A custom fetch returns a readable bulletin ZIP on success, None only for confirmed absence, or
     'FAIL' for uncertain retrieval. Please keep the waits: the archive is a public service.
 
@@ -309,12 +300,8 @@ def download(
         time.sleep(random.uniform(min_wait, max_wait))
         if b is None:
             return "absent", None
-        if b == _NO_SECOND:
-            return ("absent", None) if session == 2 else ("failed", None)
         # The default fetcher already checked the member while deciding whether to retry.
         reason = None if fetch is _fetch and isinstance(b, bytes) else _zip_problem(b)
-        if reason == _NO_SECOND and session == 2:
-            return "absent", None
         if reason is not None:
             log.warning("Bulletin %s session %s: %s", key, session, reason)
             return "failed", None
@@ -362,56 +349,31 @@ def download(
                     missing_changed = True
             continue
 
-        # Excel era (before 2015-11-30): try session 2 then session 1, retaining both when present.
+        # Excel era (before 2015-11-30): a day needs both sessions. Session 2 comes first.
         if 1 in healthy and 2 in healthy:
-            cache[healthy[1].name] = _stamp(healthy[1], single=False)
-            _retire_invalid_siblings(invalid)
-            out["skipped"] += 1
-            continue
-        s1_single = 1 in healthy and not invalid and cache.get(healthy[1].name) == _stamp(healthy[1], single=True)
-        if s1_single:
             _retire_invalid_siblings(invalid)
             out["skipped"] += 1
             continue
 
-        downloaded_any = False
+        statuses = []
         replaced: set[Path] = set()
-        if 2 in healthy:
-            s2_status = "cached"
-        else:
-            s2_status, b2 = _fetch_session(t, key, 2)
-            if s2_status == "ok":
-                target = dest / f"thb{key}2.zip"
-                target.write_bytes(b2)
+        for s in (2, 1):
+            if s in healthy:
+                continue
+            status, body = _fetch_session(t, key, s)
+            statuses.append(status)
+            if status == "ok":
+                target = dest / f"thb{key}{s}.zip"
+                target.write_bytes(body)
                 cache[target.name] = _stamp(target)
-                healthy[2] = target
+                healthy[s] = target
                 replaced.add(target)
-                downloaded_any = True
-
-        if 1 in healthy:
-            s1_status = "cached"
-        else:
-            s1_status, b1 = _fetch_session(t, key, 1)
-            if s1_status == "ok":
-                target = dest / f"thb{key}1.zip"
-                target.write_bytes(b1)
-                cache[target.name] = _stamp(target, single=(s2_status == "absent"))
-                healthy[1] = target
-                replaced.add(target)
-                downloaded_any = True
-
-        if 1 in healthy and 2 in healthy:
-            cache[healthy[1].name] = _stamp(healthy[1], single=False)
-        elif 1 in healthy and s2_status == "absent":
-            cache[healthy[1].name] = _stamp(healthy[1], single=True)
         if healthy:
             _retire_invalid_siblings(invalid, replaced=replaced)
 
-        if downloaded_any:
+        if replaced:
             out["downloaded"] += 1
-        elif 1 in healthy and s2_status == "absent":
-            out["skipped"] += 1
-        elif s2_status == "absent" and s1_status == "absent":
+        elif not healthy and set(statuses) == {"absent"}:
             out["missing"] += 1
             if not is_recent:
                 missing.add(key)
@@ -427,7 +389,7 @@ def download(
             miss_file.unlink()
     cache_json = json.dumps(cache, sort_keys=True)
     if cache_json != initial_cache_json:
-        _write_text(dest / _CACHE, cache_json + "\n")
+        _write_text(dest / _CACHE, json.dumps({"schema": _CACHE_SCHEMA, "files": cache}, sort_keys=True) + "\n")
     return out
 
 
@@ -460,49 +422,64 @@ def _map_columns(header: Iterable) -> dict[str, int]:
 
 
 def _merge_sheet_copies(combined: pd.DataFrame) -> pd.DataFrame:
-    """Merge duplicate rows from complementary workbook sheets; raise on any conflict."""
+    """Count an instrument once per file, whatever the order of the sheets it is printed on.
+
+    Copies of one market sheet must agree, otherwise the workbook is rejected. A share printed
+    differently on a watchlist and an ordinary sheet has no decidable market: only its own
+    row is withheld, marked ``sheet_conflict``.
+    """
     combined = combined.copy()
     combined["code"] = combined["code"].astype(str).str.strip()
     if not combined["code"].duplicated().any():
         return combined
     merged_rows = []
     for code, grp in combined.groupby("code", sort=False):
-        if len(grp) == 1:
-            merged_rows.append(grp.iloc[0].to_dict())
+        watch = grp["sheet"].map(_is_watchlist_sheet)
+        sides = [_merge_copies(code, part) for part in (grp[~watch], grp[watch]) if len(part)]
+        if len(sides) == 2:
+            try:
+                sides = [_merge_copies(code, pd.DataFrame(sides))]
+            except _SheetConflict as exc:
+                warnings.warn(f"{exc}; watchlist and ordinary sheets disagree, instrument left missing", UserWarning, stacklevel=2)
+                sides = [{"code": code, "sheet": sides[0]["sheet"], "session_issue": "sheet_conflict"}]
+        merged_rows.append(sides[0])
+    columns = [*combined.columns, *(["session_issue"] if any("session_issue" in r for r in merged_rows) else [])]
+    return pd.DataFrame(merged_rows, columns=columns)
+
+
+def _merge_copies(code: str, grp: pd.DataFrame) -> dict[str, object]:
+    if len(grp) == 1:
+        return grp.iloc[0].to_dict()
+    row: dict[str, object] = {"code": code}
+    for col in grp.columns:
+        if col in ("code", "sheet"):
             continue
-        row: dict[str, object] = {"code": code}
-        for col in combined.columns:
-            if col in ("code", "sheet"):
-                continue
-            raw_vals = [v for v in grp[col] if not _is_blank_cell(v)]
-            if not raw_vals:
-                row[col] = np.nan
-            elif col in _NUMERIC:
-                nums: list[float] = []
-                for raw in raw_vals:
-                    num = pd.to_numeric(str(raw).strip().replace(",", "."), errors="coerce")
-                    if pd.isna(num) or not np.isfinite(num):
-                        raise _SheetConflict(f"conflicting non-numeric duplicate sheet value for {code} ({col}): {raw!r}")
-                    nums.append(float(num))
-                if any(abs(v - nums[0]) > 1e-9 for v in nums[1:]):
-                    raise _SheetConflict(f"conflicting duplicate sheet rows for {code} ({col})")
-                row[col] = nums[0]
-            else:
-                uniq = {str(v).strip() for v in raw_vals}
-                if len(uniq) > 1:
-                    raise _SheetConflict(f"conflicting duplicate sheet rows for {code} ({col})")
-                row[col] = raw_vals[0]
-        if "sheet" in combined.columns:
-            sheets = grp["sheet"].dropna().astype(str).tolist()
-            primary = next((name for name in sheets if not name.strip().endswith("(2)")), sheets[0] if sheets else "")
-            row["sheet"] = primary
-        merged_rows.append(row)
-    return pd.DataFrame(merged_rows, columns=combined.columns)
+        raw_vals = [v for v in grp[col] if not _is_blank_cell(v)]
+        if not raw_vals:
+            row[col] = np.nan
+        elif col in _NUMERIC:
+            nums: list[float] = []
+            for raw in raw_vals:
+                num = pd.to_numeric(str(raw).strip().replace(",", "."), errors="coerce")
+                if pd.isna(num) or not np.isfinite(num):
+                    raise _SheetConflict(f"conflicting non-numeric duplicate sheet value for {code} ({col}): {raw!r}")
+                nums.append(float(num))
+            if any(abs(v - nums[0]) > 1e-9 for v in nums[1:]):
+                raise _SheetConflict(f"conflicting duplicate sheet rows for {code} ({col})")
+            row[col] = nums[0]
+        else:
+            if len({str(v).strip() for v in raw_vals}) > 1:
+                raise _SheetConflict(f"conflicting duplicate sheet rows for {code} ({col})")
+            row[col] = raw_vals[0]
+    sheets = sorted(grp["sheet"].dropna().astype(str))
+    # An ordinary sheet outranks the watchlist copy: only an exclusive W2 listing explains
+    # why an instrument is absent from the first session.
+    row["sheet"] = min(sheets, key=lambda n: (_is_watchlist_sheet(n), n.strip().endswith("(2)"), n)) if sheets else ""
+    return row
 
 
 def _parse_excel(b: bytes) -> pd.DataFrame:
     out = []
-    nonempty: list[str] = []
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         sheets = pd.read_excel(io.BytesIO(b), sheet_name=None, header=None)
@@ -515,19 +492,9 @@ def _parse_excel(b: bytes) -> pd.DataFrame:
         u = v.apply(lambda col: col.map(lambda x: "" if pd.isna(x) else _norm_header(x)))
         is_hdr = u.apply(lambda col: col.str.contains("KAPANI", na=False)).any(axis=1)
         if not is_hdr.any():
-            for cell in u.to_numpy().ravel():
-                if cell:
-                    nonempty.append(cell)
-                    if len(nonempty) > 8:
-                        break
             continue
         m = _map_columns(v.loc[is_hdr.idxmax()].tolist())
         if "code" not in m or "close" not in m:
-            for cell in u.to_numpy().ravel():
-                if cell:
-                    nonempty.append(cell)
-                    if len(nonempty) > 8:
-                        break
             continue
         r = v[s[m["code"]].str.strip().str.match(_CODE)]
         if r.empty:
@@ -536,9 +503,6 @@ def _parse_excel(b: bytes) -> pd.DataFrame:
         d["sheet"] = str(name)
         out.append(d)
     if not out:
-        notice_text = " ".join(nonempty)
-        if 1 <= len(nonempty) <= 5 and _NOTICE_RE.search(notice_text) and not _NOTICE_EXCLUDE_RE.search(notice_text):
-            raise _SessionNotice(_NO_SECOND)
         return pd.DataFrame()
     return _merge_sheet_copies(pd.concat(out, ignore_index=True))
 
@@ -588,7 +552,7 @@ def _with_date_and_numbers(d: pd.DataFrame, date: pd.Timestamp | str, *, session
     for c in _NUMERIC:
         if c in d:
             d[c] = _to_numeric(d[c])
-    for price_col in ("open", "low", "high", "vwap", "daily_vwap"):
+    for price_col in ("prev", "open", "low", "high", "vwap", "daily_vwap"):
         if price_col in d:
             d.loc[d[price_col].eq(0), price_col] = np.nan
     if "close" in d:
@@ -613,154 +577,112 @@ def parse_zip(path: str | os.PathLike) -> pd.DataFrame:
     return _with_date_and_numbers(rows, pd.Timestamp(day_str), session=session)
 
 
-def _merge_excel_day(
-    s1: pd.DataFrame | None,
-    s2: pd.DataFrame | None,
-    *,
-    confirmed_single: bool,
-    day: pd.Timestamp,
-    compute_missing_vwap: bool = False,
-) -> pd.DataFrame:
-    """Combine up to two Excel sessions into one daily row per instrument; fail closed on gaps or mismatches."""
-    def _val(row: pd.Series | None, col: str) -> object:
-        if row is None or col not in row.index:
-            return np.nan
-        return row[col]
+def _cell(row: pd.Series, col: str) -> object:
+    return row[col] if col in row.index else np.nan
 
-    def _is_untraded(row: pd.Series) -> bool:
-        vol = _val(row, "volume")
-        val = _val(row, "value")
-        if not (_is_finite(vol) and float(vol) == 0.0):
-            return False
-        if pd.notna(val) and not (_is_finite(val) and float(val) == 0.0):
-            return False
-        return all(pd.isna(_val(row, col)) for col in ("open", "low", "high", "close"))
 
-    def _first_vwap(*values: object) -> tuple[object, object]:
-        for value in values:
-            if _finite_pos(value):
-                return value, "official"
+def _untraded(row: pd.Series) -> bool:
+    """Zero lots are no trades; quotes printed beside them are not prices of the day."""
+    volume, value = _cell(row, "volume"), _cell(row, "value")
+    return _is_finite(volume) and float(volume) == 0 and (pd.isna(value) or float(value) == 0)
+
+
+def _day_totals(live: list[pd.Series]) -> tuple[float, float]:
+    """Traded value and lots of the day; missing when a session's own figures make no sense."""
+    values, volumes = ([_cell(row, col) for row in live] for col in ("value", "volume"))
+    if any(_is_finite(v) and _is_finite(q) and (float(v) == 0) != (float(q) == 0) for v, q in zip(values, volumes)):
         return np.nan, np.nan
+    totals = [sum(map(float, xs)) if all(_is_finite(x) and float(x) >= 0 for x in xs) else np.nan for xs in (values, volumes)]
+    return tuple(x if np.isfinite(x) else np.nan for x in totals)
 
-    if s1 is not None and s2 is None:
-        d = s1.copy()
-        d["date"] = day
-        if confirmed_single:
-            if "daily_vwap" in d:
-                d["vwap"] = d["daily_vwap"].combine_first(d["vwap"]) if "vwap" in d else d["daily_vwap"]
-            d["vwap_source"] = _official_vwap_source(d["vwap"]) if "vwap" in d else np.nan
-            d["session_issue"] = np.nan
-        else:
-            for col in (*_MERGED, "close", "vwap"):
-                d[col] = np.nan
-            d["vwap_source"] = np.nan
-            d["zero_close"] = False
-            d["session_issue"] = "missing_second_session"
-        return d.drop(columns=["daily_vwap", "session"], errors="ignore")
 
-    if s1 is None and s2 is not None:
-        d = s2.copy()
-        d["date"] = day
-        for col in _MERGED:
-            d[col] = np.nan
-        d["vwap"] = d["daily_vwap"] if "daily_vwap" in d else np.nan
-        d["vwap_source"] = _official_vwap_source(d["vwap"])
-        d["session_issue"] = "missing_first_session"
-        return d.drop(columns=["daily_vwap", "session"], errors="ignore")
+def _computed_vwap(live: list[pd.Series], value: float, volume: float) -> float:
+    """Day average from both sessions, if every session reproduces its own printed average.
 
-    assert s1 is not None and s2 is not None
-    s1_has_watchlist = "sheet" in s1.columns and any(
-        str(sh).strip().upper().startswith("W") for sh in s1["sheet"].dropna().unique()
+    A session whose value/lots disagrees with its average holds trades that the average
+    leaves out. The tolerance is one price step or 0.2%.
+    """
+    if not (_finite_pos(value) and _finite_pos(volume)):
+        return np.nan
+    for row in live:
+        own, traded, lots = (_cell(row, col) for col in ("vwap", "value", "volume"))
+        if not (_finite_pos(own) and _finite_pos(traded) and _finite_pos(lots)):
+            return np.nan
+        if abs(float(traded) / float(lots) - float(own)) > max(0.0101, 0.002 * float(own)):
+            return np.nan
+    return float(value) / float(volume)
+
+
+def _merge_excel_day(
+    s1: pd.DataFrame | None, s2: pd.DataFrame | None, *, day: pd.Timestamp, compute_missing_vwap: bool = True
+) -> pd.DataFrame:
+    """Combine two Excel sessions into one daily row per instrument.
+
+    A day exists only with a verified second session. Everything a missing, contradictory or
+    discontinuous session leaves open stays missing, with the reason in ``session_issue``.
+    """
+    # The watchlist market also opens in some first sessions. Its sheet then lists shares (.E),
+    # not only rights and other instruments.
+    watch_opened = s1 is not None and "sheet" in s1 and bool(
+        (s1["sheet"].map(_is_watchlist_sheet) & s1["code"].astype(str).str.endswith(".E")).any()
     )
-    m1 = s1.drop_duplicates("code").set_index("code")
-    m2 = s2.drop_duplicates("code").set_index("code")
-    codes = list(dict.fromkeys([*m1.index.tolist(), *m2.index.tolist()]))
+    first, second = ({} if s is None else {row["code"]: row for _, row in s.drop_duplicates("code").iterrows()} for s in (s1, s2))
     records = []
-    for code in codes:
-        r1 = m1.loc[code] if code in m1.index else None
-        r2 = m2.loc[code] if code in m2.index else None
-        sheet = r2["sheet"] if (r2 is not None and "sheet" in r2.index) else (r1["sheet"] if (r1 is not None and "sheet" in r1.index) else np.nan)
+    for code in dict.fromkeys([*first, *second]):
+        r1, r2 = first.get(code), second.get(code)
         rec: dict[str, object] = {
-            "code": code, "date": day, "prev": np.nan, "open": np.nan, "low": np.nan, "high": np.nan,
-            "close": np.nan, "vwap": np.nan, "value": np.nan, "volume": np.nan,
+            "code": code, "date": day, **dict.fromkeys([*_MERGED, "close", "vwap"], np.nan),
             "zero_close": False, "session_issue": np.nan, "vwap_source": np.nan,
         }
+        sheet = _cell(r1 if r2 is None else r2, "sheet")
         if pd.notna(sheet):
             rec["sheet"] = sheet
-
+        records.append(rec)
+        if any(r is not None and _cell(r, "session_issue") == "sheet_conflict" for r in (r1, r2)):
+            rec["session_issue"] = "sheet_conflict"
+            continue
         if r2 is None:
             rec["session_issue"] = "missing_second_session"
-        elif r1 is None:
-            if _is_second_session_only_sheet(_val(r2, "sheet")) and not s1_has_watchlist:
-                for col in (*_MERGED, "close"):
-                    rec[col] = _val(r2, col)
-                rec["vwap"], rec["vwap_source"] = _first_vwap(_val(r2, "daily_vwap"), _val(r2, "vwap"))
-                rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
-            else:
-                rec["close"] = _val(r2, "close")
-                rec["vwap"], rec["vwap_source"] = _first_vwap(_val(r2, "daily_vwap"))
-                rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
+            continue
+
+        # What the second session states about the whole day by itself.
+        rec["close"], rec["zero_close"] = _cell(r2, "close"), bool(_cell(r2, "zero_close"))
+        official = _cell(r2, "daily_vwap")
+        if r1 is None:
+            sessions = [r2]
+            if s1 is None or watch_opened or not _is_watchlist_sheet(_cell(r2, "sheet"), "2"):
                 rec["session_issue"] = "missing_first_session"
         else:
-            u1, u2 = _is_untraded(r1), _is_untraded(r2)
-            p1, c1, p2 = _val(r1, "prev"), _val(r1, "close"), _val(r2, "prev")
-            if not u1 and u2:
-                if _price_match(c1, p2):
-                    for col in (*_MERGED, "close"):
-                        rec[col] = _val(r1, col)
-                    rec["vwap"], rec["vwap_source"] = _first_vwap(
-                        _val(r2, "daily_vwap"), _val(r1, "daily_vwap"), _val(r1, "vwap")
-                    )
-                    rec["zero_close"] = False
-                else:
-                    rec["close"] = _val(r2, "close")
-                    rec["vwap"], rec["vwap_source"] = _first_vwap(_val(r2, "daily_vwap"))
-                    rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
-                    rec["session_issue"] = "session_mismatch"
-            elif u1 and not u2:
-                if _price_match(p1, p2):
-                    for col in (*_MERGED, "close"):
-                        rec[col] = _val(r2, col)
-                    rec["prev"] = p1
-                    rec["vwap"], rec["vwap_source"] = _first_vwap(_val(r2, "daily_vwap"), _val(r2, "vwap"))
-                    rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
-                else:
-                    rec["close"] = _val(r2, "close")
-                    rec["vwap"], rec["vwap_source"] = _first_vwap(_val(r2, "daily_vwap"))
-                    rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
-                    rec["session_issue"] = "session_mismatch"
-            elif u1 and u2:
-                if _price_match(p1, p2):
-                    rec["prev"] = p1
-                    rec["value"] = 0.0
-                    rec["volume"] = 0.0
-                    rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
-                else:
-                    rec["close"] = _val(r2, "close")
-                    rec["vwap"], rec["vwap_source"] = _first_vwap(_val(r2, "daily_vwap"))
-                    rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
-                    rec["session_issue"] = "session_mismatch"
-            else:
-                rec["close"] = _val(r2, "close")
-                rec["vwap"], rec["vwap_source"] = _first_vwap(_val(r2, "daily_vwap"))
-                rec["zero_close"] = bool(r2["zero_close"]) if "zero_close" in r2.index else False
-                if not _price_match(c1, p2):
-                    rec["session_issue"] = "session_mismatch"
-                else:
-                    rec["prev"] = _val(r1, "prev")
-                    rec["open"] = _val(r1, "open")
-                    l1, l2 = _val(r1, "low"), _val(r2, "low")
-                    h1, h2 = _val(r1, "high"), _val(r2, "high")
-                    v1, v2 = _val(r1, "value"), _val(r2, "value")
-                    q1, q2 = _val(r1, "volume"), _val(r2, "volume")
-                    rec["low"] = min(l1, l2) if _finite_pos(l1) and _finite_pos(l2) else np.nan
-                    rec["high"] = max(h1, h2) if _finite_pos(h1) and _finite_pos(h2) else np.nan
-                    rec["value"] = (v1 + v2) if _is_finite(v1) and _is_finite(v2) else np.nan
-                    rec["volume"] = (q1 + q2) if _is_finite(q1) and _is_finite(q2) else np.nan
-                    if pd.isna(rec["vwap"]) and compute_missing_vwap and _is_finite(rec["value"]) and _finite_pos(rec["volume"]):
-                        rec["vwap"] = float(rec["value"]) / float(rec["volume"])
-                        rec["vwap_source"] = "computed"
-        records.append(rec)
+            sessions = [r1, r2]
+            if not _price_match(_cell(r1, "prev" if _untraded(r1) else "close"), _cell(r2, "prev")):
+                rec["session_issue"] = "session_mismatch"
+        if pd.notna(rec["session_issue"]):
+            if _finite_pos(official):
+                rec["vwap"], rec["vwap_source"] = official, "official"
+            continue
+
+        live = [row for row in sessions if not _untraded(row)]
+        rec["prev"] = _cell(sessions[0], "prev")
+        if not live:
+            rec["value"] = rec["volume"] = 0.0
+            if _finite_pos(rec["close"]):
+                rec["close"], rec["session_issue"] = np.nan, "untraded_quotes"
+            continue
+        rec["open"], rec["close"] = _cell(live[0], "open"), _cell(live[-1], "close")
+        rec["zero_close"] = bool(_cell(live[-1], "zero_close"))
+        for col, pick in (("low", min), ("high", max)):
+            prices = [_cell(row, col) for row in live]
+            if all(map(_finite_pos, prices)):
+                rec[col] = pick(map(float, prices))
+        rec["value"], rec["volume"] = _day_totals(live)
+        if not _finite_pos(official) and live[-1] is r1:
+            official = _cell(r1, "daily_vwap")  # nothing traded afterwards
+        if _finite_pos(official):
+            rec["vwap"], rec["vwap_source"] = official, "official"
+        elif compute_missing_vwap and day < _DAILY_AOF_START:
+            average = _computed_vwap(live, rec["value"], rec["volume"])
+            if _finite_pos(average):
+                rec["vwap"], rec["vwap_source"] = average, "computed"
     return pd.DataFrame(records)
 
 
@@ -769,19 +691,22 @@ def parse_dir(
     limit: int | None = None,
     equities_only: bool = False,
     *,
-    compute_missing_vwap: bool = False,
+    compute_missing_vwap: bool = True,
 ) -> tuple[pd.DataFrame, list[tuple[str, str]]]:
     """Parse every bulletin zip in ``folder`` into one row per instrument and trading day.
 
     Returns ``(table, errors)``. With ``equities_only=True`` only ``.E`` instruments (shares) are kept.
     In the Excel era (before 30 November 2015), session 1 and session 2 archives for the same day are
-    merged per instrument when continuity holds (``s2.prev == s1.close``); missing sessions or mismatches
-    fail closed with ``NA`` and ``session_issue``. ``limit`` bounds the number of trading days read.
-    Set ``compute_missing_vwap=True`` to compute ``value / volume`` (tagged ``vwap_source="computed"``)
-    when a matched two-session day has no official daily VWAP column.
+    merged per instrument when continuity holds (``s2.prev == s1.close``). Without a readable second
+    session there is no day: its fields stay ``NA`` with a ``session_issue``, even if the exchange really
+    held one session only (2 March 2012). ``limit`` bounds the number of trading days read.
+
+    ``vwap`` is the exchange's own daily average (``vwap_source="official"``), never a session's.
+    Workbooks print it since 30 April 2010. For earlier days ``value / volume`` of the merged day is
+    used (``"computed"``), provided each session reproduces its printed session average; pass
+    ``compute_missing_vwap=False`` to leave those days empty.
     """
     folder = Path(folder)
-    cache = _load_cache(folder)
     grouped: dict[str, list[Path]] = {}
     for f in sorted(folder.glob("thb*.zip")):
         m = _FILE_RE.match(f.name)
@@ -812,7 +737,6 @@ def parse_dir(
             by_session[sess] = f
         f1, f2 = by_session.get(1), by_session.get(2)
         s1 = s2 = None
-        notice_s2 = False
         if f1 is not None:
             try:
                 s1 = parse_zip(f1)
@@ -821,20 +745,10 @@ def parse_dir(
         if f2 is not None:
             try:
                 s2 = parse_zip(f2)
-            except _SessionNotice as e:
-                notice_s2 = True
-                if f1 is None:
-                    bad.append((str(f2), repr(e)))
             except Exception as e:
                 bad.append((str(f2), repr(e)))
-        confirmed_single = notice_s2 or (f1 is not None and f2 is None and cache.get(f1.name) == _stamp(f1, single=True))
         if s1 is not None or s2 is not None:
-            parts.append(
-                _merge_excel_day(
-                    s1, s2, confirmed_single=confirmed_single, day=pd.Timestamp(key),
-                    compute_missing_vwap=compute_missing_vwap,
-                )
-            )
+            parts.append(_merge_excel_day(s1, s2, day=pd.Timestamp(key), compute_missing_vwap=compute_missing_vwap))
 
     if not parts:
         return pd.DataFrame(columns=COLUMNS), bad

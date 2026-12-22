@@ -1,5 +1,6 @@
 """Synthetic trading days. No network or exchange data."""
 import io
+import json
 import os
 from datetime import date, timedelta
 
@@ -108,12 +109,17 @@ def test_missing_daily_vwap_and_incomplete_extremes_do_not_use_session_values(tm
 
 
 @pytest.mark.parametrize("second", [None, zip_bytes("notice.xlsx", xlsx_bytes([["İkinci seans yapılmamıştır."]]))])
-def test_confirmed_single_session_survives_restart(tmp_path, second):
+def test_a_day_without_second_session_file_stays_missing_and_is_asked_for_again(tmp_path, second):
+    # K46: neither a 404 nor an announcement turns the first session into the day.
     assert get(tmp_path, lambda url: second if url.endswith("2.zip") else book(AM))["downloaded"] == 1
     row = daily(tmp_path).loc["SYNTH.E"]
-    assert row[MERGED].tolist() == [9, 10, 8, 12, 300, 30]
-    assert row.close == 11 and row.vwap == 10
-    assert get(tmp_path, no_fetch)["skipped"] == 1
+    assert row[[*MERGED, "close", "vwap", "vwap_source"]].isna().all()
+    assert row.session_issue == "missing_second_session" and not row.zero_close
+    calls = []
+    assert get(tmp_path, lambda url: calls.append(url[-5]) or second)["failed"] == 1
+    assert calls == ["2"] and not (tmp_path / "missing.txt").exists()
+    assert get(tmp_path, lambda url: book(PM))["downloaded"] == 1
+    assert daily(tmp_path).loc["SYNTH.E", MERGED].tolist() == [9, 10, 8, 15, 560, 50]
 
 
 def test_notice_instead_of_second_session_via_default_fetch(tmp_path, monkeypatch):
@@ -125,10 +131,12 @@ def test_notice_instead_of_second_session_via_default_fetch(tmp_path, monkeypatc
         return io.BytesIO(notice if calls[-1] == "2" else book(AM))
 
     monkeypatch.setattr(bulletin.urllib.request, "urlopen", open_url)
-    monkeypatch.setattr(bulletin.time, "sleep", lambda _: None)
+    waits = []
+    monkeypatch.setattr(bulletin.time, "sleep", waits.append)
     result = bulletin.download("20120302", "20120302", tmp_path)
-    assert result["downloaded"] == 1 and calls == ["2", "1"]
-    assert daily(tmp_path).loc["SYNTH.E", "close"] == 11
+    # A readable answer without quotes is final for this run: no repeated requests, no long waits.
+    assert result["downloaded"] == 1 and calls == ["2", "1"] and max(waits) <= 2
+    assert daily(tmp_path).loc["SYNTH.E", "session_issue"] == "missing_second_session"
 
 
 def test_uncertain_second_session_is_not_a_half_day(tmp_path):
@@ -381,9 +389,9 @@ def test_tur2_b1_non_cancellation_or_conditional_notice_does_not_confirm_single_
 
 
 @pytest.mark.parametrize("after", ["removed", "corrupt"])
-def test_tur2_b2_valid_second_session_retires_stale_single_session_proof(tmp_path, after):
+def test_a_lost_second_session_never_leaves_the_first_one_as_the_day(tmp_path, after):
     assert get(tmp_path, lambda url: None if url.endswith("2.zip") else book(AM))["downloaded"] == 1
-    assert daily(tmp_path).loc["SYNTH.E", "close"] == 11
+    assert pd.isna(daily(tmp_path).loc["SYNTH.E", "close"])
     pm_path = save(tmp_path, 2, book(PM))
     assert get(tmp_path, no_fetch)["skipped"] == 1
     assert daily(tmp_path).loc["SYNTH.E", "close"] == 13
@@ -470,7 +478,7 @@ def test_tur2_k6b_1_traded_first_session_untraded_second_session_uses_first_sess
     row = daily(tmp_path).loc["SYNTH.E"]
     assert row[MERGED].tolist() == [9, 10, 8, 12, 300, 30]
     assert row.close == 11 and not row.zero_close
-    assert row.vwap == pytest.approx(10.0)
+    assert pd.isna(row.vwap) and pd.isna(row.vwap_source)  # only a session average is printed
     assert pd.isna(row.session_issue)
 
 
@@ -554,13 +562,140 @@ def test_tur2_k6b_5_untraded_csv_prices_zero_become_na(tmp_path):
     assert bool(row.zero_close) and row.value == 0 and row.volume == 0
 
 
-def test_tur2_k40_computed_vwap_behind_flag_and_na_by_default(tmp_path):
-    save(tmp_path, 1, book(AM), "20100315")
-    save(tmp_path, 2, book(PM[:-1]), "20100315")  # no daily_vwap column
-    default_row = daily(tmp_path).loc["SYNTH.E"]
-    assert pd.isna(default_row.vwap)
-    assert pd.isna(default_row.vwap_source)
+def pair(folder, am, pm, day="20100315"):
+    save(folder, 1, book(am), day)
+    save(folder, 2, book(pm), day)
+    return daily(folder).loc["SYNTH.E"]
 
-    computed_row = daily(tmp_path, compute_missing_vwap=True).loc["SYNTH.E"]
-    assert computed_row.vwap == pytest.approx(560 / 50)
-    assert computed_row.vwap_source == "computed"
+
+UNTRADED = ["SYNTH.E", 11, 0, 0, 0, 0, 0, 0, 0]
+
+
+def test_vwap_before_the_daily_column_is_computed_by_default_and_can_be_switched_off(tmp_path):
+    row = pair(tmp_path, AM, PM[:-1])
+    assert row.vwap == pytest.approx(560 / 50) and row.vwap_source == "computed"
+    off = daily(tmp_path, compute_missing_vwap=False).loc["SYNTH.E"]
+    assert pd.isna(off.vwap) and pd.isna(off.vwap_source) and off.close == 13
+
+
+@pytest.mark.parametrize("am,pm,expected", [(AM, UNTRADED, 10), ([*UNTRADED[:1], 9, *UNTRADED[2:]], [PM[0], 9, *PM[2:-1]], 13)])
+def test_computed_vwap_covers_a_day_traded_in_one_of_two_sessions(tmp_path, am, pm, expected):
+    row = pair(tmp_path, am, pm)
+    assert row.vwap == expected and row.vwap_source == "computed" and pd.isna(row.session_issue)
+
+
+@pytest.mark.parametrize("session,average,ok", [
+    (1, 10.01, True), (1, 10.03, False), (1, 9.98, False), (2, 13.026, True), (2, 13.04, False), (2, None, False), (1, 0, False),
+])
+def test_computed_vwap_needs_every_session_to_reproduce_its_own_average(tmp_path, session, average, ok):
+    am, pm = [*AM], [*PM[:-1]]
+    (am if session == 1 else pm)[8] = average
+    row = pair(tmp_path, am, pm)
+    assert row.close == 13 and row.volume == 50 and pd.isna(row.session_issue)
+    assert (row.vwap_source == "computed") if ok else (pd.isna(row.vwap) and pd.isna(row.vwap_source))
+
+
+@pytest.mark.parametrize("day,source", [("20100429", "computed"), ("20100430", None), ("20120914", None)])
+def test_computed_vwap_ends_where_the_official_column_starts(tmp_path, day, source):
+    row = pair(tmp_path, AM, PM[:-1], day)
+    assert (row.vwap_source == source) if source else pd.isna(row.vwap)
+
+
+@pytest.mark.parametrize("cells,value,volume", [
+    ({6: -260}, None, 50), ({7: -20}, 560, None), ({6: 0}, None, None), ({7: 0}, None, None), ({6: None}, None, 50),
+])
+def test_impossible_session_totals_do_not_enter_the_day(tmp_path, cells, value, volume):
+    pm = [*PM]
+    for i, v in cells.items():
+        pm[i] = v
+    row = pair(tmp_path, AM, pm, KEY)
+    assert [None if pd.isna(v) else v for v in (row.value, row.volume)] == [value, volume]
+    assert row.close == 13
+
+
+def test_quotes_beside_zero_lots_are_not_prices_of_the_day(tmp_path):
+    row = pair(tmp_path, AM, ["SYNTH.E", 11, 11, 2, 200, 11, 0, 0, 0, 10], KEY)
+    assert row[MERGED].tolist() == [9, 10, 8, 12, 300, 30] and row.close == 11 and row.vwap == 10
+    both = pair(tmp_path, UNTRADED, ["SYNTH.E", 11, 11, 2, 200, 11, 0, 0, 0, 10], KEY)
+    assert both.session_issue == "untraded_quotes" and pd.isna(both.close) and pd.isna(both.vwap)
+
+
+@pytest.mark.parametrize("day", [KEY, "20200102"])
+def test_zero_previous_close_is_missing(tmp_path, day):
+    if day == KEY:
+        save(tmp_path, 1, book([AM[0], 0, *AM[2:]]))
+        save(tmp_path, 2, book(PM))
+    else:
+        save(tmp_path, 1, zip_bytes("q.csv", "İŞLEM KODU;ÖNCEKİ KAPANIŞ FİYATI;KAPANIŞ FİYATI\nC;P;C\nSYNTH.E;0;13\n".encode()), day)
+    row = daily(tmp_path).loc["SYNTH.E"]
+    assert pd.isna(row.prev) and row.close == 13 and pd.isna(row.session_issue)
+
+
+def sheets(*entries):
+    wb = Workbook()
+    wb.remove(wb.active)
+    for name, *rows in entries:
+        ws = wb.create_sheet(name)
+        ws.append(HEADER)
+        for r in rows:
+            ws.append(r)
+    out = io.BytesIO()
+    wb.save(out)
+    return zip_bytes("b.xlsx", out.getvalue())
+
+
+WATCH = ["WATCH.E", *PM[1:]]
+
+
+@pytest.mark.parametrize("w1,promoted", [("RIGHT.R", True), ("OTHER.E", False), (None, True)])
+def test_a_first_session_watchlist_counts_only_with_shares_on_it(tmp_path, w1, promoted):
+    first = [("N1- 1", [*AM, 10])] + ([("W1- 1", [w1, *AM[1:], 10])] if w1 else [])
+    save(tmp_path, 1, sheets(*first))
+    save(tmp_path, 2, sheets(("N2- 1", PM), ("W2- 1", WATCH)))
+    row = daily(tmp_path).loc["WATCH.E"]
+    if promoted:
+        assert row[MERGED].tolist() == [11, 11, 10, 15, 260, 20] and row.close == 13 and pd.isna(row.session_issue)
+    else:
+        assert row[MERGED].isna().all() and row.session_issue == "missing_first_session" and row.close == 13
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("session", [1, 2])
+def test_market_disagreement_withholds_only_that_share_in_any_sheet_order(tmp_path, reverse, session):
+    base = AM + [10] if session == 1 else PM
+    entries = [(f"N{session}- 1", base, ["TWIN.E", *base[1:]]), (f"W{session}- 1", ["TWIN.E", *base[1:7], 99, *base[8:]])]
+    other = sheets(("N- 1", PM, ["TWIN.E", *PM[1:]])) if session == 1 else sheets(("N- 1", [*AM, 10], ["TWIN.E", *AM[1:], 10]))
+    save(tmp_path, session, sheets(*entries[::-1 if reverse else 1]))
+    save(tmp_path, 3 - session, other)
+    with pytest.warns(UserWarning, match="TWIN.E"):
+        rows = daily(tmp_path)
+    assert rows.loc["SYNTH.E", "volume"] == 50 and pd.isna(rows.loc["SYNTH.E", "session_issue"])
+    twin = rows.loc["TWIN.E"]
+    assert twin[[*MERGED, "close", "vwap"]].isna().all() and twin.session_issue == "sheet_conflict"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_equal_watchlist_and_ordinary_rows_count_once_but_do_not_prove_a_watchlist_share(tmp_path, reverse):
+    save(tmp_path, 1, sheets(("N1- 1", [*AM, 10])))
+    entries = [("W2- 1", WATCH), ("N2- 1", PM, WATCH)]
+    save(tmp_path, 2, sheets(*entries[::-1 if reverse else 1]))
+    row = daily(tmp_path).loc["WATCH.E"]
+    assert row[MERGED].isna().all() and row.session_issue == "missing_first_session"
+
+
+@pytest.mark.parametrize("old", [
+    lambda name, st: {name: [st.st_size, st.st_mtime_ns, True]}, lambda name, st: {name: [st.st_size, st.st_mtime_ns]},
+    lambda name, st: {"schema": 1, "files": {name: [st.st_size, st.st_mtime_ns]}}, lambda name, st: ["other"],
+])
+def test_records_of_another_cache_schema_are_verified_again(tmp_path, monkeypatch, old):
+    path = save(tmp_path, 1, book(AM), "20120302")
+    (tmp_path / bulletin._CACHE).write_text(json.dumps(old(path.name, path.stat())), encoding="utf-8")
+    assert pd.isna(daily(tmp_path).loc["SYNTH.E", "close"])
+    checked = []
+    original = bulletin._zip_problem
+    monkeypatch.setattr(bulletin, "_zip_problem", lambda value: checked.append(value) or original(value))
+    calls = []
+    assert get(tmp_path, lambda url: calls.append(url[-5]), "20120302")["failed"] == 1
+    assert calls == ["2"] and path in checked
+    assert json.loads((tmp_path / bulletin._CACHE).read_text(encoding="utf-8"))["schema"] == 2
+    assert daily(tmp_path).loc["SYNTH.E", "session_issue"] == "missing_second_session"
