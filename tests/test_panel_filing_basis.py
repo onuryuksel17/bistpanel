@@ -55,7 +55,8 @@ def test_primary_whole_filing_wins_over_previous_column_without_backfill():
 
 
 def test_default_future_or_superseded_median_does_not_rewrite_winning_report():
-    a = row(2024, 1, 7., 11, paid_in_capital=1., published="01.05.2024 12:00:00")
+    # 667x: the opt-in median heuristic would rescale it, an exact 1,000x step would be screened (K49).
+    a = row(2024, 1, 7., 11, paid_in_capital=1.5, published="01.05.2024 12:00:00")
     other = [row(2024, 1, 7., k, paid_in_capital=1000., published=f"{k:02}.04.2024 12:00:00") for k in [1, 2]]
     future = [row(2024, q, 7., 20 + q, paid_in_capital=1000.) for q in [2, 3, 4]]
     expected = result(a).iloc[0]

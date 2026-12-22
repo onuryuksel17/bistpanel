@@ -78,10 +78,16 @@ def test_complete_explicit_declaration_not_substring_or_first_cell(declaration, 
 
 def test_leading_table_declaration_preserves_sections_and_cannot_escape_or_be_rewritten():
     proven = table(unit("1.000 TL"), ("Finansal Tablo Niteliği", "Konsolide"), BAL, HEADER, A, INC, B)
-    for frame in (parse(proven), parse(proven, table(CF, unit("USD"), C))):
-        assert frame.columns.tolist() == html.COLUMNS
-        check(frame, A, 1_000, [2, 3, 0, -4])
-        check(frame, B, 1_000, [7, 8, 0, -9])
+    single = parse(proven)
+    assert single.columns.tolist() == html.COLUMNS
+    check(single, A, 1_000, [2, 3, 0, -4])
+    check(single, B, 1_000, [7, 8, 0, -9])
+    # In a multi-table document, the leading declaration proves only the first section,
+    # not an undeclared later section (uniform across ordinary and A1 amounts).
+    multi = parse(proven, table(CF, unit("USD"), C))
+    assert multi.columns.tolist() == html.COLUMNS
+    check(multi, A, 1_000, [2, 3, 0, -4])
+    check(multi, B, None, [7, 8, 0, -9])
     check(parse(proven, table(CF, C)), C, None, [11, 0, -13, 14])
 
 
