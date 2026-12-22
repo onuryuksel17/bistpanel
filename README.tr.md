@@ -38,7 +38,7 @@ from bistpanel import bulletin, panel, actions
 from bistpanel.kap import archive, items
 
 # 1) Günlük bültenler. İndirici sunucuları yormayacak şekilde tasarlanmıştır ve kaldığı yerden devam edebilir; lütfen bekleme sürelerini koruyun.
-bulletin.download("2012-01-01", "2012-12-31", "data/thb")
+bulletin.download("2012-03-05", "2012-12-31", "data/thb")
 prices, errors = bulletin.parse_dir("data/thb", equities_only=True)
 
 # 2) KAP bildirimleri: kap.org.tr adresinden toplu indirdiğiniz zip dosyalarını tek bir klasöre koyun
@@ -61,8 +61,7 @@ monthly = actions.monthly(daily)
 Aynı adımlar komut satırından (CLI) da çalıştırılabilir:
 
 ```bash
-# 2 Mart 2012 her zaman başarısız sayılır (çıkış kodu 1); diğer günler kaydedilir. Bkz. Bilinen sınırlamalar.
-bistpanel bulletin-download --start 2012-01-01 --end 2012-12-31 --dest data/thb
+bistpanel bulletin-download --start 2012-03-05 --end 2012-12-31 --dest data/thb
 bistpanel bulletin-parse data/thb -o prices.parquet --equities-only
 bistpanel kap-parse data/kap --kind legacy -o legacy_lines.parquet --workers 4
 bistpanel kap-items legacy_lines.parquet --kind legacy -o legacy_items.parquet
