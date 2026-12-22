@@ -1,10 +1,37 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (unreleased)
 
-- The CLI publishes tabular outputs only after the whole input batch and CSV/Parquet serialization succeed (same-directory atomic replacement). Missing inputs, corrupt archives, parser or write errors and failed download days exit nonzero. Successful days in a resumable download are kept.
-- Bulletin downloads remember a day in `missing.txt` only when both session paths confirm absence (HTTP 404 with the standard fetcher). Empty, non-ZIP or damaged response headers, network failures, rate limits and other HTTP errors are reported as failed and remain retryable. Existing `missing.txt` entries lack evidence; to recheck an older cache, retain a backup and rerun without those entries.
-- Legacy KAP amounts require a recognized TL currency and scale in each section's current/previous columns. A section with no unit declaration stays missing instead of inheriting the previous section's scale. Missing, foreign or ambiguous unit labels now yield missing values, not TL amounts. Explicit `1.000 TL` and `1.000.000 TL` use their stated scales. Existing output columns are unchanged; reparse the source to correct older extracts.
+### Added
+
+- Offline merger-ratio reader (`mergers.load_mergers`) and source index with header-only shipped CSV ([#48](https://github.com/onuryuksel17/bistpanel/pull/48), [#51](https://github.com/onuryuksel17/bistpanel/pull/51)).
+- Signed YTD operating profit (`ytd_operating_profit`) and operating cash flow (`ytd_cfo`) standard items with explicit `verified_*_tl` / `*_tl_status` provenance, plus derived `q_operating_profit`, `ttm_operating_profit`, `q_cfo` and `ttm_cfo` panel columns ([#47](https://github.com/onuryuksel17/bistpanel/pull/47), [#61](https://github.com/onuryuksel17/bistpanel/pull/61), [#63](https://github.com/onuryuksel17/bistpanel/pull/63)).
+- Support for real 2016+ nested KAP bulk HTML statements (`financial-table`, `financial-header-table`, `taxonomy-title-panel`, `TP`/`YP`/`TOPLAM` balance-sheet matrices, 4-column quarterly income tables, and `distribution_region` allocation markers) ([#66](https://github.com/onuryuksel17/bistpanel/pull/66)).
+- Explicit `publication_date_source` (`actual`, `date_only`, `estimate`) and opt-in `allow_estimated_publication` flag on PIT snapshot helpers ([#63](https://github.com/onuryuksel17/bistpanel/pull/63)).
+- Excel-era BIST daily bulletin two-session downloading and merging (`session_issue`, `zero_close`, `parse_zip` `session` column, `.thb-validated-v1.json` validation cache) ([#65](https://github.com/onuryuksel17/bistpanel/pull/65)).
+- Python 3.14 CI coverage and automated version-consistency checks ([#56](https://github.com/onuryuksel17/bistpanel/pull/56), [#57](https://github.com/onuryuksel17/bistpanel/pull/57)).
+
+### Changed
+
+- CLI parse batches publish tabular outputs atomically only after full batch and serialization success, exiting nonzero on input or download failures ([#49](https://github.com/onuryuksel17/bistpanel/pull/49)).
+- Bulletin downloads record a day in `missing.txt` only when both session variants confirm HTTP 404 and the day is older than 7 calendar days; non-404 errors and recent 404s remain retryable ([#50](https://github.com/onuryuksel17/bistpanel/pull/50), [#60](https://github.com/onuryuksel17/bistpanel/pull/60), [#65](https://github.com/onuryuksel17/bistpanel/pull/65)).
+- `bulletin.parse_zip` validates ZIP members, CRCs, headers and instrument rows (filtering `BÜLTEN TOPLAMI` and other totals) and raises `ValueError` on empty, totals-only or conflicting-sheet archives; invalid stale sibling caches are preserved as `.invalid-*` ([#60](https://github.com/onuryuksel17/bistpanel/pull/60), [#65](https://github.com/onuryuksel17/bistpanel/pull/65)).
+- `panel.filings_as_of` and `panel.quarterly_panel_as_of` require actual publication timestamps by default and reject filings dated before their period end; `quarterly_panel` selects one whole filing per period, defaults to `fix_units=False`, and requires explicit period/scope/basis/release evidence for cross-filing Q/TTM and explicit 12-month interval evidence for direct FY ([#55](https://github.com/onuryuksel17/bistpanel/pull/55), [#61](https://github.com/onuryuksel17/bistpanel/pull/61), [#63](https://github.com/onuryuksel17/bistpanel/pull/63)).
+- Legacy KAP workbooks with multiple share codes in the header are explicitly rejected with `multiple_codes` ([#62](https://github.com/onuryuksel17/bistpanel/pull/62)).
+- All KAP and panel modules share one canonical statement-scope mapping (`consolidated` / `solo`), and PDF parsing shares `tr_number` with resettable unit multipliers ([#61](https://github.com/onuryuksel17/bistpanel/pull/61), [#62](https://github.com/onuryuksel17/bistpanel/pull/62), [#63](https://github.com/onuryuksel17/bistpanel/pull/63)).
+- Updated English and Turkish READMEs with `0.4.0` accuracy notices, known limitations, and the `0.4 → 0.5` migration guide ([#54](https://github.com/onuryuksel17/bistpanel/pull/54), [#58](https://github.com/onuryuksel17/bistpanel/pull/58)).
+
+### Fixed
+
+- Scoped legacy and HTML reporting currencies/units strictly per table, section and period column, recognizing explicit TL variants (`1.000 TL`, `1.000.000 TL`, `BinTL`, `Bin T.L.`, `TL (Bin)`), ignoring blank alignment cells, normalizing Unicode NFC, and preserving unambiguous current scopes (`unverified_scope` on mixed comparatives) ([#52](https://github.com/onuryuksel17/bistpanel/pull/52), [#61](https://github.com/onuryuksel17/bistpanel/pull/61), [#62](https://github.com/onuryuksel17/bistpanel/pull/62), [#66](https://github.com/onuryuksel17/bistpanel/pull/66)).
+- Restricted `ytd_net_income_parent` extraction to `"Dönem Kârının (Zararının) Dağılımı"` block boundaries (preventing OCI leakage), quarantined unexplained zero parent income, skipped whole-row zero template duplicates while rejecting remaining conflicts, rejected duplicate conflicting legacy table sets, and preserved malformed tokens as `unparseable` so they cannot hide conflicting totals ([#61](https://github.com/onuryuksel17/bistpanel/pull/61), [#62](https://github.com/onuryuksel17/bistpanel/pull/62)).
+- Added directional ~1,000× total-assets anomaly quarantine (`unit_suspect_1000`, no auto-rescaling, no look-ahead in `as_of`) for filings that misdeclare thousands as plain TL ([#63](https://github.com/onuryuksel17/bistpanel/pull/63)).
+- Fixed Excel-era BIST daily bulletins (before 30 November 2015) that previously reported session-2-only values as daily OHLC/VWAP/volume, merged complementary duplicate Excel sheets while rejecting conflicts, handled single-session cancellation notices and invalid session-2 fallbacks, flagged raw `close=0` as `NA` + `zero_close=True`, and added strict `cp1254` CSV fallback with NFC header normalization ([#65](https://github.com/onuryuksel17/bistpanel/pull/65)).
+
+### Known limitations
+
+- Multi-share-code legacy filings (`multiple_codes`) and the KAP corporate-action disclosure parser (`#53`) are deferred to `0.6.0`.
+- Banks, insurers, and most delisted companies have not been independently cross-checked against external primary sources; 2023+ TMS 29 purchasing-power basis alignment requires explicit caller verification. See [docs/upgrade-0.5.md](docs/upgrade-0.5.md).
 
 ## [0.4.0](https://pypi.org/project/bistpanel/0.4.0/) — 2026-12-19
 
