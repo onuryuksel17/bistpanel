@@ -4,7 +4,7 @@ title: "bistpanel: a historical Borsa Istanbul equity panel from public sources"
 authors:
   - family-names: "Yüksel"
     given-names: "Onur"
-version: 0.5.0rc1
+version: 0.5.0
 date-released: 2026-12-22
 license: MIT
 repository-code: "https://github.com/onuryuksel17/bistpanel"

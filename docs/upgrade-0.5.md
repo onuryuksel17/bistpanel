@@ -1,6 +1,6 @@
 # 0.4 → 0.5 migration notes
 
-**Audience:** users moving from `0.4.0` or earlier to `0.5.0`. The release candidate `0.5.0rc1` behaves as described here.
+**Audience:** users moving from `0.4.0` or earlier to `0.5.0`.
 
 > **⚠️ Why upgrade:** `0.4.0` and `0.3.0` cannot parse standard 2016+ nested KAP bulk HTML statements (returning empty or unverified outputs), can report figures ~1,000× too small when a source filing misdeclares thousands as plain TL, can pull parent-attributable net income from a comprehensive-income (OCI) allocation instead of the net-income allocation block, and expose session-2-only values as daily OHLC/VWAP/volume in pre-December 2015 Excel bulletins. Upgrade and parse your original files again; reopening old Parquet outputs cannot recover lost provenance.
 
