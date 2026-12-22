@@ -186,13 +186,22 @@ def test_contradicted_or_unattested_annual_workbook_lends_nothing(evidence):
     assert pd.isna(r.fy_cashflow_interval) and pd.isna(r.period_evidence)
 
 
-def test_refused_period_in_one_statement_vetoes_inheritance_even_if_the_flag_says_dated():
+def test_mixed_filing_evidence_is_no_evidence():
+    d = filing(rows(INCOME), rows(CFO, "cashflow"))
+    d.loc[1, "filing_period_evidence"] = "title_only"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r = items.from_legacy(d).iloc[0]
+    assert pd.isna(r.ytd_revenue) and pd.isna(r.ytd_cfo)
+
+
+def test_an_unfilled_period_template_blanks_its_own_statement_only():
     d = filing(rows(INCOME), rows(CFO, "cashflow"))
     d.loc[0, ["current", "verified_current_tl", "current_tl_status"]] = [np.nan, np.nan, "unverified_period"]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         r = items.from_legacy(d).iloc[0]
-    assert pd.isna(r.ytd_revenue) and pd.isna(r.ytd_cfo)
+    assert pd.isna(r.ytd_revenue) and r.ytd_cfo == 41
 
 
 def test_explicit_annual_intervals_need_no_inheritance():

@@ -745,10 +745,7 @@ def _annual_claim(d):
     Older long tables lack the parser's evidence column and therefore cannot lend it to a statement.
     """
     claims = d.get("filing_period_evidence", pd.Series(dtype=object)).drop_duplicates().tolist()
-    if len(claims) != 1 or claims[0] not in ("dated", "title_only"):
-        return None
-    refused = d.get("current_tl_status", pd.Series(dtype=object)).eq("unverified_period") & d.section.isin(["income", "comprehensive", "cashflow"])
-    return None if refused.any() else claims[0]
+    return claims[0] if len(claims) == 1 and claims[0] in ("dated", "title_only") else None
 
 
 def from_legacy(long: pd.DataFrame, include_2008: bool = True) -> pd.DataFrame:
