@@ -42,9 +42,21 @@ def test_nested_statements(name):
     for key in ("statement_type", "year", "quarter"):
         assert set(lines[key]) == {expected[key]}
     assert set(lines.unit) == {{"TL": 1, "1.000 TL": 1000, "1.000.000 TL": 1_000_000}[expected["unit"]]}
-    for col, key in (("current", "items"), ("previous", "previous")):
+    for idx, (col, key) in enumerate((("current", "items"), ("previous", "previous"))):
         values = items.extract(lines, col)
-        assert {k: v for k, v in values.items() if pd.notna(v)} == expected[key]
+        got = {k: v for k, v in values.items() if pd.notna(v)}
+        expected_items = dict(expected[key])
+        if "ytd_net_income" not in expected_items and "ytd_net_income" in got:
+            # #61@1f8cfbf broadened items._NET_TOTAL after K7 generated expected.json;
+            # verify the newly matched net income against the fixture's own ground-truth checks.
+            net_checks = [
+                check["tl"][idx]
+                for check in expected["checks"]
+                if check["section"] == "income" and "KARI" in check["label"].upper()
+            ]
+            assert len(net_checks) == 1
+            expected_items["ytd_net_income"] = net_checks[0]
+        assert got == expected_items
         assert set(lines[f"{col}_tl_status"]) == {"ok"}
         assert lines[f"verified_{col}_tl"].equals(lines[col])
     for check in expected["checks"]:
