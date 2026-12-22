@@ -448,9 +448,9 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
             free = [x for col, x in enumerate(role) if x and col not in bound and not _PERIOD_HEADER.fullmatch(x) and np.isnan(tr_number(x))]
             # A span printed in a value cell is a period whatever its row is called.
             values = [role[ccur]] if bound or (ccur is not None and layout is None) else role[1:]
-            spans = [x for x in values if x and np.isnan(tr_number(x)) and (_CLAIM_RANGE.search(_plain_dates(x)) or _CLAIM_SPAN.search(x))
+            spans = [x for x in values if x and np.isnan(tr_number(x)) and (_CLAIM_POINT.search(_plain_dates(x)) or _PERIOD_HINT.search(x))
                      and not _PERIOD_HEADER.fullmatch(x)]
-            if spans and _row_claim(spans, filed_year, filed_quarter, points=False) == "conflict":
+            if spans and _row_claim(spans, filed_year, filed_quarter, points=True) == "conflict":
                 claims.add("conflict")
             if all(map(_says_period_only, free)) or any(re.match(r"(?:CARI|ONCEKI) DONEM\b", x) and _says_period_only(x) for x in free):
                 claims.add(_row_claim(free, filed_year, filed_quarter, points=True))
