@@ -15,18 +15,19 @@ from __future__ import annotations
 import io
 import os
 import re
+import unicodedata
 import warnings
 from calendar import monthrange
 
 import numpy as np
 import pandas as pd
 
-from .._text import tr_number
+from .._text import statement_scope, tr_number
 from .items import _EVIDENCE, _flow_window, _header_key, _tl_observation
 
 SECTIONS = [
     ("balance", re.compile(r"^(Bilanço|Finansal Durum Tablosu)", re.I)),
-    ("income", re.compile(r"^(Gelir Tablosu|Kar veya Zarar Tablosu|Kar veya Zarar ve Diğer)", re.I)),
+    ("income", re.compile(r"^(Gelir Tablosu|K[aâ]r veya Zarar Tablosu|K[aâ]r veya Zarar ve Diğer)", re.I)),
     ("comprehensive", re.compile(r"^(Kapsamlı Gelir Tablosu|Diğer Kapsamlı Gelir Tablosu)", re.I)),
     ("cashflow", re.compile(r"^Nakit Ak", re.I)),
     ("equity_changes", re.compile(r"^(Özsermaye|Özkaynak) Değişim", re.I)),
@@ -37,13 +38,22 @@ HEADER = re.compile(
     r"^(.*?)/\s*([A-Z0-9\-]+)\s*,\s*(\d{4})/(\d+ Aylık|Yıllık)\s*"
     r"\[(?P<scope>[^\]]*)\]\s*(?P<date>[\d.]+)?\s*(?P<time>[\d:]+)?"
 )
-# Only established scope names in the free-form bracket are evidence. In a
-# designated scope cell even an unfamiliar nonempty label must agree.
-_SCOPE_NAMES = {
-    "KONSOLIDE": "CONSOLIDATED", "CONSOLIDATED": "CONSOLIDATED",
-    "KONSOLIDE OLMAYAN": "STANDALONE", "SOLO": "STANDALONE",
-    "STANDALONE": "STANDALONE", "NON-CONSOLIDATED": "STANDALONE",
-}
+# The issuer field may contain punctuation and slashes. Only inspect a code list
+# immediately before a filing period, never the filename or free-form scope.
+_TITLE_BEFORE_PERIOD = re.compile(r"^(.*),\s*\d{4}\s*/\s*(?:\d+\s+AYLIK|YILLIK)\s*\[", re.I)
+_CODE = r"[A-Z0-9]+(?:-[A-Z0-9]+)*"
+_CODE_SEP = r"(?:\s*[,;/+|&_]\s*|\s+-\s+|\s+)"
+_MULTI_CODE_TAIL = re.compile(rf"/\s*{_CODE}(?:{_CODE_SEP}{_CODE})+\s*$")
+
+
+def _check_codes(label):
+    # The reporting-period words are case-insensitive, but ticker tokens are
+    # native ASCII capitals. Folding an issuer such as “Taahhüt” creates a fake ticker.
+    raw_title = " ".join(unicodedata.normalize("NFC", label).split())
+    if (title := _TITLE_BEFORE_PERIOD.match(raw_title)) and _MULTI_CODE_TAIL.search(title[1]):
+        raise ValueError("multiple_codes: legacy statements with more than one share code are not supported")
+
+
 _SCOPE_HEADERS = {"FINANSAL TABLO TURU", "FINANSAL TABLO TURU:", "FINANSAL TABLO TURU :"}
 _PERIOD_HEADER = re.compile(r"(CARI|ONCEKI) DONEM(?: (3 AYLIK|TOPLAM|TP|YP))?")
 PERIOD_TO_QUARTER = {"3 Aylık": 1, "6 Aylık": 2, "9 Aylık": 3, "Yıllık": 4}
@@ -129,6 +139,85 @@ def _unit_multiplier(u: str) -> float:
     return 1.0
 
 
+def _repeated_statements(frame, observations):
+    """Do not splice conflicting revisions of a statement; unrelated statements survive."""
+    # A print template can also contain wholly empty repeated sections. Blank
+    # groups or disjoint rows without unit proof cannot supply an alternative value.
+    versions = frame[["section", "_table"]].drop_duplicates()
+    repeated = versions.loc[versions.section.duplicated(), "section"].unique()
+    for section in repeated:
+        selected = frame.section.eq(section)
+        copies = []
+        for table, block in frame.loc[selected].groupby("_table", sort=False):
+            # Same label in, e.g., a P&L and an OCI distribution belongs to
+            # different blocks. Compare semantic rows, not just a bag of numbers.
+            occurrences = {}
+            keys = set()
+            category = ""
+            has_amount = False
+            zero_without_unit, locations = set(), {}
+            for index, row in block.iterrows():
+                label = _header_key(row.label)
+                sides, uncertain_zero = [], []
+                for n, side in enumerate(("current", "previous")):
+                    token = observations[index][n][4]
+                    value, status = row[side], row[f"{side}_tl_status"]
+                    span = row[f"{side}_flow_interval"]
+                    span = None if pd.isna(span) else span
+                    if pd.notna(value):
+                        sides.append((value, status, span))
+                        has_amount = True
+                    elif status == "unverified_unit" and observations[index][n][0] == 0:
+                        # A currency cannot prove a different magnitude for raw zero. It still
+                        # cannot authorize a reported TL zero: veto this cell in every copy.
+                        sides.append((0.0, "ok", span))
+                        uncertain_zero.append(side)
+                    elif token is None or pd.isna(token) or _header_key(token) in {"", "-"}:
+                        sides.append(None)
+                    else:
+                        # An unverifiable cell is not an alternative zero, blank,
+                        # or source of corroboration for its verified counterpart.
+                        sides.append((_header_key(token), status, span))
+                if sides == [None, None]:
+                    category = label
+                else:
+                    keys.add(label)
+                    identity = (category, label)
+                    previous = occurrences.setdefault(identity, [])
+                    location = (identity, len(previous))
+                    locations[location] = index
+                    zero_without_unit.update((location, side) for side in uncertain_zero)
+                    previous.append(tuple(sides))
+            if keys:
+                copies.append((table, occurrences, keys, has_amount, zero_without_unit, locations))
+        if len(copies) < 2:
+            continue
+        proven = set().union(*(keys for _, _, keys, ready, _, _ in copies if ready))
+        candidates = [(table, signature, zeros, row_ids) for table, signature, keys, ready, zeros, row_ids in copies if ready or keys & proven]
+        if len(candidates) < 2:
+            continue
+        if all(version[1] == candidates[0][1] for version in candidates[1:]):
+            unresolved = set().union(*(version[2] for version in candidates))
+            if unresolved:
+                warnings.warn(f"unverified unit for zero in repeated legacy {section} table sets; affected cells left missing",
+                              UserWarning, stacklevel=3)
+                for location, side in unresolved:
+                    index = candidates[0][3][location]
+                    frame.loc[index, [side, f"verified_{side}_tl"]] = np.nan
+                    frame.at[index, f"{side}_tl_status"] = "unverified_unit"
+            # Identical even if unique item lines changed order. Keep one complete
+            # instance, rather than arbitrarily choosing a value per line.
+            frame = frame.loc[~frame["_table"].isin([table for table, *_ in candidates[1:]])].copy()
+            continue
+        warnings.warn(f"conflicting legacy {section} table sets; all amounts in this statement left missing",
+                      UserWarning, stacklevel=3)
+        for side in ("current", "previous"):
+            frame.loc[selected, [side, f"verified_{side}_tl"]] = np.nan
+            frame.loc[selected, f"{side}_tl_status"] = "conflicting_table_sets"
+            frame.loc[selected, f"{side}_flow_interval"] = None
+    return frame
+
+
 def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     """Parse one legacy ``MT_*.xls`` workbook into a long table (one row per statement line)."""
     with warnings.catch_warnings():
@@ -136,6 +225,10 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         v = pd.read_excel(io.BytesIO(b), header=None, dtype=object, keep_default_na=False)
     lab = v[0].map(lambda x: str(x).strip() if pd.notna(x) else "")
     h = HEADER.match(lab.iloc[0]) if len(lab) else None
+    # Check displaced or repeated filing titles, not just a previously valid first
+    # one. An explicit code list must never become the filename or first issuer.
+    for possible_title in lab[lab.str.contains("/", regex=False) & lab.str.contains("[", regex=False)]:
+        _check_codes(possible_title)
     base = os.path.basename(file_name.split("::")[-1])
     meta = dict(
         name=h.group(1).strip() if h else "",
@@ -146,17 +239,15 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     )
     allocation = 0
     rows = []
-    sec = None
+    sec = table = None
     ccur = cprev = None
     scope_columns = {"CARI": set(), "ONCEKI": set()}
-    stype = None
     current_scopes: set[str] = set()
     previous_scopes: set[str] = set()
-    if h and (key := _SCOPE_NAMES.get(_header_key(h["scope"]))):
+    if h and (key := statement_scope(h["scope"])):
         current_scopes.add(key)
 
     def apply_scope(scope_cells):
-        nonlocal stype
         # A spacer may hold the row label, but declarations must stay in the named period cells.
         tokens = [_header_key(x) for x in scope_cells]
         tags = [col for col, text in enumerate(tokens) if text in _SCOPE_HEADERS]
@@ -167,10 +258,9 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         for period, evidence in (("CARI", current_scopes), ("ONCEKI", previous_scopes)):
             for col in scope_columns[period]:
                 if declared := tokens[col]:
-                    evidence.add(_SCOPE_NAMES.get(declared, declared))
+                    evidence.add(statement_scope(declared) or declared)
         if len(current_scopes) > 1:
             raise ValueError("conflicting legacy statement scopes in the current period; one extract cannot represent multiple scopes")
-        stype = stype or next((scope_cells[col] for col in sorted(scope_columns["CARI"]) if scope_cells[col]), "")
 
     # Track only contradictions in the *same physical period column*. Scales and
     # conversion still come exclusively from A0's mult/prev_mult, never a second parser.
@@ -190,9 +280,10 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         previous_unit, pending = pending, None  # exactly adjacent rows, never across a blank or a section
         before_scope, pending_scope = pending_scope, None
         label = lab.iloc[i]
+        section_label = unicodedata.normalize("NFC", label)
         for nm, rx in SECTIONS:
-            if rx.match(label) and all(pd.isna(x) or str(x).strip() == "" for x in v.iloc[i, 1:4]):
-                sec = nm
+            if rx.match(section_label) and all(pd.isna(x) or str(x).strip() == "" for x in v.iloc[i, 1:4]):
+                sec, table = nm, i
                 allocation = 0
                 ccur = cprev = None
                 scope_columns = {"CARI": set(), "ONCEKI": set()}
@@ -258,9 +349,10 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
                 if col is not None and cells[col]:
                     period_text = _title_completed_period(cells[col], year, filed_quarter)
                     period_label = f"{prefix} DONEM {period_text}"
-                    if not _flow_window(period_label, prefix, year, filed_quarter)[0]:
+                    valid, window = _flow_window(period_label, prefix, year, filed_quarter)
+                    if not valid:
                         invalid_periods.add(scope)
-                    elif window := _flow_window(period_label, prefix, year, filed_quarter)[1]:
+                    elif window:
                         explicit_windows[scope] = window
             continue
         if key in ("DONEM", "") or ccur is None:
@@ -272,11 +364,13 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         if sec in {"income", "comprehensive"} and "DAGILIM" in key:
             allocation = i
         tokens = (v.iat[i, ccur], v.iat[i, cprev] if cprev is not None else None)
+        # With keep_default_na=False blanks are "", whereas native Excel errors arrive as NaN.
+        tokens = tuple("#EXCEL_ERROR" if isinstance(token, (float, np.floating)) and np.isnan(token) else token for token in tokens)
         raw = tuple(tr_number(token) for token in tokens)
         normalized = (raw[0] * mult, raw[1] * prev_mult)
-        rows.append((sec, allocation, i, label, *normalized))
+        rows.append((sec, table, allocation, i, label, *normalized))
         observations.append(((raw[0], normalized[0], mult, cur_scope, tokens[0]), (raw[1], normalized[1], prev_mult, prev_scope, tokens[1])))
-    d = pd.DataFrame(rows, columns=["section", "_allocation", "row", "label", "current", "previous"])
+    d = pd.DataFrame(rows, columns=["section", "_table", "_allocation", "row", "label", "current", "previous"])
     for j, (amount, status) in enumerate(zip(_EVIDENCE[::2], _EVIDENCE[1::2])):
         invalid = [r[j][3] in invalid_periods for r in observations]
         side = ("current", "previous")[j]
@@ -289,7 +383,7 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         d[status] = pd.Series([state for _, state in checked], index=d.index, dtype="object")
         if len(d):
             # Mark all ambiguous copies before the historical template dedup drops empty rows.
-            by = [d.section, d["_allocation"], d.label]
+            by = [d["_table"], d["_allocation"], d.label]
             counts = d[amount].groupby(by).transform("nunique")
             uncertain = (~d[status].isin(["ok", "missing"])).groupby(by).transform("any")
             bad_period = d[status].eq("unverified_period").groupby(by).transform("any")
@@ -307,6 +401,7 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
         d["previous"] = np.nan
         d["verified_previous_tl"] = np.nan
         d.loc[[not np.isnan(record[1][0]) for record in observations], "previous_tl_status"] = "unverified_scope"
+    d = _repeated_statements(d, observations)
     # the same line can appear in repeated empty template blocks: keep the filled one
     filled_mask = d[["current", "previous"]].notna().any(axis=1)
     # Once a distribution opens, even a blank nonmember row can end it.
@@ -318,6 +413,6 @@ def parse_bytes(b: bytes, file_name: str = "") -> pd.DataFrame:
     for k, x in meta.items():
         d[k] = x
     d["quarter"] = PERIOD_TO_QUARTER.get(meta["period"]) if meta["period"] else None
-    d["statement_type"] = stype
+    d["statement_type"] = statement_scope(next(iter(current_scopes), None))
     d["source_file"] = file_name
     return d[COLUMNS].reset_index(drop=True)
