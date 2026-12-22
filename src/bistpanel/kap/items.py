@@ -390,6 +390,9 @@ _OPERATING_NAME = re.compile(r"\b(?:ISLETME|ESAS|ANA)\b")
 _CASH_COMPONENT = re.compile(
     r"DURDURUL|SINIF|DIGER|ONCE|SATILMAK|DUZELT|MUTABAKAT|SERMAYE|OLUSAN|ODE(?:NEN|ME)|TAHSIL|(?<!NET )NAKIT (?:GIRISLERI|CIKISLARI)\b"
 )
+# Wording of a result, even where a component word stands beside it.
+_CASH_RESULT = re.compile(r"NET NAKIT|SAGLANAN|KAYNAKLANAN|KULLANILAN|ELDE EDILEN|OLUSAN")
+_CASH_PART = re.compile(r"DURDURUL|SINIF|DIGER|ONCE\b|ONCESI|SERMAYE")
 _CASH_HEADING_TOTAL = re.compile(rf"(?:A *[.)] *)?{_CFO_ACTIVITY} (?:NET )?NAKIT AKISLARI *:?")
 _NEXT_CASH_BLOCK = re.compile(r"(?P<ordinal>\(?(?:[BC]|II|III|2|3) *[-.)]+ *)?(?:YATIRIM|FINANSMAN) FAA?L")
 _PAYMENT = re.compile(r"ODE(?:NEN|ME|NMIS)|FAIZ|VERGI|TEMETTU|KAR PAYI|ALINAN|TAHSIL|KIDEM")
@@ -424,7 +427,10 @@ def _final_operating_cash(section, labels, col, seed):
             named = bool(_OPERATING_NAME.search(label))
             # Only a heading with nothing above it is the total of what follows.
             on_top = not items and not totals and bool(_CASH_HEADING_TOTAL.fullmatch(label))
-            totals.append((at, amount if usable else None, named and not part, on_top, part))
+            if part and any(t[2] for t in totals) and (_CASH_PART.search(label) or not _CASH_RESULT.search(label)):
+                items.append((at, amount if usable else None))  # a payment or step below a total moves it
+            else:
+                totals.append((at, amount if usable else None, named and not part, on_top, part))
         elif not blank:
             items.append((at, amount if usable else None))
     strong = [t for t in totals if t[2]]
@@ -456,10 +462,10 @@ def _final_operating_cash(section, labels, col, seed):
             here = total
         elif leads(here, total[0], total[1]):
             here, moved_on = total, True
-        elif total[2] or not (total[4] or first[3]):
+        elif total[2] or not first[3]:
             here, proven = total, False
-    if first[3] and first[1] is not None and not (proven and moved_on):
-        return None  # components in no telling order below a stated total
+    if first[3] and first[1] is not None and proven and not moved_on:
+        return None  # nothing below disputes the stated total
     if first[3] and first[1] is not None or not proven:
         why = "several operating cash totals do not reconcile"
         if any(t[1] is None for t in strong):
