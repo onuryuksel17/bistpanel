@@ -1,0 +1,128 @@
+{
+  "synthetic": true,
+  "file_name": "SENTETIK_990000000007_2098_2.xls",
+  "year": 2098,
+  "quarter": 2,
+  "statement_type": "Konsolide",
+  "unit": "TL",
+  "items": {
+    "cash": 210370344,
+    "current_assets": 482098705,
+    "total_assets": 1051851720,
+    "current_liabilities": 350617240,
+    "total_equity": 438271550,
+    "ytd_revenue": 701234480,
+    "ytd_gross_profit": 262962930,
+    "ytd_operating_profit": 157777758,
+    "ytd_net_income": 105185172,
+    "ytd_cfo": 140246896,
+    "ytd_depreciation": 35061724,
+    "ytd_capex": -87654310
+  },
+  "previous": {
+    "cash": 157777758,
+    "current_assets": 403209826,
+    "total_assets": 876543100,
+    "current_liabilities": 306790085,
+    "total_equity": 350617240,
+    "ytd_revenue": 631111032,
+    "ytd_gross_profit": 219135775,
+    "ytd_operating_profit": 131481465,
+    "ytd_net_income": 87654310,
+    "ytd_cfo": 113950603,
+    "ytd_depreciation": 26296293,
+    "ytd_capex": -70123448
+  },
+  "checks": [
+    {
+      "section": "balance",
+      "label": "TOPLAM DURAN VARLIKLAR",
+      "tl": [
+        569753015,
+        473333274
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "TOPLAM UZUN VADELİ YÜKÜMLÜLÜKLER",
+      "tl": [
+        262962930,
+        219135775
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "TOPLAM YÜKÜMLÜLÜKLER",
+      "tl": [
+        613580170,
+        525925860
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "TOPLAM KAYNAKLAR",
+      "tl": [
+        1051851720,
+        876543100
+      ]
+    },
+    {
+      "section": "income",
+      "label": "Hasılat",
+      "tl": [
+        701234480,
+        631111032,
+        376913533,
+        341851809
+      ]
+    },
+    {
+      "section": "income",
+      "label": "BRÜT KAR (ZARAR)",
+      "tl": [
+        262962930,
+        219135775,
+        140246896,
+        113950603
+      ]
+    },
+    {
+      "section": "income",
+      "label": "ESAS FAALİYET KARI (ZARARI)",
+      "tl": [
+        157777758,
+        131481465,
+        87654310,
+        70123448
+      ]
+    },
+    {
+      "section": "income",
+      "label": "DÖNEM KARI (ZARARI)",
+      "tl": [
+        105185172,
+        87654310,
+        61358017,
+        52592586
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "DÖNEM BAŞI NAKİT VE NAKİT BENZERLERİ",
+      "tl": [
+        157777758,
+        113950603
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "DÖNEM SONU NAKİT VE NAKİT BENZERLERİ",
+      "tl": [
+        210370344,
+        157777758
+      ]
+    }
+  ],
+  "current_3m_start": "2098-04-01",
+  "current_3m_end": "2098-06-30"
+}

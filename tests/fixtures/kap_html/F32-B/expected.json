@@ -1,0 +1,102 @@
+{
+  "synthetic": true,
+  "file_name": "SENTETIK_990000000043_2098_4.xls",
+  "year": 2098,
+  "quarter": 4,
+  "statement_type": "Konsolide Olmayan",
+  "unit": "1.000 TL",
+  "items": {
+    "total_assets": 1051851720000,
+    "total_equity": 438271550000,
+    "paid_in_capital": 175308620000,
+    "ytd_gross_profit": 262962930000
+  },
+  "previous": {
+    "total_assets": 876543100000,
+    "total_equity": 350617240000,
+    "paid_in_capital": 175308620000,
+    "ytd_gross_profit": 219135775000
+  },
+  "checks": [
+    {
+      "section": "balance",
+      "label": "VARLIKLAR TOPLAMI",
+      "tl": [
+        1051851720000,
+        876543100000
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "ÖZKAYNAKLAR",
+      "tl": [
+        438271550000,
+        350617240000
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "Ödenmiş Sermaye",
+      "tl": [
+        175308620000,
+        175308620000
+      ]
+    },
+    {
+      "section": "balance",
+      "label": "YÜKÜMLÜLÜKLER TOPLAMI",
+      "tl": [
+        1051851720000,
+        876543100000
+      ]
+    },
+    {
+      "section": "income",
+      "label": "ESAS FAALİYET GELİRLERİ",
+      "tl": [
+        701234480000,
+        631111032000
+      ]
+    },
+    {
+      "section": "income",
+      "label": "DÖNEM NET KARI VEYA ZARARI",
+      "tl": [
+        105185172000,
+        87654310000
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Alınan Faizler/ Alınan Kâr Payları / Kiralama Gelirleri",
+      "tl": [
+        140246896000,
+        113950603000
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Ödenen Faizler / Ödenen Kâr Payları / Kiralama Giderleri",
+      "tl": [
+        -87654310000,
+        -70123448000
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Dönem Başındaki Nakit ve Nakde Eşdeğer Varlıklar",
+      "tl": [
+        157777758000,
+        113950603000
+      ]
+    },
+    {
+      "section": "cashflow",
+      "label": "Dönem Sonundaki Nakit ve Nakde Eşdeğer Varlıklar",
+      "tl": [
+        210370344000,
+        157777758000
+      ]
+    }
+  ]
+}
