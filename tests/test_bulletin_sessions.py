@@ -711,6 +711,39 @@ def test_first_session_workbook_under_the_second_name_is_rejected_and_requested_
     assert calls == ["2"] and daily(tmp_path).loc["SYNTH.E", "volume"] == 50
 
 
+@pytest.mark.parametrize("session,extra", [(2, "N1- 1"), (2, "W1- 1"), (1, "N2- 1")])
+def test_one_sheet_of_the_other_session_disqualifies_the_file(tmp_path, session, extra):
+    flat = [AM[0], 11, *AM[2:], 10]
+    save(tmp_path, 3 - session, sheets((f"N{3 - session}- 1", flat)))
+    save(tmp_path, session, sheets((extra, flat), (f"N{session}- 1", ["OTHER.E", *PM[1:]])))
+    rows, bad = bulletin.parse_dir(tmp_path)
+    assert len(bad) == 1 and "other session" in bad[0][1]
+    assert rows.set_index("code").loc["SYNTH.E", MERGED].isna().all() and rows.session_issue.notna().all()
+
+
+def test_a_rejected_sibling_does_not_block_the_right_file(tmp_path):
+    second = sheets(("N2- 1", PM))
+    save(tmp_path, 1, second)  # the second session under the first name
+    assert get(tmp_path, lambda url: second if url.endswith("2.zip") else None)["downloaded"] == 1
+    assert bulletin.parse_dir(tmp_path)[0].set_index("code").loc["SYNTH.E", "close"] == 13
+
+
+def test_an_unreadable_first_session_watchlist_with_shares_was_still_open(tmp_path):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "N1- 1"
+    ws.append(HEADER)
+    ws.append([*AM, 10])
+    ws = wb.create_sheet("W1- 1")
+    ws.append(["İŞLEM KODU", "BİLİNMEYEN"])
+    ws.append(["WATCH.E", 5])
+    out = io.BytesIO()
+    wb.save(out)
+    save(tmp_path, 1, zip_bytes("b.xlsx", out.getvalue()))
+    save(tmp_path, 2, sheets(("N2- 1", PM), ("W2- 1", WATCH)))
+    assert daily(tmp_path).loc["WATCH.E", "session_issue"] == "missing_first_session"
+
+
 def test_one_file_under_both_names_is_not_two_sessions(tmp_path):
     flat = [AM[0], 11, *AM[2:], 10]
     save(tmp_path, 1, book(flat))

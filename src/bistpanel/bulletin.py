@@ -98,11 +98,14 @@ def _is_watchlist_sheet(sheet: object, session: str = "[12]") -> bool:
 
 
 def _wrong_session(rows: pd.DataFrame, session: int | None) -> bool:
-    """Every sheet names the other session (``N1- 1``, ``W2- 3`` ...), whatever the file is called."""
+    """A quoted sheet names the other session (``N1- 1``, ``W2- 3`` ...), whatever the file is called.
+
+    One such sheet is enough: its rows would enter the day twice or as the wrong half.
+    """
     if session is None or "sheet" not in rows:
         return False
     named = {m[1] for s in rows["sheet"].dropna().unique() if (m := re.match(r"[^\W\d_]([12])(?!\d)", str(s).strip()))}
-    return bool(named) and str(session) not in named
+    return bool(named - {str(session)})
 
 
 def _has_trades(rows: pd.DataFrame) -> bool:
@@ -307,7 +310,7 @@ def download(
     recent_after = date.today() - timedelta(days=_RECENT_DAYS)
     out = {"downloaded": 0, "missing": 0, "skipped": 0, "failed": 0}
 
-    def _fetch_session(t: pd.Timestamp, key: str, session: int) -> tuple[str, bytes | None]:
+    def _fetch_session(t: pd.Timestamp, key: str, session: int, healthy: dict[int, Path]) -> tuple[str, bytes | None]:
         url = URL.format(y=t.strftime("%Y"), m=t.strftime("%m"), d=t.strftime("%d"), s=session)
         try:
             b = fetch(url)
@@ -326,8 +329,8 @@ def download(
         if key < _CSV_START:
             with zipfile.ZipFile(io.BytesIO(b)) as archive:
                 rows = _read_bulletin_member(archive)
-            sibling = dest / f"thb{key}{3 - session}.zip"
-            if _wrong_session(rows, session) or (sibling.exists() and sibling.read_bytes() == b and _has_trades(rows)):
+            sibling = healthy.get(3 - session)  # a rejected file proves nothing about this one
+            if _wrong_session(rows, session) or (sibling is not None and sibling.read_bytes() == b and _has_trades(rows)):
                 log.warning("Bulletin %s session %s: the exchange returned the other session", key, session)
                 return "failed", None
         return "ok", b
@@ -350,7 +353,7 @@ def download(
                 continue
             got: bool | None = False
             for s in (1, 2):
-                status, body = _fetch_session(t, key, s)
+                status, body = _fetch_session(t, key, s, healthy)
                 if status == "absent":
                     continue
                 if status == "failed":
@@ -388,7 +391,7 @@ def download(
         for s in (2, 1):
             if s in healthy:
                 continue
-            status, body = _fetch_session(t, key, s)
+            status, body = _fetch_session(t, key, s, healthy)
             statuses.append(status)
             if status == "ok":
                 target = dest / f"thb{key}{s}.zip"
@@ -516,6 +519,7 @@ def _merge_copies(code: str, grp: pd.DataFrame) -> dict[str, object]:
 
 def _parse_excel(b: bytes) -> pd.DataFrame:
     out = []
+    unread_shares = False
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         sheets = pd.read_excel(io.BytesIO(b), sheet_name=None, header=None)
@@ -527,10 +531,13 @@ def _parse_excel(b: bytes) -> pd.DataFrame:
         s = v.apply(lambda col: col.map(lambda x: "" if pd.isna(x) else str(x)))
         u = v.apply(lambda col: col.map(lambda x: "" if pd.isna(x) else _norm_header(x)))
         is_hdr = u.apply(lambda col: col.str.contains("KAPANI", na=False)).any(axis=1)
+        shares = u.apply(lambda col: col.str.fullmatch(r"[A-Z0-9]{3,6}\.E", na=False)).to_numpy().any()
         if not is_hdr.any():
+            unread_shares |= _is_watchlist_sheet(name) and shares
             continue
         m = _map_columns(v.loc[is_hdr.idxmax()].tolist())
         if "code" not in m or "close" not in m:
+            unread_shares |= _is_watchlist_sheet(name) and shares
             continue
         r = v[s[m["code"]].str.strip().str.match(_CODE)]
         if r.empty:
@@ -540,7 +547,10 @@ def _parse_excel(b: bytes) -> pd.DataFrame:
         out.append(d)
     if not out:
         return pd.DataFrame()
-    return _merge_sheet_copies(pd.concat(out, ignore_index=True))
+    rows = _merge_sheet_copies(pd.concat(out, ignore_index=True))
+    # A watchlist sheet that lists shares but cannot be read still says the market was open.
+    rows.attrs["watchlist_shares"] |= bool(unread_shares)
+    return rows
 
 
 def _parse_csv(b: bytes, *, require_header: bool = False) -> pd.DataFrame:
