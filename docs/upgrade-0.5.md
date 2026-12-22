@@ -1,8 +1,8 @@
-# 0.4 → 0.5 migration notes (draft)
+# 0.4 → 0.5 migration notes
 
-**Audience:** users migrating from the published `0.4.0` package to the upcoming `0.5.0` release. This is a pre-release draft tracking the `0.5.0` release candidate, not a release announcement.
+**Audience:** users moving from `0.4.0` or earlier to `0.5.0`. The release candidate `0.5.0rc1` behaves as described here.
 
-> **⚠️ Notice for 0.4.0 users:** Published `0.4.0` (and `0.3.0`) cannot parse standard 2016+ nested KAP bulk HTML statements (returning empty or unverified outputs), can report figures ~1,000× too small when a source filing misdeclares thousands as plain TL, can pull parent-attributable net income from a comprehensive-income (OCI) allocation instead of the net-income allocation block, and exposes session-2-only values as daily OHLC/VWAP/volume in pre-December 2015 Excel bulletins. Upgrade to `0.5.0` once released and reparse authorized originals; reopening old Parquet outputs cannot recover lost provenance.
+> **⚠️ Why upgrade:** `0.4.0` and `0.3.0` cannot parse standard 2016+ nested KAP bulk HTML statements (returning empty or unverified outputs), can report figures ~1,000× too small when a source filing misdeclares thousands as plain TL, can pull parent-attributable net income from a comprehensive-income (OCI) allocation instead of the net-income allocation block, and expose session-2-only values as daily OHLC/VWAP/volume in pre-December 2015 Excel bulletins. Upgrade and parse your original files again; reopening old Parquet outputs cannot recover lost provenance.
 
 ## Breaking and behavioral changes (0.4.x → 0.5.0)
 
@@ -33,5 +33,5 @@
 - **Newest ~1,000× step:** When the latest filing opens such a step, the filing before it is also `NA` until the next one decides.
 - **Estimated publication dates look ahead:** `allow_estimated_publication=True` uses the statutory deadline. Of 3,416 filings with a known release time, 176 were released *after* the estimated date. Do not use estimates in a backtest that must be free of look-ahead.
 - **Corporate-action disclosure parser (`#53`):** Deferred to `0.6.0`; supply verified `CapitalEvent` / `DividendEvent` schedules directly to `bistpanel.actions`.
-- **Excel-era bulletins:** 19 trading days of 2008–2015 have no second-session file (18 on the exchange's server, and 2 March 2012, when only one session was held); they stay `NA`. The source prints no opening price for about 18% of traded rows. On 8, 9 and 14 February 2023 (earthquake) no share traded and all prices are `NA`.
+- **Excel-era bulletins:** 19 trading days of 2008–2015 have no second-session file (18 on the exchange's server, and 2 March 2012, when only one session was held); they stay `NA`. For 2 March 2012 the exchange serves an announcement in place of the second file, so `download` counts that day as `failed` on every run, and `bistpanel bulletin-download` exits with code 1 for any range that includes it. All other days of the range are stored, and rerunning does not help. For the 18 others the exchange answers 404, which is no failure. The source prints no opening price for about 18% of traded rows. On 8, 9 and 14 February 2023 (earthquake) no share traded and all prices are `NA`.
 - **Computed VWAP for 2008–2009:** The method matched the official column on 99.97% of rows in 2010–2015; the years before have no official column to compare with.

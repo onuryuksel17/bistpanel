@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.5.0 (unreleased)
+## [0.5.0rc1](https://pypi.org/project/bistpanel/0.5.0rc1/) — 2026-12-22
+
+Release candidate for `0.5.0`. Users of `0.4.0` and `0.3.0` should upgrade: see the [migration notes](docs/upgrade-0.5.md).
 
 ### Added
 
