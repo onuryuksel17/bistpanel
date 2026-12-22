@@ -89,6 +89,63 @@ def test_dates_inside_ordinary_items_say_nothing_about_the_period(label):
     assert evidence == ["dated"] and r.ytd_cfo == 41
 
 
+@pytest.mark.parametrize("rows", [
+    [["Dönem", "01.07.2013 - 31.12.2013"]], [["01.07.2013 - 31.12.2013 Hesap Dönemi"]], [["Hesap Dönemi: 6 Aylık"]],
+])
+def test_a_span_stated_above_the_first_statement_counts(rows):
+    d = legacy.parse_bytes(xlsx_bytes([
+        ["ÖRNEK / TEST , 2013/Yıllık [Solo] 20.02.2014 10:00:00"], *rows, ["Bilanço"], HEAD, ["Dönem", "31.12.2013", "31.12.2012"], UNIT,
+        ["TOPLAM VARLIKLAR", 900, 800], ["Gelir Tablosu"], HEAD, UNIT, ["Hasılat", 150, 90]]), "MT_TEST.xls")
+    assert d.filing_period_evidence.unique().tolist() == ["conflict"]
+
+
+@pytest.mark.parametrize("said", [
+    "01-07-2013 / 31-12-2013", "2013-07-01 - 2013-12-31", "Temmuz - Aralık 2013", "1 Temmuz 2013 ile 31 Aralık 2013 arası",
+    "01.07.2013 31.12.2013", "30-09-2013", "2013/9", "6 Ay", "Son 3 Ay", "2. Yarıyıl", "4. Çeyrek",
+])
+def test_a_title_mentioning_a_period_in_unread_words_is_not_annual(said):
+    evidence, r = result(income=None, income_title=f"Gelir Tablosu {said}")
+    assert evidence == ["conflict"] and pd.isna(r.ytd_revenue) and pd.isna(r.ytd_cfo)
+
+
+@pytest.mark.parametrize("title", ["Gelir Tablosu (Bin TL)", "Gelir Tablosu 2013", "Gelir Tablosu (1.000 TL)", "Gelir Tablosu (Yıllık)",
+                                   "Gelir Tablosu 01.01.2013 31.12.2013", "Gelir Tablosu 2013-12-31"])
+def test_ordinary_titles_stay_annual(title):
+    evidence, r = result(income=None, income_title=title)
+    assert evidence == ["dated"] and r.ytd_revenue == 150 and r.ytd_cfo == 41
+
+
+@pytest.mark.parametrize("said,evidence", [("Son Altı Ay", "conflict"), ("İkinci Yarıyıl", "conflict"), ("12 Aylık", "dated"), ("Yıllık", "dated")])
+def test_period_cell_in_words(said, evidence):
+    assert result(income=said)[0] == [evidence]
+
+
+@pytest.mark.parametrize("label", ["Kredi (01.03.2010 - 01.03.2015)", "Vadesi 3 Aylık Mevduatlar", "Hisse Başına Kazanç (3 Aylık)"])
+@pytest.mark.parametrize("amounts", [(7, 5), (None, None)])
+def test_items_that_mention_a_span_are_not_period_statements(label, amounts):
+    evidence, r = result(extra=[[label, *amounts]])
+    assert evidence == ["dated"] and r.ytd_cfo == 41
+
+
+def test_a_three_month_column_above_a_plain_header_is_not_the_year():
+    evidence, _ = result(income=None)
+    assert evidence == ["dated"]
+    d = legacy.parse_bytes(xlsx_bytes([
+        ["ÖRNEK / TEST , 2013/Yıllık [Solo] 20.02.2014 10:00:00"], ["Gelir Tablosu"], [None, "01.10.2013 - 31.12.2013", FY], HEAD, UNIT,
+        ["Hasılat", 40, 150]]), "MT_TEST.xls")
+    assert d.filing_period_evidence.unique().tolist() == ["conflict"] and pd.isna(items.from_legacy(d).iloc[0].ytd_revenue)
+
+
+@pytest.mark.parametrize("cite,title,name", [
+    ("ÖRNEK / TEST , 2013/9 Aylık [Solo] 10.11.2013 10:00:00", "ÖRNEK / TEST , 2013 / Yıllık [Solo]", "MT_TEST.xls"),
+    ("BAĞLI A.Ş. / BAGLI , 2013/Yıllık [Solo] 10.11.2013 10:00:00", "başlık yok", "MT_TEST.xls"),
+])
+def test_an_annex_citing_another_filing_is_not_the_identity(cite, title, name):
+    d = legacy.parse_bytes(xlsx_bytes([["BORSA İSTANBUL A.Ş. [TEST]"], [cite], [title], ["Bilanço"], HEAD, ["Dönem", "31.12.2013", "31.12.2012"], UNIT,
+                                       ["TOPLAM VARLIKLAR", 900, 800]]), name)
+    assert items.from_legacy(d).empty
+
+
 def test_an_empty_table_with_a_partial_span_still_counts():
     d = legacy.parse_bytes(xlsx_bytes([
         ["ÖRNEK / TEST , 2013/Yıllık [Solo] 20.02.2014 10:00:00"], ["Bilanço"], HEAD, ["Dönem", "31.12.2013", "31.12.2012"], UNIT,
