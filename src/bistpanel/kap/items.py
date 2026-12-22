@@ -459,8 +459,10 @@ def _final_operating_cash(section, labels, col, seed):
     if first[3] and first[1] is not None and not (proven and moved_on):
         return None  # components in no telling order below a stated total
     if first[3] and first[1] is not None or not proven:
-        warnings.warn(f"ytd_cfo: conflicting reported total; several operating cash totals do not reconcile ({col}); left missing",
-                      UserWarning, stacklevel=4)
+        why = "several operating cash totals do not reconcile"
+        if any(t[1] is None for t in strong):
+            why = "an operating cash total is blank, unparseable or unverified in this column"
+        warnings.warn(f"ytd_cfo: conflicting reported total; {why} ({col}); left missing", UserWarning, stacklevel=4)
         return np.nan
     return here[1] if moved_on else None
 
