@@ -120,7 +120,7 @@ def test_identity_below_a_list_of_annexes_is_read_only_if_it_is_unique(second, c
     rows = [*annex, *annex, [title], ["Bilanço"], HEAD, ["Dönem", "31.12.2013", "31.12.2012"], UNIT, ["TOPLAM VARLIKLAR", 900, 800]]
     if second:
         rows.append([title if second == "same" else second])
-    d = legacy.parse_bytes(xlsx_bytes(rows), "MT_FILE.xls")
+    d = legacy.parse_bytes(xlsx_bytes(rows), "MT_TEST.xls")
     out = items.from_legacy(d)
     if code:
         assert out.iloc[0][["code", "year", "quarter", "total_assets"]].tolist() == [code, 2013, 4, 900]
