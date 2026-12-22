@@ -94,10 +94,20 @@ def test_old_schema_and_a1_rows_share_the_same_whole_filing_and_tms29_gates():
     old_schema = d.drop(columns=["ytd_cfo", "ytd_operating_profit"])
     p = panel.quarterly_panel(d)
     assert pd.isna(p.q_revenue.iloc[1])
-    pd.testing.assert_frame_equal(p, panel.quarterly_panel(old_schema))
+    # A17 exposes these six flows. Their absence in an old export is unknown,
+    # not zero, and it cannot affect any of the established output columns.
+    added = [f"{term}_{metric}" for metric in ("cfo", "operating_profit") for term in ("ytd", "q", "ttm")]
+    old_panel = panel.quarterly_panel(old_schema)
+    pd.testing.assert_frame_equal(p.drop(columns=added), old_panel.drop(columns=added))
+    assert old_panel[added].isna().all().all()
+    assert p.ytd_operating_profit.tolist() == [80., 115.] and p.q_operating_profit.iloc[0] == 80.
+    assert pd.isna(p.ytd_cfo.iloc[0]) and p.ytd_cfo.iloc[1] == 130.
+    assert pd.isna(p.q_operating_profit.iloc[1]) and p[["q_cfo", "ttm_cfo", "ttm_operating_profit"]].isna().all().all()
     d.loc[d.notification_id.eq(3), "measurement_basis"] = "TRY:2024-06-30"
     d.loc[d.notification_id.eq(3), "published"] = "01.07.2024 10:00:00"  # restatement cannot predate its June basis
-    assert panel.quarterly_panel(d).q_revenue.iloc[1] == 140
+    restated = panel.quarterly_panel(d)
+    assert (restated.q_revenue.iloc[1], restated.q_operating_profit.iloc[1]) == (140., 35.)
+    assert pd.isna(restated.q_cfo.iloc[1])  # restating the basis does not backfill the missing parent filing value
 
 @pytest.mark.parametrize("title,label,item", [(I, P, "ytd_operating_profit"), (CF, C, "ytd_cfo")])
 @pytest.mark.parametrize("metadata,raw,status", [
