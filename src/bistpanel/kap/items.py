@@ -383,55 +383,72 @@ def _legacy_cash_origin(section):
 
 # Deliberately wider than _LEGACY_CFO: a second operating total is recognized to
 # question the first one, even when its spelling alone would not earn a value.
-_OPERATING_TOTAL = re.compile(r"(?:A *[.)] *)?(?:ISLETME|ESAS) FAA?L\w* .*NAKIT(?: (?:AKIS|AKIM|GIRIS|CIKIS)\w*)?(?: *\([^()]*\))* *:?")
-_NOT_OPERATING_TOTAL = re.compile(r"DURDURUL|SINIF|DIGER|DEGIS|ONCE|ARTIS|AZALIS|SATILMAK|DUZELT|MUTABAKAT|YATIRIM|FINANSMAN")
+_OPERATING_TOTAL = re.compile(r"(?:(?:[A-Z]|[IVX]{1,4}|\d{1,2}) *[.)] *|[-–•] *)?(?:TOPLAM )?(?:(?:ISLETME|ESAS) )?FAA?L\w* .*NAKIT.*")
+_NOT_OPERATING_TOTAL = re.compile(
+    r"DURDURUL|SINIF|DIGER|DEGIS|ONCE|ARTIS|AZALIS|SATILMAK|DUZELT|MUTABAKAT|YATIRIM|FINANSMAN|ISLETME SERMAYE|NAKIT (?:GIRISLERI|CIKISLARI)\b"
+)
 _CASH_HEADING_TOTAL = re.compile(rf"(?:A *[.)] *)?{_CFO_ACTIVITY} (?:NET )?NAKIT AKISLARI *:?")
-_NEXT_CASH_BLOCK = re.compile(r"(?:[BC] *[.)] *)?(?:YATIRIM|FINANSMAN) FAA?L")
+_NEXT_CASH_BLOCK = re.compile(r"(?P<ordinal>(?:[BC]|II|III|2|3) *[.)] *)?(?:YATIRIM|FINANSMAN) FAA?L")
 
 
 def _final_operating_cash(section, labels, col):
     """Resolve "cash from operations, then interest/tax/severance paid, then the actual total".
 
-    Returns None when the statement has a single operating total. The structure decides, not
-    the wording: the later row is final only if the rows in between bridge the two totals.
+    Returns None when nothing questions the ordinary reading. The structure decides, not the
+    wording: a later total counts only if the rows in between bridge it from the earlier one.
     """
     verified, status = f"verified_{col}_tl", f"{col}_tl_status"
+    other = "verified_previous_tl" if col == "current" else "verified_current_tl"
     if verified not in section or status not in section:
         return None
-    first = value = None
+    comparative = section[other] if other in section else pd.Series(np.nan, index=section.index)
+    value = heading = final = None
     bridge = 0.0
     rival = unreadable = False
-    final = None
-    for label, amount, state in zip(labels, section[verified], section[status]):
-        if first is None:
-            if _CASH_HEADING_TOTAL.fullmatch(label) and state != "missing":
-                return None  # a filled heading is the total; the rows below are its components
-            if _LEGACY_CFO.fullmatch(label) and state == "ok" and not _CASH_HEADING_TOTAL.fullmatch(label):
-                first = value = amount
+    for label, amount, state, beside in zip(labels, section[verified], section[status], comparative):
+        blank = state == "missing"
+        refused = not blank and (state != "ok" or pd.isna(amount))
+        if (block := _NEXT_CASH_BLOCK.match(label)) and (blank or block["ordinal"] or "NAKIT" in label):
+            if value is not None or heading is not None:
+                break
             continue
-        if _NEXT_CASH_BLOCK.match(label):
-            break
-        if state == "missing":
+        if not blank and not refused and amount == 0 and (pd.isna(beside) or beside == 0):
+            continue  # an unfilled template line is neither a total nor a payment
+        if _CASH_HEADING_TOTAL.fullmatch(label):
+            if value is None and not blank and not refused:
+                heading = amount  # normally the total itself, printed above its components
             continue
-        if state != "ok" or pd.isna(amount):
+        total = _OPERATING_TOTAL.fullmatch(label) and not _NOT_OPERATING_TOTAL.search(label)
+        if value is None:
+            if not refused and not blank and _LEGACY_CFO.fullmatch(label):
+                value = amount
+            continue
+        if total and (refused or (blank and pd.notna(beside) and beside != 0)):
+            rival, unreadable, final = True, True, None  # the total is there, but not for this column
+        elif blank:
+            continue
+        elif refused:
             unreadable = True
-        elif _OPERATING_TOTAL.fullmatch(label) and not _NOT_OPERATING_TOTAL.search(label):
-            if amount == value and bridge == 0:
-                continue
-            rival = True
-            # Printed figures are rounded to the reporting unit; allow one unit per bridge line.
-            unit = 1000.0 if all(v % 1000 == 0 for v in (value, bridge, amount)) else 1.0
-            final = amount if not unreadable and abs(value + bridge - amount) <= 2 * unit else None
-            value, bridge = amount, 0.0
-            unreadable = final is None
-        else:
+        elif not total:
             bridge += amount
-    if not rival:
+        elif amount == value and not unreadable:
+            bridge = 0.0
+        else:
+            rival = True
+            # Printed figures are rounded to the reporting unit.
+            unit = 1000.0 if all(v % 1000 == 0 for v in (value, bridge, amount)) else 1.0
+            slack = min(2 * unit, max(2.0, 0.01 * max(abs(value), abs(amount))))
+            final = amount if not unreadable and bridge != 0 and abs(value + bridge - amount) <= slack else None
+            value, bridge, unreadable = amount, 0.0, final is None
+    if not rival or (heading is not None and final == heading):
         return None
-    if final is None:
-        warnings.warn(f"ytd_cfo: conflicting reported total; several operating cash totals do not reconcile ({col}); left missing", UserWarning, stacklevel=4)
-        return np.nan
-    return final
+    if final is not None and heading is None:
+        return final
+    if heading is not None and final is None:
+        return None  # components in no recognizable order below a stated total
+    warnings.warn(f"ytd_cfo: conflicting reported total; several operating cash totals do not reconcile ({col}); left missing",
+                  UserWarning, stacklevel=4)
+    return np.nan
 
 
 def _reported_cfo(section, col):
@@ -440,7 +457,7 @@ def _reported_cfo(section, col):
     labels = section.label.map(_header_key)
     original = labels.str.fullmatch(_CFO, na=False)
     new = labels.str.fullmatch(_LEGACY_CFO, na=False) & ~original
-    if not new.any() or not _legacy_cash_origin(section):
+    if not (original.any() or new.any()) or not _legacy_cash_origin(section):
         return _reported_total(section, _CFO, col, "ytd_cfo")
     if labels.str.fullmatch(_OTHER_CASH_BLOCK, na=False).any():
         # A blank unnumbered investing/financing total is a heading; a filled
